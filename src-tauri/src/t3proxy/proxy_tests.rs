@@ -403,6 +403,8 @@ struct FakeControl {
     t3: Arc<FakeT3>,
     pairings_asked: AtomicUsize,
     refuse_pairing: AtomicBool,
+    /// A gate a test holds to keep reads of the sandbox waiting.
+    reads: tokio::sync::Mutex<()>,
 }
 
 impl FakeControl {
@@ -415,6 +417,7 @@ impl FakeControl {
             t3,
             pairings_asked: AtomicUsize::new(0),
             refuse_pairing: AtomicBool::new(false),
+            reads: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -426,6 +429,7 @@ impl FakeControl {
 #[async_trait]
 impl Control for FakeControl {
     async fn machine(&self, id: &str) -> Result<Machine, ControlError> {
+        drop(self.reads.lock().await);
         let state = self.state.lock().unwrap().clone();
         let suspended =
             (state != "running" && self.auto_suspended).then_some("2026-11-27T10:00:00Z");
@@ -925,25 +929,47 @@ async fn a_sandbox_that_paused_itself_wakes_for_an_action_and_for_the_tunnel() {
     assert_eq!(p.control.wakes(), 1);
 }
 
-/// instabox's rule for any use: a sandbox its owner paused or stopped is not woken, and an
-/// action gets "Sandbox offline" with what to do. `state` is how it was left.
-async fn an_owner_s_pause_holds(state: &str, says: &str) {
+/// The text a request failed with.
+fn defect(answer: &Value) -> Option<&str> {
+    answer["exit"]["cause"][0]["defect"].as_str()
+}
+
+/// What T3 Code asks on its own that a sleeping sandbox's recordings may not answer: the chat
+/// list as it connects, side information around a chat (the preview list), a read nobody
+/// recorded, and the Refresh of its provider settings.
+fn own_asks() -> [(&'static str, &'static str, Value); 4] {
+    [
+        ("o1", "orchestration.subscribeShell", json!({})),
+        ("o2", "preview.list", json!({"threadId": "t1"})),
+        ("o3", "server.getProviderRuntimeModeLimits", json!({})),
+        (
+            "o4",
+            "server.refreshProviders",
+            json!({"refreshModels": true, "reloadSecrets": true}),
+        ),
+    ]
+}
+
+/// instabox's rule for any use: a sandbox its owner paused or stopped is not woken, and every
+/// request that needs it gets "Sandbox offline" with what to do at once, as from instabox's
+/// public port. `state` is how it was left.
+async fn an_owner_s_pause_says_what_to_do(state: &str, says: &str) {
     let p = proxy(state, false, Duration::from_secs(60)).await;
     let mut ws = t3_code(p.port).await;
-    // What T3 Code asks on its own as it connects waits, unanswered.
-    send(
-        &mut ws,
-        request("1", "orchestration.subscribeShell", json!({})),
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // A person's action fails with what to do; what waited still waits.
-    send(&mut ws, archive("2")).await;
+    // A person's action fails with what to do.
+    send(&mut ws, archive("1")).await;
     let answer = next(&mut ws).await;
-    assert_eq!(answer["requestId"], "2");
-    let text = answer["exit"]["cause"][0]["defect"].as_str().unwrap();
+    assert_eq!(answer["requestId"], "1");
+    let text = defect(&answer).unwrap().to_owned();
     assert!(text.starts_with("Sandbox offline: qa "), "{text}");
     assert!(text.contains(says), "{text}");
+    // So does what T3 Code asks on its own: nothing waits for a wake only its owner starts.
+    for (id, tag, payload) in own_asks() {
+        send(&mut ws, request(id, tag, payload)).await;
+        let answer = next(&mut ws).await;
+        assert_eq!(answer["requestId"], id, "{tag}");
+        assert_eq!(defect(&answer), Some(text.as_str()), "{tag}");
+    }
     // So does a message, which a sandbox that paused itself takes in to send after its wake.
     let message = json!({"type": "message.dispatch", "commandId": "c2", "threadId": "t1"});
     send(
@@ -953,7 +979,7 @@ async fn an_owner_s_pause_holds(state: &str, says: &str) {
     .await;
     let answer = next(&mut ws).await;
     assert_eq!(answer["requestId"], "3");
-    assert_eq!(answer["exit"]["cause"][0]["defect"].as_str(), Some(text));
+    assert_eq!(defect(&answer), Some(text.as_str()));
     assert!(p.rt.cache.lock().unwrap().deferred_commands.is_empty());
     // The tunnel answers as instabox does for such a sandbox's public port.
     let res = tunnel_probe(p.port).await;
@@ -963,20 +989,129 @@ async fn an_owner_s_pause_holds(state: &str, says: &str) {
     assert_eq!(p.control.wakes(), 0);
     assert_eq!(count(&p.t3.connections), 0);
 
-    // Open in T3 Code is its owner's start: it resumes it, and what waited goes upstream.
+    // Open in T3 Code is its owner's start: it resumes it, and T3 Code reconnects and asks
+    // again, now of the live server.
     p.rt.ensure_awake_for_open().await.unwrap();
     assert_eq!(p.control.wakes(), 1);
-    assert_eq!(next(&mut ws).await["requestId"], "1");
+    assert_eq!(next(&mut ws).await, json!({"close": 1012}));
+    let mut ws = t3_code(p.port).await;
+    send(
+        &mut ws,
+        request("4", "orchestration.subscribeShell", json!({})),
+    )
+    .await;
+    assert_eq!(next(&mut ws).await["_tag"], "Chunk");
+    assert_eq!(count(&p.t3.connections), 1);
 }
 
 #[tokio::test]
 async fn a_sandbox_its_owner_paused_stays_paused() {
-    an_owner_s_pause_holds("suspended", "Resume it first: instabox resume qa").await;
+    an_owner_s_pause_says_what_to_do("suspended", "Resume it first: instabox resume qa").await;
 }
 
 #[tokio::test]
 async fn a_sandbox_its_owner_stopped_stays_stopped() {
-    an_owner_s_pause_holds("stopped", "Start it first: instabox start qa").await;
+    an_owner_s_pause_says_what_to_do("stopped", "Start it first: instabox start qa").await;
+}
+
+/// The sandbox released for being idle, then paused by its owner, as T3 Code stays open: the
+/// chat list still comes from the capture, and a Refresh ends with what to do.
+#[tokio::test]
+async fn a_pause_by_its_owner_after_a_release_keeps_the_capture_and_says_what_to_do() {
+    let p = proxy("running", false, Duration::from_millis(400)).await;
+    let mut ws = t3_code(p.port).await;
+    send(
+        &mut ws,
+        request("1", "orchestration.subscribeShell", json!({})),
+    )
+    .await;
+    assert_eq!(next(&mut ws).await["requestId"], "1");
+    eventually("released", || p.rt.released()).await;
+    *p.control.state.lock().unwrap() = "suspended".into();
+    eventually("the pause is seen", || p.rt.refusal().is_some()).await;
+
+    let shell = json!({"afterSequence": 5, "requestCompletionMarker": true});
+    send(&mut ws, request("2", "orchestration.subscribeShell", shell)).await;
+    let answer = next(&mut ws).await;
+    assert_eq!(answer["requestId"], "2");
+    assert_eq!(answer["values"], json!([{"kind": "synchronized"}]));
+    for (id, tag, payload) in own_asks().into_iter().skip(1) {
+        send(&mut ws, request(id, tag, payload)).await;
+        let answer = next(&mut ws).await;
+        assert_eq!(answer["requestId"], id, "{tag}");
+        let text = defect(&answer).unwrap_or_default();
+        assert!(text.contains("instabox resume qa"), "{tag}: {text}");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(p.control.wakes(), 0);
+    assert_eq!(count(&p.t3.connections), 1);
+}
+
+/// T3 Code reconnects as its owner pauses the sandbox: what it asked while the proxy tried the
+/// sandbox is answered from what was recorded, or fails with what to do, never left waiting.
+#[tokio::test]
+async fn what_waited_on_a_wake_its_owner_refuses_is_answered_here_or_says_what_to_do() {
+    let p = proxy("suspended", false, Duration::from_secs(60)).await;
+    let config = json!({"type": "snapshot", "config": {"environment": {"environmentId": "env-1"}}});
+    let key = super::cache::request_key("subscribeServerConfig", &json!({}));
+    p.rt.cache.lock().unwrap().record_stream_items(
+        "subscribeServerConfig",
+        &key,
+        std::slice::from_ref(&config),
+        true,
+    );
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, request("0", "server.probe", json!({}))).await;
+    assert_eq!(next(&mut ws).await["requestId"], "0");
+
+    // An action asks for a wake; while the proxy reads the sandbox, T3 Code asks more.
+    let reads = p.control.reads.lock().await;
+    send(&mut ws, archive("1")).await;
+    send(&mut ws, request("2", "subscribeServerConfig", json!({}))).await;
+    send(
+        &mut ws,
+        request("3", "orchestration.subscribeShell", json!({})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(reads);
+    let mut answers = HashMap::new();
+    for _ in 0..3 {
+        let answer = next(&mut ws).await;
+        answers.insert(answer["requestId"].as_str().unwrap().to_owned(), answer);
+    }
+    let text = defect(&answers["1"]).unwrap();
+    assert!(text.starts_with("Sandbox offline: qa "), "{text}");
+    assert_eq!(answers["2"]["values"], json!([config]));
+    assert_eq!(defect(&answers["3"]), Some(text));
+    assert_eq!(p.control.wakes(), 0);
+    assert_eq!(count(&p.t3.connections), 0);
+}
+
+/// A sandbox that paused itself is unchanged: the side information a chat shows waits for the
+/// next wake, and a Refresh is a person's ask that wakes it.
+#[tokio::test]
+async fn a_sandbox_that_paused_itself_holds_side_information_and_wakes_for_a_refresh() {
+    let p = proxy("suspended", true, Duration::from_secs(60)).await;
+    let mut ws = t3_code(p.port).await;
+    let [_, preview, _, refresh] = own_asks();
+    send(&mut ws, request(preview.0, preview.1, preview.2)).await;
+    let waited = tokio::time::timeout(Duration::from_millis(300), ws.next()).await;
+    assert!(waited.is_err(), "answered: {waited:?}");
+    assert_eq!(p.control.wakes(), 0);
+
+    send(&mut ws, request(refresh.0, refresh.1, refresh.2)).await;
+    let mut answers = HashMap::new();
+    for _ in 0..2 {
+        let answer = next(&mut ws).await;
+        answers.insert(answer["requestId"].as_str().unwrap().to_owned(), answer);
+    }
+    assert_eq!(answers["o2"]["exit"]["value"]["ok"], "preview.list");
+    assert_eq!(
+        answers["o4"]["exit"]["value"]["ok"],
+        "server.refreshProviders"
+    );
+    assert_eq!(p.control.wakes(), 1);
 }
 
 #[tokio::test]

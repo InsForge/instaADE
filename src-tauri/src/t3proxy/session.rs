@@ -4,9 +4,10 @@
 //! One T3 Code WebSocket. While the sandbox runs and the proxy holds it, frames pass through to
 //! its server. While it sleeps, or once the proxy released it, the proxy answers what it
 //! truthfully can (nothing changes on an idle sandbox) and wakes the sandbox for everything
-//! else, bar the side information a chat shows: that waits for the next wake. After a wake it
-//! closes the socket once the calls in flight are answered, so T3 Code reconnects and resyncs on
-//! its own.
+//! else, bar the side information a chat shows: that waits for the next wake. A sandbox its
+//! owner paused or stopped wakes for nothing, so what needs it fails at once with what to do.
+//! After a wake it closes the socket once the calls in flight are answered, so T3 Code
+//! reconnects and resyncs on its own.
 //!
 //! New in InstaADE: the runtime releases an idle sandbox (no user action for a while, no agent
 //! working), and every session then closes its upstream socket, so the instabox port lease ends
@@ -90,6 +91,7 @@ pub async fn run(sandbox: Arc<Runtime>, socket: WebSocket, client_query: String)
         forwarded: HashMap::new(),
         cached: HashSet::new(),
         held: Vec::new(),
+        failed: false,
         close_after_calls: false,
         release_after_calls: false,
         connect_attempts: 0,
@@ -146,6 +148,8 @@ struct Session {
     cached: HashSet<String>,
     /// Requests waiting for the sandbox.
     held: Vec<Value>,
+    /// Requests failed because the sandbox did not wake: T3 Code asks again after a resync.
+    failed: bool,
     /// After a wake: close for a resync once no call is in flight.
     close_after_calls: bool,
     /// The runtime released the sandbox while calls were in flight: close the upstream once
@@ -269,17 +273,32 @@ impl Session {
         }
         let tag = req["tag"].as_str().unwrap_or_default();
         let payload = &req["payload"];
-        // A sandbox its owner paused or stopped never wakes for what T3 Code asks on its own (a
-        // reconnect's subscriptions): those wait. A person's action asks, and the runtime
-        // refuses it with what to do (`Offline`).
+        // A sandbox its owner paused or stopped never wakes for what T3 Code asks on its own:
+        // that fails at once with what to do, as instabox answers its public port. A person's
+        // action asks, and the runtime, reading it afresh, refuses it the same way (`Offline`).
+        let refusal = self.m.refusal();
         if !classify::is_side_info(tag, payload)
-            && (self.m.wakes_for_background() || classify::is_user_action(tag, payload))
+            && (refusal.is_none() || classify::is_user_action(tag, payload))
         {
             log_info!("waking {} for {tag}", self.m.id());
             self.wake();
+        } else if let Some(offline) = refusal {
+            return self.fail(&req["id"], &offline.to_string()).await;
         }
         self.held.push(req);
         Ok(())
+    }
+
+    /// Fails a request that would wait for a wake that does not come.
+    async fn fail(&mut self, id: &Value, message: &str) -> Result<()> {
+        self.failed = true;
+        self.send(&exit_die(id, message)).await
+    }
+
+    /// T3 Code holds what only the live server corrects: streams answered from the cache, or
+    /// requests failed while the sandbox did not wake. After a wake the socket closes for that.
+    fn resync_after_wake(&self) -> bool {
+        !self.cached.is_empty() || self.failed
     }
 
     fn forward(&mut self, req: Value) {
@@ -485,7 +504,7 @@ impl Session {
         if power != Power::Running || self.phase != Phase::Asleep {
             return Ok(None);
         }
-        if self.held.is_empty() && !self.cached.is_empty() {
+        if self.held.is_empty() && self.resync_after_wake() {
             return Ok(Some("sandbox woke".into()));
         }
         self.connect();
@@ -498,19 +517,23 @@ impl Session {
             Internal::Settled(_) => self.go_asleep().await?,
             Internal::Woke(Ok(())) => self.connect(),
             Internal::Woke(Err(e)) => {
-                // Its owner paused or stopped it: each action of a person fails with what to
-                // do, and what T3 Code asked on its own waits for the wake its owner starts.
+                // Its owner paused or stopped it: what waited meanwhile is answered from what
+                // was recorded where it can be, and the rest fails with what to do, as nothing
+                // may wait for the wake only its owner starts. Any other failure fails it all.
                 let offline = e.downcast_ref::<Offline>().map(ToString::to_string);
                 let msg = offline
                     .clone()
                     .unwrap_or_else(|| format!("The sandbox could not wake: {e:#}"));
                 for req in std::mem::take(&mut self.held) {
-                    let tag = req["tag"].as_str().unwrap_or_default();
-                    if offline.is_some() && !classify::is_user_action(tag, &req["payload"]) {
-                        self.held.push(req);
+                    if offline.is_some()
+                        && let Some(replies) = self.answer_locally(&req)
+                    {
+                        for r in replies {
+                            self.send(&r).await?;
+                        }
                         continue;
                     }
-                    self.send(&exit_die(&req["id"], &msg)).await?;
+                    self.fail(&req["id"], &msg).await?;
                 }
                 self.phase = Phase::Asleep;
             }
@@ -580,12 +603,13 @@ impl Session {
 
     fn release_held(&mut self) -> Step {
         let held = std::mem::take(&mut self.held);
-        if self.cached.is_empty() {
+        if !self.resync_after_wake() {
             held.into_iter().for_each(|r| self.forward(r));
             return Ok(None);
         }
-        // Streams answered from cache cannot turn live in place: finish the calls and finite
-        // streams, then close so T3 Code resubscribes against the live server.
+        // Streams answered from cache cannot turn live in place, and failed ones do not come
+        // back by themselves: finish the calls and finite streams, then close so T3 Code
+        // resubscribes against the live server.
         held.into_iter()
             .filter(|r| !classify::is_subscription(r["tag"].as_str().unwrap_or_default()))
             .for_each(|r| self.forward(r));
