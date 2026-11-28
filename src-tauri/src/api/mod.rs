@@ -49,6 +49,13 @@ impl Error {
             retry_after: body.retry_after_seconds,
         }
     }
+
+    /// No answer came: the request could not be sent or its answer not read (no connection,
+    /// a timeout, a dropped connection). `message` holds reqwest's text. An answer from the
+    /// server, with any status, is never one.
+    pub fn is_network(&self) -> bool {
+        self.status == 0 && self.code == "network"
+    }
 }
 
 impl fmt::Display for Error {
@@ -585,6 +592,30 @@ mod tests {
                 retry_after: Some(120)
             }
         );
+    }
+
+    #[tokio::test]
+    async fn no_answer_is_a_network_error_and_an_http_error_is_not() {
+        // A closed local port: the request cannot be sent.
+        let creds = Arc::new(Creds {
+            refreshes: AtomicUsize::new(0),
+        });
+        let c = Client::new(Url::parse("http://127.0.0.1:9/").unwrap(), creds);
+        let err = c.me().await.unwrap_err();
+        assert!(err.is_network(), "{err:?}");
+        assert_eq!((err.status, err.code.as_str()), (0, "network"));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+            .mount(&server)
+            .await;
+        let (c, _) = client(&server);
+        let err = c.me().await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert!(!err.is_network(), "the server answered");
+        assert!(!Error::local("bad_response", "m", false).is_network());
     }
 
     #[tokio::test]

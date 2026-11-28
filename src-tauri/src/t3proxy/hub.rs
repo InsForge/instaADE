@@ -10,7 +10,7 @@
 use super::dpop::{self, Credential, DpopKey};
 use super::runtime::{self, Control, ControlError, Record, Runtime, Tuning};
 use crate::ade::t3;
-use crate::api::{Client, ExecRequest, Machine};
+use crate::api::{self, Client, ExecRequest, Machine};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -51,6 +51,8 @@ impl Control for Instabox {
         client.machine(id).await.map_err(|e| {
             if e.status == 404 {
                 ControlError::Gone
+            } else if e.is_network() {
+                ControlError::Other(crate::errors::NO_CONNECTION.into())
             } else {
                 ControlError::Other(e.message)
             }
@@ -65,8 +67,8 @@ impl Control for Instabox {
             .map_err(|e| e.to_string())
     }
 
-    async fn pairing_credential(&self, id: &str) -> Result<String, String> {
-        let client = (self.client)().ok_or("You are not signed in")?;
+    async fn pairing_credential(&self, id: &str) -> Result<String> {
+        let client = (self.client)().context("You are not signed in")?;
         let r = client
             .exec(
                 id,
@@ -76,15 +78,14 @@ impl Control for Instabox {
                 },
             )
             .await
-            .map_err(|e| e.message)?;
+            .map_err(api_failure)?;
         if r.exit_code != 0 || r.timed_out {
-            return Err(format!(
+            bail!(
                 "t3 auth pairing create failed: {}",
                 crate::sandbox::connect::tail_lines(&r.stderr)
-            ));
+            );
         }
-        dpop::parse_pairing_credential(&r.stdout)
-            .ok_or_else(|| "T3 printed no pairing credential".to_string())
+        dpop::parse_pairing_credential(&r.stdout).context("T3 printed no pairing credential")
     }
 }
 
@@ -182,6 +183,23 @@ pub fn parse_token(stdout: &str) -> Option<String> {
     ok.then(|| line.to_string())
 }
 
+/// An API failure of the pairing: its message, or the error itself when it got no answer, so
+/// the app shows its plain text for that (`errors::is_network`).
+fn api_failure(e: api::Error) -> anyhow::Error {
+    if e.is_network() {
+        e.into()
+    } else {
+        anyhow!(e.message)
+    }
+}
+
+/// The saved port `port` of a sandbox, bound for its proxy.
+async fn bind(port: u16) -> Result<TcpListener> {
+    TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("port {port} is taken"))
+}
+
 /// A sandbox id fit to name a folder.
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -205,6 +223,11 @@ pub struct Hub {
     allow_bearer: bool,
     http: reqwest::Client,
     running: tokio::sync::Mutex<HashMap<String, Running>>,
+    /// Held from the check for a running proxy to its start, so a sandbox gets one proxy.
+    starting: tokio::sync::Mutex<()>,
+    /// Test only: a pause after that check, so two pairings meet there.
+    #[cfg(test)]
+    pub(super) pause_after_check: std::sync::Mutex<Option<Duration>>,
 }
 
 impl Hub {
@@ -223,6 +246,9 @@ impl Hub {
             allow_bearer,
             http: reqwest::Client::new(),
             running: tokio::sync::Mutex::new(HashMap::new()),
+            starting: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            pause_after_check: std::sync::Mutex::new(None),
         })
     }
 
@@ -266,7 +292,18 @@ impl Hub {
                 );
                 continue;
             }
-            if let Err(e) = self.start(record, credential).await {
+            let _starting = self.starting.lock().await;
+            if self.runtime(&id).await.is_some() {
+                continue;
+            }
+            let listener = match bind(record.port).await {
+                Ok(l) => l,
+                Err(e) => {
+                    log_warn!("{id}: {e:#}");
+                    continue;
+                }
+            };
+            if let Err(e) = self.start(record, credential, listener).await {
                 log_warn!("{id}: {e:#}");
             }
         }
@@ -277,16 +314,14 @@ impl Hub {
         self.running.lock().await.get(id).map(|r| r.runtime.clone())
     }
 
-    /// Serves `record` on its port and follows its sandbox.
+    /// Serves `record` on `listener`, bound to its port, and follows its sandbox.
     async fn start(
         self: &Arc<Self>,
         record: Record,
         credential: Credential,
+        listener: TcpListener,
     ) -> Result<Arc<Runtime>> {
         let id = record.id.clone();
-        let listener = TcpListener::bind(("127.0.0.1", record.port))
-            .await
-            .with_context(|| format!("port {} is taken", record.port))?;
         let rt = Arc::new(Runtime::new(
             self.dir.join(&id),
             record,
@@ -337,15 +372,16 @@ impl Hub {
         log_info!("{id}: the sandbox is gone; its proxy stopped");
     }
 
-    /// A free port for a new sandbox, bound: the first in the range no record has.
-    async fn free_port(&self) -> Result<u16> {
+    /// A free port for a new sandbox, the first in the range no record has. It stays bound, so
+    /// no other proxy takes it before this one serves on it.
+    async fn free_port(&self) -> Result<TcpListener> {
         let taken: Vec<u16> = self.records().iter().map(|r| r.port).collect();
         for port in BASE_PORT..BASE_PORT + PORT_RANGE {
             if taken.contains(&port) {
                 continue;
             }
-            if TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
-                return Ok(port);
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+                return Ok(l);
             }
         }
         bail!("no free port from {BASE_PORT}")
@@ -377,7 +413,7 @@ impl Hub {
                 },
             )
             .await
-            .map_err(|e| anyhow!(e.message))?;
+            .map_err(api_failure)?;
         if r.exit_code != 0 || r.timed_out {
             bail!(
                 "T3 did not issue a session for the proxy: {}",
@@ -396,11 +432,7 @@ impl Hub {
     /// sandbox, traded for a token bound to the key.
     async fn pair_dpop(&self, id: &str, upstream: &str) -> Result<Credential> {
         let key = DpopKey::generate()?;
-        let pairing = self
-            .control
-            .pairing_credential(id)
-            .await
-            .map_err(|e| anyhow!(e))?;
+        let pairing = self.control.pairing_credential(id).await?;
         let (token, expires_at) = dpop::exchange(
             &self.http,
             upstream,
@@ -467,13 +499,21 @@ impl Hub {
         let upstream = client
             .publish_port(id, t3::PORT)
             .await
-            .map_err(|e| anyhow!(e.message))?
+            .map_err(api_failure)?
             .url
             .trim_end_matches('/')
             .to_owned();
         let environment_id = self.environment_id(&upstream).await?;
         let credential = self.credential_for(client, id, &upstream).await?;
+        // Two pairings at once (Pair again twice, say) share one proxy.
+        let starting = self.starting.lock().await;
         let existing = self.runtime(id).await;
+        #[cfg(test)]
+        let pause = *self.pause_after_check.lock().unwrap();
+        #[cfg(test)]
+        if let Some(d) = pause {
+            tokio::time::sleep(d).await;
+        }
         let rt = match existing {
             Some(rt) => {
                 rt.update_record(|r| {
@@ -488,10 +528,11 @@ impl Hub {
                 let saved = std::fs::read(runtime::record_path(&self.dir.join(id)))
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
-                let port = match saved.as_ref().map(|r| r.port) {
-                    Some(p) => p,
+                let listener = match saved.as_ref().map(|r| r.port) {
+                    Some(p) => bind(p).await?,
                     None => self.free_port().await?,
                 };
+                let port = listener.local_addr()?.port();
                 let saved = saved.unwrap_or_default();
                 let record = Record {
                     id: id.to_string(),
@@ -502,9 +543,10 @@ impl Hub {
                     client_tokens: saved.client_tokens,
                     switch_guide_done: saved.switch_guide_done,
                 };
-                self.start(record, credential.clone()).await?
+                self.start(record, credential.clone(), listener).await?
             }
         };
+        drop(starting);
         // Open is its owner: the sandbox is held again, released or not, and resumed or started
         // whatever paused it.
         rt.user_action();
@@ -606,6 +648,87 @@ mod tests {
         for bad in ["", "..", "a/b", "a b", &"x".repeat(65)] {
             assert!(!valid_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_pairing_api_failure_with_no_answer_stays_one() {
+        let err = |status: u16, code: &str| api::Error {
+            status,
+            code: code.into(),
+            message: "error sending request".into(),
+            retryable: true,
+            retry_after: None,
+        };
+        let e = api_failure(err(0, "network")).context("pairing");
+        assert_eq!(
+            crate::errors::ErrorView::from_anyhow(&e),
+            crate::errors::ErrorView::no_connection()
+        );
+        let e = api_failure(err(502, "http_502"));
+        assert!(!crate::errors::is_network(&e));
+        assert_eq!(e.to_string(), "error sending request", "only the message");
+    }
+
+    /// The app's control on an API that drops every request without an answer.
+    async fn control_with_no_answer() -> Instabox {
+        use tokio::io::AsyncReadExt;
+        struct Key;
+        #[async_trait]
+        impl crate::api::Credentials for Key {
+            async fn bearer(&self) -> api::Result<String> {
+                Ok("ibk_test".into())
+            }
+            async fn refreshed(&self) -> api::Result<String> {
+                Ok("ibk_test".into())
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut dropped, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = dropped.read(&mut [0u8; 4096]).await;
+                });
+            }
+        });
+        let client = Client::new(base, Arc::new(Key));
+        Instabox::new(Arc::new(move || Some(client.clone())))
+    }
+
+    #[tokio::test]
+    async fn the_controls_api_failures_with_no_answer_stay_recognizable() {
+        let control = control_with_no_answer().await;
+        // The DPoP pairing's `t3 auth pairing create`, through exec.
+        let e = control.pairing_credential("m_test").await.unwrap_err();
+        assert!(crate::errors::is_network(&e), "{e:#}");
+        // What T3 Code is told when the sandbox cannot be read or woken.
+        match control.machine("m_test").await {
+            Err(ControlError::Other(m)) => assert_eq!(m, crate::errors::NO_CONNECTION),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            control.wake("m_test").await,
+            Err(crate::errors::NO_CONNECTION.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_free_port_stays_bound_until_its_proxy_serves_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        );
+        let first = hub.free_port().await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        assert!(port >= BASE_PORT);
+        // Another pairing before the first proxy serves gets another port.
+        let second = hub.free_port().await.unwrap();
+        assert_ne!(second.local_addr().unwrap().port(), port);
+        assert!(bind(port).await.is_err(), "still held for its proxy");
     }
 
     #[test]

@@ -76,15 +76,53 @@ pub type Show = Arc<dyn Fn(UpdateView) + Send + Sync>;
 /// Quits the app through its own exit, so its cleanup runs, and starts the installed version.
 pub type Restart = Arc<dyn Fn() + Send + Sync>;
 
+/// Why a check or an install failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// No answer from the update server: no connection, a timeout or a dropped connection.
+    NoAnswer,
+    /// Anything else, in the plugin's words.
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(e: String) -> Self {
+        Failure::Other(e)
+    }
+}
+
+impl Failure {
+    /// The text Settings shows: that `what` failed, and why.
+    fn message(&self, what: &str) -> String {
+        match self {
+            Failure::NoAnswer => format!("{what}. Check your connection."),
+            Failure::Other(e) => format!("{what}: {e}"),
+        }
+    }
+}
+
+/// A plugin error: `NoAnswer` when its request got no answer, else the plugin's text.
+fn plugin_failure(e: tauri_plugin_updater::Error) -> Failure {
+    match &e {
+        tauri_plugin_updater::Error::Reqwest(r)
+            if r.status().is_none()
+                && (r.is_connect() || r.is_timeout() || r.is_request() || r.is_body()) =>
+        {
+            Failure::NoAnswer
+        }
+        _ => Failure::Other(e.to_string()),
+    }
+}
+
 /// Where updates come from: the updater plugin in the app, a fake in tests.
 #[async_trait]
 pub trait Source: Send + Sync {
     /// Reads the update manifest: the version it offers for this computer, if any. Never
     /// downloads.
-    async fn check(&self) -> Result<Option<Version>, String>;
+    async fn check(&self) -> Result<Option<Version>, Failure>;
     /// Downloads `version`, checks its signature and installs it. On Windows a successful
     /// install quits the app instead of returning.
-    async fn install(&self, version: &Version, progress: OnProgress) -> Result<(), String>;
+    async fn install(&self, version: &Version, progress: OnProgress) -> Result<(), Failure>;
 }
 
 /// Whether this build updates itself: only a release build of InstaADE. InstaADE Preview has
@@ -321,7 +359,7 @@ impl Updater {
             .source
             .check()
             .await
-            .map_err(|e| format!("Could not check for updates: {e}"));
+            .map_err(|e| e.message("Could not check for updates"));
         let failed = result.as_ref().err().cloned();
         self.change(|s| s.end_check(&self.current, result));
         match failed {
@@ -348,7 +386,7 @@ impl Updater {
                 Ok(())
             }
             Err(e) => {
-                let message = format!("Could not update to {version}: {e}");
+                let message = e.message(&format!("Could not update to {version}"));
                 self.change(|s| s.failed(message.clone()));
                 Err(ErrorView::other(message))
             }
@@ -415,8 +453,8 @@ impl<R: Runtime> PluginSource<R> {
 
 #[async_trait]
 impl<R: Runtime> Source for PluginSource<R> {
-    async fn check(&self) -> Result<Option<Version>, String> {
-        let update = self.updater()?.check().await.map_err(|e| e.to_string())?;
+    async fn check(&self) -> Result<Option<Version>, Failure> {
+        let update = self.updater()?.check().await.map_err(plugin_failure)?;
         let version = update
             .as_ref()
             .and_then(|u| Version::parse(&u.version).ok());
@@ -424,7 +462,7 @@ impl<R: Runtime> Source for PluginSource<R> {
         Ok(version)
     }
 
-    async fn install(&self, version: &Version, progress: OnProgress) -> Result<(), String> {
+    async fn install(&self, version: &Version, progress: OnProgress) -> Result<(), Failure> {
         let mut update = match self.found(version) {
             Some(u) => u,
             None => {
@@ -447,12 +485,12 @@ impl<R: Runtime> Source for PluginSource<R> {
                 || {},
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(plugin_failure)?;
         progress(Progress::Installing);
         tokio::task::spawn_blocking(move || update.install(data))
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+            .map_err(plugin_failure)
     }
 }
 
@@ -490,19 +528,19 @@ mod tests {
 
     #[async_trait]
     impl Source for Fake {
-        async fn check(&self) -> Result<Option<Version>, String> {
+        async fn check(&self) -> Result<Option<Version>, Failure> {
             self.checks.fetch_add(1, Ordering::SeqCst);
             let gate = self.gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.acquire().await.unwrap().forget();
             }
             if let Some(e) = self.check_fails.lock().unwrap().clone() {
-                return Err(e);
+                return Err(Failure::Other(e));
             }
             Ok(self.offered.lock().unwrap().clone())
         }
 
-        async fn install(&self, _: &Version, progress: OnProgress) -> Result<(), String> {
+        async fn install(&self, _: &Version, progress: OnProgress) -> Result<(), Failure> {
             self.installs.fetch_add(1, Ordering::SeqCst);
             progress(Progress::Downloaded {
                 bytes: 0,
@@ -513,7 +551,7 @@ mod tests {
                 total: Some(200),
             });
             if let Some(e) = self.fail.lock().unwrap().clone() {
-                return Err(e);
+                return Err(Failure::Other(e));
             }
             progress(Progress::Installing);
             Ok(())
@@ -1014,6 +1052,11 @@ mod tests {
         /// An app whose updater plugin reads `server`'s /latest.json, with the test key and
         /// InstaADE's other updater settings.
         fn plugin_app(server: &MockServer) -> tauri::App<tauri::test::MockRuntime> {
+            plugin_app_at(&server.uri())
+        }
+
+        /// `plugin_app` reading `<base>/latest.json`.
+        fn plugin_app_at(base: &str) -> tauri::App<tauri::test::MockRuntime> {
             let conf: serde_json::Value =
                 serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
             let mut context = tauri::test::mock_context(tauri::test::noop_assets());
@@ -1022,7 +1065,7 @@ mod tests {
                 serde_json::json!({
                     "pubkey": TEST_PUBKEY,
                     "requireSignedVersion": conf["plugins"]["updater"]["requireSignedVersion"],
-                    "endpoints": [format!("{}/latest.json", server.uri())],
+                    "endpoints": [format!("{base}/latest.json")],
                     // The test server speaks plain HTTP.
                     "dangerousInsecureTransportProtocol": true
                 }),
@@ -1057,9 +1100,9 @@ mod tests {
             let started = Instant::now();
             let e = updater.check_now().await.unwrap_err();
             assert!(started.elapsed() < Duration::from_secs(5));
-            assert!(
-                e.message.starts_with("Could not check for updates: "),
-                "{e:?}"
+            assert_eq!(
+                e.message,
+                "Could not check for updates. Check your connection."
             );
             let last = shown.lock().unwrap().last().cloned().unwrap();
             assert_eq!(last.step, UpdateStep::CheckFailed);
@@ -1073,6 +1116,22 @@ mod tests {
             let last = shown.lock().unwrap().last().cloned().unwrap();
             assert_eq!(last.step, UpdateStep::Available);
             assert_eq!(last.version.as_deref(), Some("9.0.0"));
+        }
+
+        #[tokio::test]
+        async fn a_check_with_no_connection_says_so_in_plain_text() {
+            // A closed local port: the check cannot be sent.
+            let app = plugin_app_at("http://127.0.0.1:9");
+            let source = PluginSource::new(app.handle().clone(), Arc::new(|| {}));
+            let (updater, shown, _) = updater_on(true, Arc::new(source));
+            let e = updater.check_now().await.unwrap_err();
+            assert_eq!(
+                e.message,
+                "Could not check for updates. Check your connection."
+            );
+            let last = shown.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(last.step, UpdateStep::CheckFailed);
+            assert_eq!(last.error, Some(e));
         }
 
         #[tokio::test]
@@ -1095,9 +1154,9 @@ mod tests {
             let started = Instant::now();
             let e = updater.install().await.unwrap_err();
             assert!(started.elapsed() < Duration::from_secs(5));
-            assert!(
-                e.message.starts_with("Could not update to 9.0.0: "),
-                "{e:?}"
+            assert_eq!(
+                e.message,
+                "Could not update to 9.0.0. Check your connection."
             );
             let last = shown.lock().unwrap().last().cloned().unwrap();
             assert_eq!(last.step, UpdateStep::Failed, "with Retry");
