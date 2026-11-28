@@ -171,8 +171,8 @@ pub struct AppState {
     pub progress: Option<ProgressView>,
     /// The old app (Instabox.app) left next to this one, offered to move to the Trash.
     pub old_app: Option<OldAppView>,
-    /// The guide that moves a sandbox T3 Code saved with its published port to the T3 proxy
-    /// (prototype, `INSTAADE_T3_PROXY`), while it shows.
+    /// The guide that moves a sandbox T3 Code saved with its published port to the T3 proxy,
+    /// while it shows.
     pub t3_switch: Option<T3SwitchView>,
     pub error: Option<ErrorView>,
     pub start_at_login: bool,
@@ -774,8 +774,8 @@ pub struct Core {
     ordinary_logged: std::sync::atomic::AtomicBool,
     /// The sandboxes and ADEs whose probe an Open installs now (`refresh_probe`).
     probing: Mutex<HashSet<(String, Ade)>>,
-    /// The T3 local proxy (prototype), with the `INSTAADE_T3_PROXY` it was started with. Set at
-    /// startup only when that is on.
+    /// The T3 local proxy, with the gate `INSTAADE_T3_PROXY` gave at startup. Set at startup
+    /// unless that turns it off.
     t3_proxy: OnceLock<(Arc<t3proxy::Hub>, t3proxy::Gate)>,
     /// Test only: the probe installs Opens started, so a test can wait for them.
     #[cfg(test)]
@@ -1021,27 +1021,42 @@ impl Core {
         self.client().ok()
     }
 
-    /// Turns the T3 local proxy on (prototype, `INSTAADE_T3_PROXY` as `gate`): Open in T3 Code
-    /// and Pair again pair T3 Code with it from here on.
+    /// Turns the T3 local proxy on, with `gate` (`INSTAADE_T3_PROXY`): Open in T3 Code, Pair
+    /// again and Install pair T3 Code with it from here on.
     pub fn set_t3_proxy(&self, hub: Arc<t3proxy::Hub>, gate: t3proxy::Gate) {
         let _ = self.t3_proxy.set((hub, gate));
     }
 
-    /// The T3 proxy when it pairs `ade` with T3 Code at `desktop`: only T3, only with the flag,
-    /// only for a tested T3 Code version unless the flag is `any`.
-    fn t3_proxy_for(&self, ade: Ade, desktop: Option<&str>) -> Option<Arc<t3proxy::Hub>> {
+    /// The T3 proxy when it pairs `ade` on sandbox `id` with T3 Code at `desktop`: only T3, only
+    /// for a T3 Code version the proxy was tried with unless `INSTAADE_T3_PROXY=any`. A sandbox
+    /// T3 Code already reaches through the proxy keeps it whatever the version, such as after
+    /// T3 Code updated itself: T3 Code refuses a pairing for an environment it saved under
+    /// another address.
+    async fn t3_proxy_for(
+        &self,
+        ade: Ade,
+        id: &str,
+        desktop: Option<&str>,
+    ) -> Option<Arc<t3proxy::Hub>> {
         if ade != Ade::T3 {
             return None;
         }
         let (hub, gate) = self.t3_proxy.get()?;
-        if !gate.takes(desktop) {
+        if gate.takes(desktop) {
+            return Some(hub.clone());
+        }
+        if hub.paired(id).await {
             self.log(format!(
-                "t3 proxy: T3 Code {} is not a version the proxy was tried with; pairing directly",
+                "t3 proxy: {id}: T3 Code reaches it through the proxy, which it keeps for T3 Code {}",
                 desktop.unwrap_or("(unknown)")
             ));
-            return None;
+            return Some(hub.clone());
         }
-        Some(hub.clone())
+        self.log(format!(
+            "t3 proxy: T3 Code {} is not a version the proxy was tried with; pairing directly",
+            desktop.unwrap_or("(unknown)")
+        ));
+        None
     }
 
     /// Pairs T3 Code with the proxy of running sandbox `id`.
@@ -1939,8 +1954,8 @@ impl Core {
                 // would only show "credential invalid".
                 pairing.map_err(ErrorView::from)?;
             }
-            let link = match self.t3_proxy_for(ade, version.as_deref()) {
-                // Prototype: T3 Code pairs with the sandbox's local proxy.
+            let link = match self.t3_proxy_for(ade, id, version.as_deref()).await {
+                // T3 Code pairs with the sandbox's local proxy.
                 Some(hub) => {
                     let link = self.proxy_pair_link(&hub, &client, id, account).await?;
                     if self.offer_t3_switch(&hub, id, account).await {
@@ -2280,8 +2295,8 @@ impl Core {
             // Like Open: a sandbox whose old setup would refuse this pairing is synced first,
             // and gets no link when that could not bring its setup up to date.
             let desktop = self.read_in(account, |i| i.sync_version(ade)).flatten();
-            let link = if let Some(hub) = self.t3_proxy_for(ade, desktop.as_deref()) {
-                // Prototype: T3 Code pairs with the sandbox's local proxy. The proxy pairs with
+            let link = if let Some(hub) = self.t3_proxy_for(ade, id, desktop.as_deref()).await {
+                // T3 Code pairs with the sandbox's local proxy. The proxy pairs with
                 // T3 there with DPoP, which needs the current setup just as T3 Code would: the
                 // same sync first, the same errors.
                 connect::ready_for_pairing_again(&client, ade, id, desktop.as_deref(), |v, out| {
@@ -2518,17 +2533,19 @@ impl Core {
                     _ if matches!(ade.open(), Open::Terminal(_)) => {
                         self.open_terminal(ade, &c.machine_id, account).await
                     }
-                    Some(link) => match self.t3_proxy_for(ade, Some(version)) {
-                        // Prototype: T3 Code pairs with the sandbox's local proxy instead.
-                        Some(hub) => match self.current_client() {
-                            Some(client) => self
-                                .proxy_pair_link(&hub, &client, &c.machine_id, account)
-                                .await
-                                .and_then(|l| self.open_for(account, &l).map(|()| None)),
-                            None => Err(not_signed_in()),
-                        },
-                        None => self.open_for(account, link).map(|()| None),
-                    },
+                    Some(link) => {
+                        match self.t3_proxy_for(ade, &c.machine_id, Some(version)).await {
+                            // T3 Code pairs with the sandbox's local proxy instead.
+                            Some(hub) => match self.current_client() {
+                                Some(client) => self
+                                    .proxy_pair_link(&hub, &client, &c.machine_id, account)
+                                    .await
+                                    .and_then(|l| self.open_for(account, &l).map(|()| None)),
+                                None => Err(not_signed_in()),
+                            },
+                            None => self.open_for(account, link).map(|()| None),
+                        }
+                    }
                     None => self.open_link(ade, &c.machine_id, account).await,
                 };
                 let out = self.settle_in(account, opened);
@@ -5497,7 +5514,7 @@ mod tests {
         assert_eq!(pairs(&server.received_requests().await.unwrap()), 2);
     }
 
-    /// Pair again through the T3 proxy (`INSTAADE_T3_PROXY=1`, T3 Code 0.1.13) on a sandbox
+    /// Pair again through the T3 proxy (on by default, T3 Code 0.1.13) on a sandbox
     /// with T3 0.1.13 and an older setup, whose refresh exits `code` with `stderr`. The proxy's
     /// own pairing fails here (the sandbox's descriptor answers 404): what matters is whether
     /// the refresh came first. The core's result and the API requests, in order.
@@ -5550,7 +5567,7 @@ mod tests {
             t3proxy::runtime::Tuning::default(),
             false,
         );
-        core.set_t3_proxy(hub, t3proxy::Gate::Tested);
+        core.set_t3_proxy(hub, t3proxy::Gate::parse(None));
         let r = core.pair_again("m1", None).await;
         (core, r, server.received_requests().await.unwrap())
     }
@@ -5587,7 +5604,7 @@ mod tests {
 
     /// A signed-in core with T3 Code 0.1.13 and sandbox m1 marked with T3 at its current
     /// setup, `connected` from this computer or not, and a recording clipboard. With `proxy`,
-    /// the T3 proxy is on (`INSTAADE_T3_PROXY=1`) with its state in `proxy`'s folder, and the
+    /// the T3 proxy is on (the default) with its state in `proxy`'s folder, and the
     /// mock server also answers as T3 on the sandbox, so the proxy pairs. The core, what it
     /// opened, what it copied and the server.
     async fn t3_switch_core(
@@ -5681,7 +5698,7 @@ mod tests {
                 t3proxy::runtime::Tuning::default(),
                 false,
             );
-            core.set_t3_proxy(hub, t3proxy::Gate::Tested);
+            core.set_t3_proxy(hub, t3proxy::Gate::parse(None));
         }
         (core, opened, copied, server)
     }
@@ -5785,6 +5802,12 @@ mod tests {
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
         assert!(proxy_link(&take(&opened)), "the proxy's pairing link opens");
         assert_eq!(core.state().t3_switch, None);
+        // T3 Code updated itself to a version the proxy was not tried with. It reaches this
+        // sandbox through the proxy, so it keeps it: T3 Code would refuse the published port.
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.14".into())));
+        assert_eq!(core.pair_again("m1", None).await, Ok(()));
+        assert!(proxy_link(&take(&opened)), "still the proxy's pairing link");
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
 
         // Done (or Don't show again): not offered again for that sandbox, also after a restart.
         let dir = tempfile::tempdir().unwrap();
@@ -5807,6 +5830,38 @@ mod tests {
         let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
         assert_eq!(core.pair_again("m1", None).await, Ok(()));
         assert!(proxy_link(&take(&opened)));
+        assert_eq!(core.state().t3_switch, None);
+    }
+
+    #[tokio::test]
+    async fn the_t3_proxy_is_on_by_default_only_for_the_t3_code_versions_it_was_tried_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, _server) = t3_switch_core(true, Some(dir.path())).await;
+        assert!(
+            core.t3_proxy_for(Ade::T3, "m1", Some("0.1.13"))
+                .await
+                .is_some()
+        );
+        assert!(
+            core.t3_proxy_for(Ade::Cmux, "m1", Some("0.1.13"))
+                .await
+                .is_none()
+        );
+        // T3 Code 0.1.10: the published port, as before, and no guide.
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
+        assert!(
+            core.t3_proxy_for(Ade::T3, "m1", Some("0.1.10"))
+                .await
+                .is_none()
+        );
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
+        let opened = take(&opened);
+        assert_eq!(opened.len(), 1);
+        assert!(
+            opened[0].starts_with("t3code://pair?pairingUrl=http")
+                && !opened[0].contains("localhost"),
+            "{opened:?}"
+        );
         assert_eq!(core.state().t3_switch, None);
     }
 

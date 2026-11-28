@@ -581,6 +581,15 @@ impl Hub {
         })
     }
 
+    /// T3 Code paired with the proxy of sandbox `id`: the proxy runs and holds a token T3 Code
+    /// got from it.
+    pub async fn paired(&self, id: &str) -> bool {
+        match self.runtime(id).await {
+            Some(rt) => !rt.record().client_tokens.is_empty(),
+            None => false,
+        }
+    }
+
     /// The user finished the guide of sandbox `id`, or turned it off: it is not due again.
     pub async fn finish_switch_guide(&self, id: &str) {
         if let Some(rt) = self.runtime(id).await {

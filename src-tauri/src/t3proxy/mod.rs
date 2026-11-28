@@ -3,8 +3,8 @@
 // in this directory. The gate, the instabox runtime (`runtime.rs`), the hub (`hub.rs`) and the
 // proxy's DPoP session upstream (`dpop.rs`) are InstaADE's own.
 
-//! PROTOTYPE, off by default: a local proxy between T3 Code and the T3 server on a sandbox.
-//! Only with `INSTAADE_T3_PROXY` set does anything here run (see `gate`).
+//! A local proxy between T3 Code and the T3 server on a sandbox. On by default, for the T3 Code
+//! versions it was tried with. `INSTAADE_T3_PROXY` turns it off or widens it (see `Gate`).
 //!
 //! T3 Code pairs with `http://localhost:<port>`, one fixed port per sandbox, instead of the
 //! sandbox's published port. The proxy holds the upstream WebSocket while someone uses T3 Code,
@@ -63,14 +63,15 @@ use threads::ThreadFlags;
 
 pub use hub::Hub;
 
-/// The environment variable that turns the prototype on. Unset (or anything else): InstaADE
-/// pairs T3 Code with the sandbox's published port, as before.
+/// The environment variable that changes the proxy, for developers. Unset, or anything else such
+/// as `1`: on, for the T3 Code versions in `TESTED_T3`. `any`: on for every version. `0` or
+/// `off`: off, and no proxy runs.
 pub const FLAG: &str = "INSTAADE_T3_PROXY";
 
-/// The T3 Code versions this prototype was tried with. `INSTAADE_T3_PROXY=1` uses the proxy
-/// for these only; `INSTAADE_T3_PROXY=any` for every version. The proxy talks to T3 on the
-/// sandbox with a DPoP session, which T3 has from 0.1.11 on (0.1.13 was tried). An older T3
-/// (0.1.10 was tried) gets a bearer session, only with `any`. Towards T3 Code the proxy takes
+/// The T3 Code versions the proxy was tried with. By default (and with `INSTAADE_T3_PROXY=1`)
+/// the proxy pairs these only; with `INSTAADE_T3_PROXY=any` every version. The proxy talks to T3
+/// on the sandbox with a DPoP session, which T3 has from 0.1.11 on (0.1.13 was tried). An older
+/// T3 (0.1.10 was tried) gets a bearer session, only with `any`. Towards T3 Code the proxy takes
 /// `Bearer` and `DPoP` tokens alike without checking the proof.
 pub const TESTED_T3: &[&str] = &["0.1.13"];
 
@@ -86,11 +87,12 @@ impl Gate {
         Gate::parse(std::env::var(FLAG).ok().as_deref())
     }
 
-    fn parse(value: Option<&str>) -> Gate {
+    /// `INSTAADE_T3_PROXY`: on for the tested versions unless it says `0`, `off` or `any`.
+    pub(crate) fn parse(value: Option<&str>) -> Gate {
         match value.map(str::trim) {
-            Some("1") => Gate::Tested,
+            Some("0") | Some("off") => Gate::Off,
             Some("any") => Gate::Any,
-            _ => Gate::Off,
+            _ => Gate::Tested,
         }
     }
 
@@ -634,12 +636,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_gate_is_off_unless_asked() {
-        assert_eq!(Gate::parse(None), Gate::Off);
-        assert_eq!(Gate::parse(Some("")), Gate::Off);
+    fn the_gate_is_on_for_the_tested_versions_unless_turned_off() {
+        // Unset, empty or anything else: on, for the tested versions only.
+        for v in [None, Some(""), Some("1"), Some("true"), Some("yes")] {
+            assert_eq!(Gate::parse(v), Gate::Tested, "{v:?}");
+        }
         assert_eq!(Gate::parse(Some("0")), Gate::Off);
-        assert_eq!(Gate::parse(Some("true")), Gate::Off);
-        assert_eq!(Gate::parse(Some("1")), Gate::Tested);
+        assert_eq!(Gate::parse(Some(" off ")), Gate::Off);
         assert_eq!(Gate::parse(Some("any")), Gate::Any);
         assert!(!Gate::Off.takes(Some("0.1.13")));
         assert!(Gate::Tested.takes(Some("0.1.13")));
