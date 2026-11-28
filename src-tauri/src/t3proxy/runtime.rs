@@ -290,6 +290,8 @@ pub struct Runtime {
     pub auth: Auth,
     power: watch::Sender<Power>,
     seen: Mutex<Option<Seen>>,
+    /// Whether the last read found its owner keeping the sandbox offline (`refusal`).
+    offline: watch::Sender<bool>,
     released: AtomicBool,
     /// One wake at a time; a release takes it too.
     waking: tokio::sync::Mutex<()>,
@@ -327,6 +329,7 @@ impl Runtime {
             auth: Auth::default(),
             power: watch::channel(Power::Unknown).0,
             seen: Mutex::new(None),
+            offline: watch::channel(false).0,
             released: AtomicBool::new(false),
             waking: tokio::sync::Mutex::new(()),
             wake_failure: Mutex::new(None),
@@ -555,6 +558,12 @@ impl Runtime {
         self.refusal().is_none()
     }
 
+    /// Changes as a read finds its owner keeping the sandbox offline, or no longer. The power
+    /// does not say: a sandbox the proxy released counts as `Stopped` either way.
+    pub fn subscribe_offline(&self) -> watch::Receiver<bool> {
+        self.offline.subscribe()
+    }
+
     pub fn save_cache(&self) {
         let result = {
             let cache = self.cache.lock().unwrap();
@@ -577,6 +586,10 @@ impl Runtime {
             revision: m.revision,
             auto_suspended: m.auto_suspended_at.is_some(),
         });
+        // After `seen`: a session told of the change reads the refusal it describes.
+        let offline = self.refusal().is_some();
+        self.offline
+            .send_if_modified(|cur| std::mem::replace(cur, offline) != offline);
     }
 
     /// Reads the sandbox and publishes its power.
