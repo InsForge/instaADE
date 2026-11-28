@@ -1165,6 +1165,41 @@ async fn the_switch_guide_is_due_until_t3_code_pairs_or_it_is_finished() {
 }
 
 #[tokio::test]
+async fn two_pairings_at_once_share_one_proxy() {
+    let (t3, upstream_url) = fake_t3(true).await;
+    let (_api, client) = instabox_api(&upstream_url, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(
+        dir.path().to_path_buf(),
+        FakeControl::new("running", true, t3.clone()),
+        Arc::new(MemoryTokenStore::default()),
+        tuning(Duration::from_secs(60)),
+        false,
+    );
+    // Pair again twice in a row: the second checks for a proxy before the first started one.
+    *hub.pause_after_check.lock().unwrap() = Some(Duration::from_millis(300));
+    let (a, b) = tokio::join!(
+        hub.pair_link(&client, "m_test", "qa"),
+        hub.pair_link(&client, "m_test", "qa"),
+    );
+    let port = |link: String| -> u16 {
+        let pairing: String =
+            url::form_urlencoded::parse(link.strip_prefix("t3code://pair?").unwrap().as_bytes())
+                .find(|(k, _)| k == "pairingUrl")
+                .unwrap()
+                .1
+                .into_owned();
+        let (base, _) = pairing.split_once("/pair#token=").unwrap();
+        base.strip_prefix("http://localhost:")
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let (a, b) = (port(a.unwrap()), port(b.unwrap()));
+    assert_eq!(a, b, "one proxy for the sandbox");
+}
+
+#[tokio::test]
 async fn pairing_goes_through_the_proxy() {
     let (t3, upstream_url) = fake_t3(true).await;
     // A T3 with DPoP: no bearer session is issued (no exec of `t3 auth session issue`).

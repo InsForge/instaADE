@@ -223,6 +223,11 @@ pub struct Hub {
     allow_bearer: bool,
     http: reqwest::Client,
     running: tokio::sync::Mutex<HashMap<String, Running>>,
+    /// Held from the check for a running proxy to its start, so a sandbox gets one proxy.
+    starting: tokio::sync::Mutex<()>,
+    /// Test only: a pause after that check, so two pairings meet there.
+    #[cfg(test)]
+    pub(super) pause_after_check: std::sync::Mutex<Option<Duration>>,
 }
 
 impl Hub {
@@ -241,6 +246,9 @@ impl Hub {
             allow_bearer,
             http: reqwest::Client::new(),
             running: tokio::sync::Mutex::new(HashMap::new()),
+            starting: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            pause_after_check: std::sync::Mutex::new(None),
         })
     }
 
@@ -282,6 +290,10 @@ impl Hub {
                 log_warn!(
                     "{id}: saved with a bearer session, which needs INSTAADE_T3_PROXY=any; not started"
                 );
+                continue;
+            }
+            let _starting = self.starting.lock().await;
+            if self.runtime(&id).await.is_some() {
                 continue;
             }
             let listener = match bind(record.port).await {
@@ -493,7 +505,15 @@ impl Hub {
             .to_owned();
         let environment_id = self.environment_id(&upstream).await?;
         let credential = self.credential_for(client, id, &upstream).await?;
+        // Two pairings at once (Pair again twice, say) share one proxy.
+        let starting = self.starting.lock().await;
         let existing = self.runtime(id).await;
+        #[cfg(test)]
+        let pause = *self.pause_after_check.lock().unwrap();
+        #[cfg(test)]
+        if let Some(d) = pause {
+            tokio::time::sleep(d).await;
+        }
         let rt = match existing {
             Some(rt) => {
                 rt.update_record(|r| {
@@ -526,6 +546,7 @@ impl Hub {
                 self.start(record, credential.clone(), listener).await?
             }
         };
+        drop(starting);
         // Open is its owner: the sandbox is held again, released or not, and resumed or started
         // whatever paused it.
         rt.user_action();
