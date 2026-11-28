@@ -1014,8 +1014,10 @@ async fn a_sandbox_its_owner_stopped_stays_stopped() {
     an_owner_s_pause_says_what_to_do("stopped", "Start it first: instabox start qa").await;
 }
 
-/// The sandbox released for being idle, then paused by its owner, as T3 Code stays open: the
-/// chat list still comes from the capture, and a Refresh ends with what to do.
+/// The sandbox released for being idle, then paused by its owner while T3 Code stays open, and
+/// T3 Code asks before the proxy reads the sandbox again: the chat list still comes from the
+/// capture, what waited for the next wake ends with what to do once a read sees the pause, and
+/// so does a Refresh.
 #[tokio::test]
 async fn a_pause_by_its_owner_after_a_release_keeps_the_capture_and_says_what_to_do() {
     let p = proxy("running", false, Duration::from_millis(400)).await;
@@ -1027,20 +1029,29 @@ async fn a_pause_by_its_owner_after_a_release_keeps_the_capture_and_says_what_to
     .await;
     assert_eq!(next(&mut ws).await["requestId"], "1");
     eventually("released", || p.rt.released()).await;
+    let reads = p.control.reads.lock().await;
     *p.control.state.lock().unwrap() = "suspended".into();
-    eventually("the pause is seen", || p.rt.refusal().is_some()).await;
 
     let shell = json!({"afterSequence": 5, "requestCompletionMarker": true});
     send(&mut ws, request("2", "orchestration.subscribeShell", shell)).await;
     let answer = next(&mut ws).await;
     assert_eq!(answer["requestId"], "2");
     assert_eq!(answer["values"], json!([{"kind": "synchronized"}]));
-    for (id, tag, payload) in own_asks().into_iter().skip(1) {
+    // Side information waits for the next wake while the sandbox seems to have paused itself.
+    let [_, preview, limits, refresh] = own_asks();
+    send(&mut ws, request(preview.0, preview.1, preview.2)).await;
+    let waited = tokio::time::timeout(Duration::from_millis(200), ws.next()).await;
+    assert!(waited.is_err(), "answered: {waited:?}");
+    drop(reads);
+    let answer = next(&mut ws).await;
+    assert_eq!(answer["requestId"], "o2");
+    let text = defect(&answer).unwrap_or_default().to_owned();
+    assert!(text.contains("instabox resume qa"), "{text}");
+    for (id, tag, payload) in [limits, refresh] {
         send(&mut ws, request(id, tag, payload)).await;
         let answer = next(&mut ws).await;
         assert_eq!(answer["requestId"], id, "{tag}");
-        let text = defect(&answer).unwrap_or_default();
-        assert!(text.contains("instabox resume qa"), "{tag}: {text}");
+        assert_eq!(defect(&answer), Some(text.as_str()), "{tag}");
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(p.control.wakes(), 0);

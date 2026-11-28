@@ -5,7 +5,8 @@
 //! its server. While it sleeps, or once the proxy released it, the proxy answers what it
 //! truthfully can (nothing changes on an idle sandbox) and wakes the sandbox for everything
 //! else, bar the side information a chat shows: that waits for the next wake. A sandbox its
-//! owner paused or stopped wakes for nothing, so what needs it fails at once with what to do.
+//! owner paused or stopped wakes for nothing, so what needs it fails with what to do as soon as
+//! a read of the sandbox shows that.
 //! After a wake it closes the socket once the calls in flight are answered, so T3 Code
 //! reconnects and resyncs on its own.
 //!
@@ -100,11 +101,16 @@ pub async fn run(sandbox: Arc<Runtime>, socket: WebSocket, client_query: String)
     s.settle();
 
     let mut power = s.m.subscribe_power();
+    let mut offline = s.m.subscribe_offline();
     let close = loop {
         let step = tokio::select! {
             Ok(()) = power.changed() => {
                 let now = *power.borrow_and_update();
                 s.on_power(now).await
+            }
+            Ok(()) = offline.changed() => {
+                let now = *offline.borrow_and_update();
+                s.on_offline(now).await
             }
             msg = down_rx.next() => match msg {
                 Some(Ok(DownMsg::Text(text))) => s.on_down(text.as_str()).await,
@@ -293,6 +299,34 @@ impl Session {
     async fn fail(&mut self, id: &Value, message: &str) -> Result<()> {
         self.failed = true;
         self.send(&exit_die(id, message)).await
+    }
+
+    /// Ends what waits for a wake only its owner starts: answered from what was recorded where
+    /// it can be, else failed with what to do.
+    async fn end_held(&mut self, offline: &str) -> Result<()> {
+        for req in std::mem::take(&mut self.held) {
+            if let Some(replies) = self.answer_locally(&req) {
+                for r in replies {
+                    self.send(&r).await?;
+                }
+                continue;
+            }
+            self.fail(&req["id"], offline).await?;
+        }
+        Ok(())
+    }
+
+    /// A read found its owner pausing or stopping the sandbox. One the proxy released counts as
+    /// asleep already, so its power does not change: what it holds for the next wake ends here.
+    /// In any other phase a wake or a settle under way reads the sandbox afresh.
+    async fn on_offline(&mut self, offline: bool) -> Step {
+        if offline
+            && self.phase == Phase::Asleep
+            && let Some(refusal) = self.m.refusal()
+        {
+            self.end_held(&refusal.to_string()).await?;
+        }
+        Ok(None)
     }
 
     /// T3 Code holds what only the live server corrects: streams answered from the cache, or
@@ -517,23 +551,16 @@ impl Session {
             Internal::Settled(_) => self.go_asleep().await?,
             Internal::Woke(Ok(())) => self.connect(),
             Internal::Woke(Err(e)) => {
-                // Its owner paused or stopped it: what waited meanwhile is answered from what
-                // was recorded where it can be, and the rest fails with what to do, as nothing
-                // may wait for the wake only its owner starts. Any other failure fails it all.
-                let offline = e.downcast_ref::<Offline>().map(ToString::to_string);
-                let msg = offline
-                    .clone()
-                    .unwrap_or_else(|| format!("The sandbox could not wake: {e:#}"));
-                for req in std::mem::take(&mut self.held) {
-                    if offline.is_some()
-                        && let Some(replies) = self.answer_locally(&req)
-                    {
-                        for r in replies {
-                            self.send(&r).await?;
+                // Its owner paused or stopped it: nothing may wait for the wake only its owner
+                // starts. Any other failure fails all that waited.
+                match e.downcast_ref::<Offline>() {
+                    Some(offline) => self.end_held(&offline.to_string()).await?,
+                    None => {
+                        let msg = format!("The sandbox could not wake: {e:#}");
+                        for req in std::mem::take(&mut self.held) {
+                            self.fail(&req["id"], &msg).await?;
                         }
-                        continue;
                     }
-                    self.fail(&req["id"], &msg).await?;
                 }
                 self.phase = Phase::Asleep;
             }
