@@ -581,13 +581,18 @@ impl Hub {
         })
     }
 
-    /// T3 Code paired with the proxy of sandbox `id`: the proxy runs and holds a token T3 Code
-    /// got from it.
+    /// T3 Code paired with the proxy of sandbox `id`: the proxy holds a token T3 Code got from
+    /// it, running or saved. A saved one counts too (before `start_saved` reached it, or when
+    /// it could not start): T3 Code knows the sandbox only by the proxy's address.
     pub async fn paired(&self, id: &str) -> bool {
-        match self.runtime(id).await {
-            Some(rt) => !rt.record().client_tokens.is_empty(),
-            None => false,
+        if let Some(rt) = self.runtime(id).await {
+            return !rt.record().client_tokens.is_empty();
         }
+        valid_id(id)
+            && std::fs::read(runtime::record_path(&self.dir.join(id)))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
+                .is_some_and(|r| !r.client_tokens.is_empty())
     }
 
     /// The user finished the guide of sandbox `id`, or turned it off: it is not due again.
@@ -738,6 +743,36 @@ mod tests {
         let second = hub.free_port().await.unwrap();
         assert_ne!(second.local_addr().unwrap().port(), port);
         assert!(bind(port).await.is_err(), "still held for its proxy");
+    }
+
+    #[tokio::test]
+    async fn a_saved_proxy_counts_as_paired_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |id: &str, tokens: &[&str]| {
+            let d = dir.path().join(id);
+            std::fs::create_dir_all(&d).unwrap();
+            let r = Record {
+                id: id.into(),
+                port: BASE_PORT,
+                client_tokens: tokens.iter().map(|t| t.to_string()).collect(),
+                ..Record::default()
+            };
+            std::fs::write(runtime::record_path(&d), serde_json::to_vec(&r).unwrap()).unwrap();
+        };
+        save("m_paired", &["sha"]);
+        save("m_never", &[]);
+        let hub = Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        );
+        // Nothing started: the saved records alone say it.
+        assert!(hub.paired("m_paired").await);
+        assert!(!hub.paired("m_never").await);
+        assert!(!hub.paired("m_none").await);
+        assert!(!hub.paired("../m_paired").await);
     }
 
     #[test]
