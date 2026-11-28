@@ -1482,12 +1482,6 @@ pre.banner-text {
   font-weight: 500;
   color: var(--muted);
 }
-.ade-menu-note {
-  padding: 6px 10px 6px 8px;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--muted);
-}
 .tag {
   flex-shrink: 0;
   height: 18px;
