@@ -27,6 +27,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 /// The bearer session of a T3 without DPoP.
 const UP_TOKEN: &str = "up-token-0123456789";
+/// A call the fake T3 never answers.
+const LONG_CALL: &str = "test.longCall";
 const CLIENT_TOKEN: &str = "client-token";
 
 fn now_secs() -> i64 {
@@ -361,6 +363,10 @@ async fn up_ws(
                 }
                 let tag = msg["tag"].as_str().unwrap_or_default().to_owned();
                 t3.tags.lock().unwrap().push(tag.clone());
+                // A long call: still in flight when the test acts.
+                if tag == LONG_CALL {
+                    continue;
+                }
                 let id = msg["id"].clone();
                 let reply = if tag.contains("subscribe") {
                     json!({"_tag": "Chunk", "requestId": id, "values": [{"kind": "snapshot"}]})
@@ -405,6 +411,8 @@ struct FakeControl {
     refuse_pairing: AtomicBool,
     /// A gate a test holds to keep reads of the sandbox waiting.
     reads: tokio::sync::Mutex<()>,
+    /// Reads of the sandbox fail, as when instabox does not answer.
+    fail_reads: AtomicBool,
 }
 
 impl FakeControl {
@@ -418,6 +426,7 @@ impl FakeControl {
             pairings_asked: AtomicUsize::new(0),
             refuse_pairing: AtomicBool::new(false),
             reads: tokio::sync::Mutex::new(()),
+            fail_reads: AtomicBool::new(false),
         })
     }
 
@@ -430,6 +439,9 @@ impl FakeControl {
 impl Control for FakeControl {
     async fn machine(&self, id: &str) -> Result<Machine, ControlError> {
         drop(self.reads.lock().await);
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(ControlError::Other("instabox did not answer".into()));
+        }
         let state = self.state.lock().unwrap().clone();
         let suspended =
             (state != "running" && self.auto_suspended).then_some("2026-11-27T10:00:00Z");
@@ -1123,6 +1135,108 @@ async fn a_sandbox_that_paused_itself_holds_side_information_and_wakes_for_a_ref
         "server.refreshProviders"
     );
     assert_eq!(p.control.wakes(), 1);
+}
+
+/// A background probe gets its last answer while the sandbox sleeps. Without one, a sandbox
+/// that paused itself says it sleeps; one its owner paused says what to do, and T3 Code asks
+/// again once it runs.
+#[tokio::test]
+async fn an_unrecorded_background_probe_says_what_to_do_only_when_its_owner_paused_it() {
+    let image = json!({"assetId": "a1"});
+    let probes = [
+        ("p1", "server.discoverSourceControl", json!({})),
+        ("p2", "agentSessions.scan", json!({})),
+        (
+            "p3",
+            "server.refreshProviders",
+            json!({"refreshModels": true}),
+        ),
+        // Recorded, but its bytes are not on this computer.
+        ("p4", "assets.createUrl", image.clone()),
+    ];
+    for owner in [false, true] {
+        let p = proxy("suspended", !owner, Duration::from_secs(60)).await;
+        let key = super::cache::request_key("assets.createUrl", &image);
+        let url = json!({"relativeUrl": "/api/assets/tok/a.png"});
+        p.rt.cache.lock().unwrap().record_unary(&key, 0, &url);
+        let mut ws = t3_code(p.port).await;
+        for (id, tag, payload) in probes.clone() {
+            send(&mut ws, request(id, tag, payload)).await;
+            let answer = next(&mut ws).await;
+            assert_eq!(answer["requestId"], id, "{tag}");
+            let text = defect(&answer).unwrap_or_default();
+            if owner {
+                assert!(text.starts_with("Sandbox offline: qa "), "{tag}: {text}");
+                assert!(text.contains("instabox resume qa"), "{tag}: {text}");
+            } else {
+                assert_eq!(text, "sandbox is asleep", "{tag}");
+            }
+        }
+        assert_eq!(p.control.wakes(), 0);
+        if owner {
+            p.rt.ensure_awake_for_open().await.unwrap();
+            assert_eq!(next(&mut ws).await, json!({"close": 1012}));
+        }
+    }
+}
+
+/// A call in flight as the sandbox pauses fails. When its owner pauses it, the call and the
+/// action that found it pausing say what to do; a sandbox pausing itself is unchanged.
+#[tokio::test]
+async fn a_call_in_flight_as_its_owner_pauses_the_sandbox_says_what_to_do() {
+    for owner in [false, true] {
+        let p = proxy("running", !owner, Duration::from_secs(60)).await;
+        let mut ws = t3_code(p.port).await;
+        send(&mut ws, request("1", LONG_CALL, json!({}))).await;
+        eventually("the call is upstream", || {
+            p.t3.tags.lock().unwrap().iter().any(|t| t == LONG_CALL)
+        })
+        .await;
+        *p.control.state.lock().unwrap() = "suspending".into();
+        eventually("the pause is read", || p.rt.is_stopping()).await;
+        send(&mut ws, archive("2")).await;
+        let mut answers = HashMap::new();
+        for _ in 0..2 {
+            let answer = next(&mut ws).await;
+            answers.insert(answer["requestId"].as_str().unwrap().to_owned(), answer);
+        }
+        if owner {
+            let text = defect(&answers["1"]).unwrap_or_default();
+            assert!(text.contains("instabox resume qa"), "{text}");
+            assert_eq!(defect(&answers["2"]), Some(text));
+            assert_eq!(p.control.wakes(), 0);
+        } else {
+            assert_eq!(defect(&answers["1"]), Some("The sandbox went to sleep"));
+            assert_eq!(
+                answers["2"]["exit"]["value"]["ok"],
+                "orchestration.dispatchCommand"
+            );
+            assert_eq!(p.control.wakes(), 1);
+        }
+    }
+}
+
+/// An action while instabox does not answer: for a sandbox its owner paused when last read,
+/// what to do; for one that paused itself, why it could not wake.
+#[tokio::test]
+async fn a_failed_read_of_a_sandbox_its_owner_paused_still_says_what_to_do() {
+    for owner in [false, true] {
+        let p = proxy("suspended", !owner, Duration::from_secs(60)).await;
+        let mut ws = t3_code(p.port).await;
+        send(&mut ws, request("0", "server.probe", json!({}))).await;
+        assert_eq!(next(&mut ws).await["requestId"], "0");
+        p.control.fail_reads.store(true, Ordering::SeqCst);
+        send(&mut ws, archive("1")).await;
+        let answer = next(&mut ws).await;
+        assert_eq!(answer["requestId"], "1");
+        let text = defect(&answer).unwrap_or_default();
+        if owner {
+            assert!(text.contains("instabox resume qa"), "{text}");
+        } else {
+            assert!(text.starts_with("The sandbox could not wake"), "{text}");
+        }
+        assert_eq!(p.control.wakes(), 0);
+    }
 }
 
 #[tokio::test]

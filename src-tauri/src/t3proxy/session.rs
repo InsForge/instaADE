@@ -297,8 +297,23 @@ impl Session {
 
     /// Fails a request that would wait for a wake that does not come.
     async fn fail(&mut self, id: &Value, message: &str) -> Result<()> {
+        let failure = self.failure(id, message);
+        self.send(&failure).await
+    }
+
+    /// What `fail` sends. T3 Code asks again after the resync it calls for.
+    fn failure(&mut self, id: &Value, message: &str) -> Value {
         self.failed = true;
-        self.send(&exit_die(id, message)).await
+        exit_die(id, message)
+    }
+
+    /// A failure for want of the sandbox: what to do while its owner keeps it offline, else
+    /// `asleep`, as for a sandbox that paused itself.
+    fn unanswered(&mut self, id: &Value, asleep: &str) -> Value {
+        match self.m.refusal() {
+            Some(offline) => self.failure(id, &offline.to_string()),
+            None => exit_die(id, asleep),
+        }
     }
 
     /// Ends what waits for a wake only its owner starts: answered from what was recorded where
@@ -397,10 +412,10 @@ impl Session {
                 tag != "assets.createUrl"
                     || assets::answer_path(self.m.dir(), v).is_some_and(|f| f.exists())
             });
-            return Some(vec![value.map_or_else(
-                || exit_die(id, "sandbox is asleep"),
-                |v| exit_success(id, v),
-            )]);
+            return Some(vec![match value {
+                Some(v) => exit_success(id, v),
+                None => self.unanswered(id, "sandbox is asleep"),
+            }]);
         }
         if classify::is_connection_stream(tag) {
             let mut items = self.m.cache.lock().unwrap().stream(&key)?;
@@ -551,9 +566,14 @@ impl Session {
             Internal::Settled(_) => self.go_asleep().await?,
             Internal::Woke(Ok(())) => self.connect(),
             Internal::Woke(Err(e)) => {
-                // Its owner paused or stopped it: nothing may wait for the wake only its owner
-                // starts. Any other failure fails all that waited.
-                match e.downcast_ref::<Offline>() {
+                // Its owner paused or stopped it, read now or before (a failed read, the cooldown
+                // after a failed wake): nothing may wait for the wake only its owner starts. Any
+                // other failure fails all that waited.
+                match e
+                    .downcast_ref::<Offline>()
+                    .cloned()
+                    .or_else(|| self.m.refusal())
+                {
                     Some(offline) => self.end_held(&offline.to_string()).await?,
                     None => {
                         let msg = format!("The sandbox could not wake: {e:#}");
@@ -773,8 +793,8 @@ impl Session {
             .collect();
         self.drop_upstream();
         for id in failed {
-            self.send(&exit_die(&id, "The sandbox went to sleep"))
-                .await?;
+            let failure = self.unanswered(&id, "The sandbox went to sleep");
+            self.send(&failure).await?;
         }
         Ok(())
     }
