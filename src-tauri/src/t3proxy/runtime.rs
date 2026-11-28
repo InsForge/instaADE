@@ -104,8 +104,9 @@ pub trait Control: Send + Sync {
     /// Resumes or starts the sandbox and returns once it runs.
     async fn wake(&self, id: &str) -> Result<(), String>;
     /// A one-time T3 pairing credential, issued on the running sandbox
-    /// (`dpop::PAIRING_SCRIPT`). Never logged.
-    async fn pairing_credential(&self, id: &str) -> Result<String, String>;
+    /// (`dpop::PAIRING_SCRIPT`). Never logged. An API failure stays in the error's chain, so
+    /// the app can tell one that got no answer (`errors::is_network`).
+    async fn pairing_credential(&self, id: &str) -> Result<String>;
 }
 
 /// What InstaADE keeps of a sandbox paired through the proxy, in `record.json`. No secret:
@@ -456,7 +457,7 @@ impl Runtime {
             .control
             .pairing_credential(&self.id)
             .await
-            .map_err(|e| anyhow!("pairing again: {e}"))?;
+            .context("pairing again")?;
         let out = dpop::exchange(
             &self.http,
             &self.upstream_url(),

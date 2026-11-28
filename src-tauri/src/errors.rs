@@ -11,12 +11,13 @@ use crate::sandbox::SandboxError;
 pub const NO_CONNECTION: &str = "Can't reach instabox. Check your connection.";
 
 /// Whether `e`, or an error it wraps, got no answer from a server: an API call with no
-/// answer (`api::Error::is_network`), or a request of the app's own that could not be sent
-/// or read. An answer with an HTTP status is never one.
+/// answer (`api::Error::is_network`), alone or in a `SandboxError`, or a request of the app's
+/// own that could not be sent or read. An answer with an HTTP status is never one.
 pub fn is_network(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<api::Error>()
             .is_some_and(api::Error::is_network)
+            || matches!(c.downcast_ref::<SandboxError>(), Some(SandboxError::Api(a)) if a.is_network())
             || c.downcast_ref::<reqwest::Error>().is_some_and(|r| {
                 r.status().is_none()
                     && (r.is_connect() || r.is_timeout() || r.is_request() || r.is_body())
@@ -228,6 +229,15 @@ mod tests {
     async fn anyhow_errors_with_no_answer_anywhere_in_the_chain_show_plain_text() {
         let wrapped = anyhow::Error::new(no_answer()).context("Could not forward port 1455");
         assert_eq!(ErrorView::from_anyhow(&wrapped), ErrorView::no_connection());
+        // A wake that got no answer, as an agent sign-in's `ensure_running(..)?` passes it on.
+        let woke = anyhow::Error::new(SandboxError::Api(no_answer()));
+        assert_eq!(ErrorView::from_anyhow(&woke), ErrorView::no_connection());
+        assert_eq!(
+            SandboxError::Api(no_answer()).to_string(),
+            NO_CONNECTION,
+            "its text for people, as the T3 proxy passes it to T3 Code"
+        );
+        assert_eq!(SandboxError::Api(api_err(409, "c")).to_string(), "msg");
 
         // A request of the app's own, to a closed local port.
         let sent = reqwest::get("http://127.0.0.1:9/").await.unwrap_err();

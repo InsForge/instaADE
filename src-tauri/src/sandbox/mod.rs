@@ -67,6 +67,7 @@ impl fmt::Display for SandboxError {
                     ade.name()
                 )
             }
+            SandboxError::Api(e) if e.is_network() => f.write_str(crate::errors::NO_CONNECTION),
             SandboxError::Api(e) => write!(f, "{}", e.message),
         }
     }

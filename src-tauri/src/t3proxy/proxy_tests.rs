@@ -444,10 +444,10 @@ impl Control for FakeControl {
         Ok(())
     }
 
-    async fn pairing_credential(&self, _id: &str) -> Result<String, String> {
+    async fn pairing_credential(&self, _id: &str) -> anyhow::Result<String> {
         self.pairings_asked.fetch_add(1, Ordering::SeqCst);
         if self.refuse_pairing.load(Ordering::SeqCst) {
-            return Err("t3 auth pairing create failed".into());
+            anyhow::bail!("t3 auth pairing create failed");
         }
         Ok(self.t3.mint_pairing())
     }

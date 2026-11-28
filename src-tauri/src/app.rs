@@ -5686,6 +5686,43 @@ mod tests {
         (core, opened, copied, server)
     }
 
+    #[tokio::test]
+    async fn a_dpop_pairing_through_the_t3_proxy_whose_exec_gets_no_answer_shows_plain_text() {
+        let (core, opened, _, server) = t3_switch_core(false, None).await;
+        // T3 on the sandbox answers and takes DPoP. Only the proxy's own exec of
+        // `t3 auth pairing create` is dropped without an answer.
+        let lost = Flaky::start(&server).await;
+        lost.drop_next(usize::MAX);
+        let session = Session::load_from(
+            &lost.base,
+            Some("ibk_test".into()),
+            Arc::new(MemoryStore::default()),
+        )
+        .unwrap();
+        let client = Client::new(lost.base.clone(), Arc::new(session));
+        let dir = tempfile::tempdir().unwrap();
+        let hub = t3proxy::Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(t3proxy::hub::Instabox::new(Arc::new(move || {
+                Some(client.clone())
+            }))),
+            Arc::new(t3proxy::hub::MemoryTokenStore::default()),
+            t3proxy::runtime::Tuning::default(),
+            false,
+        );
+        core.set_t3_proxy(hub, t3proxy::Gate::Tested);
+
+        let e = core.pair_again("m1", None).await.unwrap_err();
+        assert_eq!(e, ErrorView::no_connection());
+        assert_eq!(core.state().error, Some(e));
+        assert!(take(&opened).is_empty(), "nothing opens");
+        let asked = requests(&server).await;
+        assert!(
+            asked.contains(&"GET /api/auth/session".to_string()),
+            "the DPoP check ran first: {asked:?}"
+        );
+    }
+
     fn take(list: &Mutex<Vec<String>>) -> Vec<String> {
         std::mem::take(&mut *list.lock().unwrap())
     }

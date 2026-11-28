@@ -51,6 +51,8 @@ impl Control for Instabox {
         client.machine(id).await.map_err(|e| {
             if e.status == 404 {
                 ControlError::Gone
+            } else if e.is_network() {
+                ControlError::Other(crate::errors::NO_CONNECTION.into())
             } else {
                 ControlError::Other(e.message)
             }
@@ -65,8 +67,8 @@ impl Control for Instabox {
             .map_err(|e| e.to_string())
     }
 
-    async fn pairing_credential(&self, id: &str) -> Result<String, String> {
-        let client = (self.client)().ok_or("You are not signed in")?;
+    async fn pairing_credential(&self, id: &str) -> Result<String> {
+        let client = (self.client)().context("You are not signed in")?;
         let r = client
             .exec(
                 id,
@@ -76,15 +78,14 @@ impl Control for Instabox {
                 },
             )
             .await
-            .map_err(|e| e.message)?;
+            .map_err(api_failure)?;
         if r.exit_code != 0 || r.timed_out {
-            return Err(format!(
+            bail!(
                 "t3 auth pairing create failed: {}",
                 crate::sandbox::connect::tail_lines(&r.stderr)
-            ));
+            );
         }
-        dpop::parse_pairing_credential(&r.stdout)
-            .ok_or_else(|| "T3 printed no pairing credential".to_string())
+        dpop::parse_pairing_credential(&r.stdout).context("T3 printed no pairing credential")
     }
 }
 
@@ -406,11 +407,7 @@ impl Hub {
     /// sandbox, traded for a token bound to the key.
     async fn pair_dpop(&self, id: &str, upstream: &str) -> Result<Credential> {
         let key = DpopKey::generate()?;
-        let pairing = self
-            .control
-            .pairing_credential(id)
-            .await
-            .map_err(|e| anyhow!(e))?;
+        let pairing = self.control.pairing_credential(id).await?;
         let (token, expires_at) = dpop::exchange(
             &self.http,
             upstream,
@@ -635,6 +632,49 @@ mod tests {
         let e = api_failure(err(502, "http_502"));
         assert!(!crate::errors::is_network(&e));
         assert_eq!(e.to_string(), "error sending request", "only the message");
+    }
+
+    /// The app's control on an API that drops every request without an answer.
+    async fn control_with_no_answer() -> Instabox {
+        use tokio::io::AsyncReadExt;
+        struct Key;
+        #[async_trait]
+        impl crate::api::Credentials for Key {
+            async fn bearer(&self) -> api::Result<String> {
+                Ok("ibk_test".into())
+            }
+            async fn refreshed(&self) -> api::Result<String> {
+                Ok("ibk_test".into())
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut dropped, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = dropped.read(&mut [0u8; 4096]).await;
+                });
+            }
+        });
+        let client = Client::new(base, Arc::new(Key));
+        Instabox::new(Arc::new(move || Some(client.clone())))
+    }
+
+    #[tokio::test]
+    async fn the_controls_api_failures_with_no_answer_stay_recognizable() {
+        let control = control_with_no_answer().await;
+        // The DPoP pairing's `t3 auth pairing create`, through exec.
+        let e = control.pairing_credential("m_test").await.unwrap_err();
+        assert!(crate::errors::is_network(&e), "{e:#}");
+        // What T3 Code is told when the sandbox cannot be read or woken.
+        match control.machine("m_test").await {
+            Err(ControlError::Other(m)) => assert_eq!(m, crate::errors::NO_CONNECTION),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            control.wake("m_test").await,
+            Err(crate::errors::NO_CONNECTION.to_string())
+        );
     }
 
     #[test]
