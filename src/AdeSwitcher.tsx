@@ -122,8 +122,6 @@ export default function AdeSwitcher({ state, mode, open, onOpenChange, onChoose 
               <span className="tag">Coming soon</span>
             </button>
           ))}
-          <div className="menu-sep" role="separator" />
-          <p className="ade-menu-note">Switching changes the background and the actions on each sandbox. Every sandbox stays in the list.</p>
         </div>,
         container,
       )}
