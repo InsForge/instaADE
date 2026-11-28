@@ -44,6 +44,13 @@ const VISIBLE_REFRESH: Duration = Duration::from_secs(5);
 const HIDDEN_REFRESH: Duration = Duration::from_secs(30);
 /// Account data and the desktop ADE versions are read this often.
 pub const FULL_REFRESH: Duration = Duration::from_secs(300);
+/// A full refresh reads the machines or the account once more this long after the read got no
+/// answer. Short under test so tests do not wait.
+const REFRESH_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(2)
+};
 /// The longest a quit waits to clear a copied secret.
 const QUIT_WAIT: Duration = Duration::from_secs(1);
 /// The longest the probe install an Open starts may run on the sandbox (`Core::refresh_probe`).
@@ -594,6 +601,10 @@ struct Inner {
     /// `Core::transition` moves it, under the account lock. A flow that started under an
     /// older count must not act or write.
     account: u64,
+    /// The error a failed full refresh put in `state.error`. The next successful full refresh
+    /// clears `state.error` while it still holds exactly this. A user action's result (`settle`)
+    /// takes the error line over and forgets it.
+    refresh_error: Option<ErrorView>,
 }
 
 impl Inner {
@@ -641,6 +652,37 @@ impl Inner {
             && p.error == self.state.error
         {
             self.state.error = None;
+        }
+    }
+
+    /// A user action's result on the error line (`Core::settle`): a failure shows, a success
+    /// clears it. Either way the line is the action's now, so no refresh clears it.
+    fn settle<T>(&mut self, r: &Res<T>) {
+        match r {
+            Ok(_) => self.state.error = None,
+            Err(e) => self.state.error = Some(e.clone()),
+        }
+        self.refresh_error = None;
+        self.session_flags();
+    }
+
+    /// The end of a full refresh: with `failure`, shows it, unless the error line holds
+    /// another error, such as a user action's, which stays. Without, clears the error the last
+    /// failed full refresh showed, if the line still holds it.
+    fn end_full_refresh(&mut self, failure: Option<ErrorView>) {
+        let ours = self.state.error.is_some() && self.state.error == self.refresh_error;
+        match failure {
+            Some(e) if ours || self.state.error.is_none() => {
+                self.state.error = Some(e.clone());
+                self.refresh_error = Some(e);
+            }
+            Some(_) => {}
+            None => {
+                if ours {
+                    self.state.error = None;
+                }
+                self.refresh_error = None;
+            }
         }
     }
 
@@ -793,10 +835,6 @@ async fn detect_each(
     found
 }
 
-fn anyhow_view(e: &anyhow::Error) -> ErrorView {
-    ErrorView::other(format!("{e:#}"))
-}
-
 fn account_changed() -> ErrorView {
     ErrorView::other("The account changed. Nothing was done.")
 }
@@ -888,6 +926,7 @@ impl Core {
                 session: None,
                 client: None,
                 account: 0,
+                refresh_error: None,
             }),
         }
     }
@@ -1023,9 +1062,13 @@ impl Core {
             })
             .flatten()
             .unwrap_or_else(|| id.to_string());
-        hub.pair_link(client, id, &name)
-            .await
-            .map_err(|e| ErrorView::other(format!("The T3 proxy could not pair: {e:#}")))
+        hub.pair_link(client, id, &name).await.map_err(|e| {
+            if crate::errors::is_network(&e) {
+                ErrorView::no_connection()
+            } else {
+                ErrorView::other(format!("The T3 proxy could not pair: {e:#}"))
+            }
+        })
     }
 
     fn gate(self: &Arc<Self>, account: u64) -> FlowGate {
@@ -1132,6 +1175,7 @@ impl Core {
             });
             i.state.signed_in = signed_in;
             i.state.error = error.clone().map(ErrorView::other);
+            i.refresh_error = None;
             (i.account, i.state.clone())
         };
         drop(account_lock);
@@ -1241,13 +1285,7 @@ impl Core {
     /// comes after an await: that is `settle_in`. It never waits for the account lock, so the
     /// synchronous commands on the main thread never block on it.
     pub fn settle<T>(&self, r: Res<T>) -> Res<T> {
-        self.update(|i| {
-            match &r {
-                Ok(_) => i.state.error = None,
-                Err(e) => i.state.error = Some(e.clone()),
-            }
-            i.session_flags();
-        });
+        self.update(|i| i.settle(&r));
         r
     }
 
@@ -1256,13 +1294,7 @@ impl Core {
     /// of the state change.
     fn settle_in<T>(&self, account: u64, r: Res<T>) -> Res<T> {
         self.step("settle");
-        self.update_in(account, |i| {
-            match &r {
-                Ok(_) => i.state.error = None,
-                Err(e) => i.state.error = Some(e.clone()),
-            }
-            i.session_flags();
-        });
+        self.update_in(account, |i| i.settle(&r));
         r
     }
 
@@ -1302,10 +1334,15 @@ impl Core {
             return (Vec::new(), None);
         };
         let full = full || no_me;
-        let machines = client.machines().await;
+        let machines = if full {
+            self.read_again_on_no_answer("machines", || client.machines())
+                .await
+        } else {
+            client.machines().await
+        };
         let account_reads = if full {
             let (me, orgs, templates, snapshots) = tokio::join!(
-                client.me(),
+                self.read_again_on_no_answer("me", || client.me()),
                 client.orgs(),
                 client.templates(),
                 client.snapshots()
@@ -1362,15 +1399,38 @@ impl Core {
                 found = desktop;
             }
             i.rebuild();
-            // A failed poll is silent; only a failed full read shows.
-            if let (true, Some(e)) = (was_full, failure) {
-                i.state.error = Some(e);
+            // A failed poll is silent; only a full read shows its failure, and its success
+            // clears it.
+            if was_full {
+                i.end_full_refresh(failure);
             }
             let jobs = i.set_desktop_versions(found);
             i.session_flags();
             (jobs, listed)
         });
         jobs.unwrap_or_default()
+    }
+
+    /// A full refresh's `read` of `what`, once more after `REFRESH_RETRY` when it got no answer
+    /// (`api::Error::is_network`), so one lost request shows nothing. An answer from the
+    /// server, with any status, is final. reqwest's text goes to the log.
+    async fn read_again_on_no_answer<T, F, Fut>(&self, what: &str, read: F) -> crate::api::Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = crate::api::Result<T>>,
+    {
+        match read().await {
+            Err(e) if e.is_network() => {
+                self.log(format!("refresh: no answer for {what}, reading again: {e}"));
+                tokio::time::sleep(REFRESH_RETRY).await;
+                let again = read().await;
+                if let Err(e) = &again {
+                    self.log(format!("refresh: {what} failed again: {e}"));
+                }
+                again
+            }
+            r => r,
+        }
     }
 
     /// The connected set of `user` from disk, when it is not the one in use.
@@ -2637,7 +2697,7 @@ impl Core {
                 &gate,
             )
             .await
-            .map_err(|e| anyhow_view(&e))
+            .map_err(|e| ErrorView::from_anyhow(&e))
         };
         self.act(account, r).await
     }
@@ -2713,7 +2773,7 @@ impl Core {
             Arc::new(self.gate(account)),
         )
         .await
-        .map_err(|e| anyhow_view(&e));
+        .map_err(|e| ErrorView::from_anyhow(&e));
         let out = self.settle_in(account, r);
         self.refresh_mcp().await;
         out
@@ -3321,6 +3381,248 @@ mod tests {
         sign_in_as(&again, &base, 7);
         again.refresh(false).await;
         assert!(again.lock().data.connected.contains("m1"), "kept on disk");
+    }
+
+    /// `listing_server`, which also answers `/v1/me`: a full refresh on it succeeds.
+    async fn account_server() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, _) = listing_server().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "userId": 7, "login": "alex",
+                "org": {"id": "org-me", "tier": "free", "kind": "personal"}
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A local front for a mock API that drops the next connections it gets, after reading
+    /// the request and without an answer, as a lost network does, and passes the rest through.
+    struct Flaky {
+        base: Url,
+        drops: Arc<Mutex<usize>>,
+    }
+
+    impl Flaky {
+        async fn start(server: &wiremock::MockServer) -> Flaky {
+            use tokio::io::AsyncReadExt;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let target = *server.address();
+            let drops = Arc::new(Mutex::new(0usize));
+            let left = drops.clone();
+            tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    let dropped = {
+                        let mut n = left.lock().unwrap();
+                        let some_left = *n > 0;
+                        if some_left {
+                            *n -= 1;
+                        }
+                        some_left
+                    };
+                    tokio::spawn(async move {
+                        if dropped {
+                            let _ = inbound.read(&mut [0u8; 4096]).await;
+                            return;
+                        }
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            });
+            Flaky { base, drops }
+        }
+
+        /// Drops the next `n` new connections; `usize::MAX`: every one until set again. A
+        /// connection the client keeps from before still works.
+        fn drop_next(&self, n: usize) {
+            *self.drops.lock().unwrap() = n;
+        }
+    }
+
+    /// A core signed in on `flaky`, whose account is known.
+    fn core_behind(flaky: &Flaky) -> Arc<Core> {
+        let core = core_on(
+            flaky.base.clone(),
+            Arc::new(MemoryConnectedStore::default()),
+        );
+        sign_in_as(&core, &flaky.base, 7);
+        core
+    }
+
+    #[tokio::test]
+    async fn a_read_with_no_answer_runs_once_more_and_an_answer_never_does() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let core = core_with(Arc::new(MemoryConnectedStore::default()));
+        let err = |status: u16, code: &str| crate::api::Error {
+            status,
+            code: code.into(),
+            message: "m".into(),
+            retryable: true,
+            retry_after: None,
+        };
+        let calls = &AtomicUsize::new(0);
+
+        let once_lost = core
+            .read_again_on_no_answer("me", move || async move {
+                match calls.fetch_add(1, SeqCst) {
+                    0 => Err(err(0, "network")),
+                    _ => Ok(1),
+                }
+            })
+            .await;
+        assert_eq!((once_lost, calls.swap(0, SeqCst)), (Ok(1), 2));
+
+        let always_lost = core
+            .read_again_on_no_answer("me", move || async move {
+                calls.fetch_add(1, SeqCst);
+                Err::<(), _>(err(0, "network"))
+            })
+            .await;
+        assert!(always_lost.unwrap_err().is_network());
+        assert_eq!(calls.swap(0, SeqCst), 2, "once more only");
+
+        for answer in [err(503, "http_503"), err(401, "unauthenticated")] {
+            let status = answer.status;
+            let r = core
+                .read_again_on_no_answer("me", move || {
+                    let answer = answer.clone();
+                    async move {
+                        calls.fetch_add(1, SeqCst);
+                        Err::<(), _>(answer)
+                    }
+                })
+                .await;
+            assert_eq!(r.unwrap_err().status, status);
+            assert_eq!(calls.swap(0, SeqCst), 1, "an answer is final");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_lost_once_in_a_full_refresh_is_read_again_and_shows_nothing() {
+        let server = account_server().await;
+        let flaky = Flaky::start(&server).await;
+        let core = core_behind(&flaky);
+        flaky.drop_next(1);
+        core.refresh(true).await;
+        assert_eq!(core.state().error, None);
+        let reads = requests(&server).await;
+        assert_eq!(
+            reads.iter().filter(|r| *r == "GET /v1/machines").count(),
+            1,
+            "the lost read never reached the API, the second did: {reads:?}"
+        );
+        assert!(reads.contains(&"GET /v1/me".to_string()), "{reads:?}");
+    }
+
+    #[tokio::test]
+    async fn a_full_refresh_with_no_answer_shows_plain_text_and_logs_reqwests() {
+        // A closed local port: no request gets an answer.
+        let core = core_with(Arc::new(MemoryConnectedStore::default()));
+        sign_in_as(&core, &Url::parse("http://127.0.0.1:9/").unwrap(), 7);
+        core.refresh(false).await;
+        assert_eq!(core.state().error, None, "a poll stays silent");
+        assert!(core.logs.lock().unwrap().is_empty(), "and logs nothing");
+
+        core.refresh(true).await;
+        let e = core.state().error.expect("error shown");
+        assert_eq!(e, ErrorView::no_connection());
+        assert_eq!(e.message, "Can't reach instabox. Check your connection.");
+        let logs = core.logs.lock().unwrap().clone();
+        for start in [
+            "refresh: no answer for machines, reading again: network (0): ",
+            "refresh: machines failed again: network (0): ",
+            "refresh: no answer for me, reading again: network (0): ",
+            "refresh: me failed again: network (0): ",
+        ] {
+            assert!(
+                logs.iter().any(|l| l.starts_with(start)),
+                "{start} {logs:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_full_refresh_that_works_clears_the_error_a_refresh_showed() {
+        let server = account_server().await;
+        let flaky = Flaky::start(&server).await;
+        let core = core_behind(&flaky);
+        flaky.drop_next(usize::MAX);
+        core.refresh(true).await;
+        assert_eq!(core.state().error, Some(ErrorView::no_connection()));
+
+        flaky.drop_next(0);
+        core.refresh(false).await;
+        assert_eq!(
+            core.state().error,
+            Some(ErrorView::no_connection()),
+            "a poll reads no account, so it leaves it"
+        );
+        core.refresh(true).await;
+        assert_eq!(core.state().error, None);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_neither_replaces_nor_clears_an_actions_error() {
+        let server = account_server().await;
+        let flaky = Flaky::start(&server).await;
+        let core = core_behind(&flaky);
+        let boom = ErrorView::other("boom");
+        flaky.drop_next(usize::MAX);
+        let _ = core.settle::<()>(Err(boom.clone()));
+        core.refresh(true).await;
+        assert_eq!(core.state().error, Some(boom.clone()), "not replaced");
+
+        // A refresh's error, then an action that fails the same way: the line is the action's.
+        let _ = core.settle(Ok(()));
+        core.refresh(true).await;
+        assert_eq!(core.state().error, Some(ErrorView::no_connection()));
+        let _ = core.settle::<()>(Err(ErrorView::no_connection()));
+
+        flaky.drop_next(0);
+        core.refresh(true).await;
+        assert_eq!(
+            core.state().error,
+            Some(ErrorView::no_connection()),
+            "the action's error stays"
+        );
+        let _ = core.settle::<()>(Err(boom.clone()));
+        core.refresh(true).await;
+        assert_eq!(core.state().error, Some(boom), "not cleared");
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_an_http_error_is_not_read_again() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = account_server().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": {"code": "unavailable", "message": "Try again soon.", "retryable": true}
+            })))
+            // Ahead of the listing's answer.
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = Url::parse(&server.uri()).unwrap();
+        let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+        sign_in_as(&core, &base, 7);
+        core.refresh(true).await;
+        let e = core.state().error.expect("error shown");
+        assert_eq!(
+            (e.message.as_str(), e.code.as_deref()),
+            ("Try again soon.", Some("unavailable"))
+        );
+        server.verify().await;
+        assert!(core.logs.lock().unwrap().is_empty(), "{:?}", core.logs);
     }
 
     #[test]

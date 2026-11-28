@@ -111,7 +111,7 @@ fn is_transient(e: &api::Error) -> bool {
     if e.code == "machine_cooldown" {
         return false;
     }
-    e.code == "network" || (e.status != 0 && (e.retryable || e.status >= 500))
+    e.is_network() || (e.status != 0 && (e.retryable || e.status >= 500))
 }
 
 fn minutes_from_seconds(secs: i64) -> i64 {

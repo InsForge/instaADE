@@ -10,7 +10,7 @@
 use super::dpop::{self, Credential, DpopKey};
 use super::runtime::{self, Control, ControlError, Record, Runtime, Tuning};
 use crate::ade::t3;
-use crate::api::{Client, ExecRequest, Machine};
+use crate::api::{self, Client, ExecRequest, Machine};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -180,6 +180,16 @@ pub fn parse_token(stdout: &str) -> Option<String> {
             c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+' | '/' | '=')
         });
     ok.then(|| line.to_string())
+}
+
+/// An API failure of the pairing: its message, or the error itself when it got no answer, so
+/// the app shows its plain text for that (`errors::is_network`).
+fn api_failure(e: api::Error) -> anyhow::Error {
+    if e.is_network() {
+        e.into()
+    } else {
+        anyhow!(e.message)
+    }
 }
 
 /// A sandbox id fit to name a folder.
@@ -377,7 +387,7 @@ impl Hub {
                 },
             )
             .await
-            .map_err(|e| anyhow!(e.message))?;
+            .map_err(api_failure)?;
         if r.exit_code != 0 || r.timed_out {
             bail!(
                 "T3 did not issue a session for the proxy: {}",
@@ -467,7 +477,7 @@ impl Hub {
         let upstream = client
             .publish_port(id, t3::PORT)
             .await
-            .map_err(|e| anyhow!(e.message))?
+            .map_err(api_failure)?
             .url
             .trim_end_matches('/')
             .to_owned();
@@ -606,6 +616,25 @@ mod tests {
         for bad in ["", "..", "a/b", "a b", &"x".repeat(65)] {
             assert!(!valid_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_pairing_api_failure_with_no_answer_stays_one() {
+        let err = |status: u16, code: &str| api::Error {
+            status,
+            code: code.into(),
+            message: "error sending request".into(),
+            retryable: true,
+            retry_after: None,
+        };
+        let e = api_failure(err(0, "network")).context("pairing");
+        assert_eq!(
+            crate::errors::ErrorView::from_anyhow(&e),
+            crate::errors::ErrorView::no_connection()
+        );
+        let e = api_failure(err(502, "http_502"));
+        assert!(!crate::errors::is_network(&e));
+        assert_eq!(e.to_string(), "error sending request", "only the message");
     }
 
     #[test]
