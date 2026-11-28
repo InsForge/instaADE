@@ -162,7 +162,7 @@ pub fn run() {
                 login::quote_windows_run_entry(&handle.package_info().name);
             }
             core.set_start_at_login(starts_at_login);
-            // Prototype, off unless INSTAADE_T3_PROXY is set: the T3 local proxy.
+            // The T3 local proxy: on unless INSTAADE_T3_PROXY turns it off.
             let gate = t3proxy::Gate::from_env();
             if gate.on() {
                 let source: t3proxy::hub::ClientSource = {

@@ -36,8 +36,7 @@ semver = "1"
 plist = "1"
 # Paradev's host id is an HMAC-SHA256. rustls already depends on it.
 ring = "0.17"
-# The T3 local proxy (prototype, behind INSTAADE_T3_PROXY): its localhost server and its
-# WebSockets to the sandbox.
+# The T3 local proxy: its localhost server and its WebSockets to the sandbox.
 axum = { version = "0.8", features = ["ws"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
