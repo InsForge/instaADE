@@ -193,6 +193,13 @@ fn api_failure(e: api::Error) -> anyhow::Error {
     }
 }
 
+/// The saved port `port` of a sandbox, bound for its proxy.
+async fn bind(port: u16) -> Result<TcpListener> {
+    TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("port {port} is taken"))
+}
+
 /// A sandbox id fit to name a folder.
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -277,7 +284,14 @@ impl Hub {
                 );
                 continue;
             }
-            if let Err(e) = self.start(record, credential).await {
+            let listener = match bind(record.port).await {
+                Ok(l) => l,
+                Err(e) => {
+                    log_warn!("{id}: {e:#}");
+                    continue;
+                }
+            };
+            if let Err(e) = self.start(record, credential, listener).await {
                 log_warn!("{id}: {e:#}");
             }
         }
@@ -288,16 +302,14 @@ impl Hub {
         self.running.lock().await.get(id).map(|r| r.runtime.clone())
     }
 
-    /// Serves `record` on its port and follows its sandbox.
+    /// Serves `record` on `listener`, bound to its port, and follows its sandbox.
     async fn start(
         self: &Arc<Self>,
         record: Record,
         credential: Credential,
+        listener: TcpListener,
     ) -> Result<Arc<Runtime>> {
         let id = record.id.clone();
-        let listener = TcpListener::bind(("127.0.0.1", record.port))
-            .await
-            .with_context(|| format!("port {} is taken", record.port))?;
         let rt = Arc::new(Runtime::new(
             self.dir.join(&id),
             record,
@@ -348,15 +360,16 @@ impl Hub {
         log_info!("{id}: the sandbox is gone; its proxy stopped");
     }
 
-    /// A free port for a new sandbox, bound: the first in the range no record has.
-    async fn free_port(&self) -> Result<u16> {
+    /// A free port for a new sandbox, the first in the range no record has. It stays bound, so
+    /// no other proxy takes it before this one serves on it.
+    async fn free_port(&self) -> Result<TcpListener> {
         let taken: Vec<u16> = self.records().iter().map(|r| r.port).collect();
         for port in BASE_PORT..BASE_PORT + PORT_RANGE {
             if taken.contains(&port) {
                 continue;
             }
-            if TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
-                return Ok(port);
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+                return Ok(l);
             }
         }
         bail!("no free port from {BASE_PORT}")
@@ -495,10 +508,11 @@ impl Hub {
                 let saved = std::fs::read(runtime::record_path(&self.dir.join(id)))
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
-                let port = match saved.as_ref().map(|r| r.port) {
-                    Some(p) => p,
+                let listener = match saved.as_ref().map(|r| r.port) {
+                    Some(p) => bind(p).await?,
                     None => self.free_port().await?,
                 };
+                let port = listener.local_addr()?.port();
                 let saved = saved.unwrap_or_default();
                 let record = Record {
                     id: id.to_string(),
@@ -509,7 +523,7 @@ impl Hub {
                     client_tokens: saved.client_tokens,
                     switch_guide_done: saved.switch_guide_done,
                 };
-                self.start(record, credential.clone()).await?
+                self.start(record, credential.clone(), listener).await?
             }
         };
         // Open is its owner: the sandbox is held again, released or not, and resumed or started
@@ -675,6 +689,25 @@ mod tests {
             control.wake("m_test").await,
             Err(crate::errors::NO_CONNECTION.to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn a_free_port_stays_bound_until_its_proxy_serves_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        );
+        let first = hub.free_port().await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        assert!(port >= BASE_PORT);
+        // Another pairing before the first proxy serves gets another port.
+        let second = hub.free_port().await.unwrap();
+        assert_ne!(second.local_addr().unwrap().port(), port);
+        assert!(bind(port).await.is_err(), "still held for its proxy");
     }
 
     #[test]
