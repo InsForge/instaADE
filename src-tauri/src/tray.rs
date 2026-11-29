@@ -267,18 +267,54 @@ pub fn show_popover(app: &AppHandle, icon: Option<Rect>) {
     let Some(w) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
+    place_popover(app, &w, icon);
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
+/// Shows the popover by the icon when it is hidden, without the focus: a new next step came
+/// while the user works in another window, whose typing must stay there. Showing does not
+/// activate the app on macOS (`set_focus` does); on Windows, the system keeps the foreground
+/// with the app the user works in.
+pub fn reveal_popover(app: &AppHandle) {
+    let Some(w) = app.get_webview_window(MAIN_WINDOW) else {
+        return;
+    };
+    if w.is_visible().unwrap_or(false) {
+        return;
+    }
+    place_popover(app, &w, None);
+    let _ = w.show();
+}
+
+/// Places the popover by the icon at `icon`, else where the icon is, else in a corner.
+fn place_popover(app: &AppHandle, w: &WebviewWindow, icon: Option<Rect>) {
     let icon = icon.or_else(|| {
         app.tray_by_id(TRAY_ID)
             .and_then(|t| t.rect().ok().flatten())
     });
-    let placed = icon.is_some_and(|icon| place(app, &w, icon).unwrap_or(false));
+    let placed = icon.is_some_and(|icon| place(app, w, icon).unwrap_or(false));
     // Windows keeps a new tray icon in the hidden icons flyout, where it has no place. On
     // macOS the icon may not be laid out yet, or a full menu bar may hide it behind the notch.
     if !placed {
-        let _ = place_in_corner(app, &w);
+        let _ = place_in_corner(app, w);
     }
-    let _ = w.show();
-    let _ = w.set_focus();
+}
+
+/// The user hid the popover: a next step holds it no longer (`Core::release_popover`).
+pub fn release(app: &AppHandle) {
+    if let Some(core) = app.try_state::<Arc<Core>>() {
+        core.release_popover();
+    }
+}
+
+/// Hides the popover at the user's word (Escape), also while a next step holds it. The step
+/// stays on its sandbox.
+pub fn hide_popover(app: &AppHandle) {
+    release(app);
+    if let Some(w) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = w.hide();
+    }
 }
 
 fn toggle_popover(app: &AppHandle, icon: Rect) {
@@ -286,7 +322,7 @@ fn toggle_popover(app: &AppHandle, icon: Rect) {
         return;
     };
     if w.is_visible().unwrap_or(false) {
-        let _ = w.hide();
+        hide_popover(app);
         return;
     }
     let last = *app
@@ -299,13 +335,23 @@ fn toggle_popover(app: &AppHandle, icon: Rect) {
     }
 }
 
-/// The popover closes when the user clicks anywhere else.
+/// Whether the window `label` hides when it loses focus: the popover does, unless a next step
+/// holds it (`Core::holds_popover`).
+pub fn hides_on_blur(label: &str, held: bool) -> bool {
+    label == MAIN_WINDOW && !held
+}
+
+/// The popover closes when the user clicks anywhere else, unless a next step holds it: the
+/// ADE's app takes the focus right after its step shows, and the step must stay in sight.
 pub fn hide_on_blur(window: &Window) {
-    if window.label() != MAIN_WINDOW {
+    let app = window.app_handle();
+    let held = app
+        .try_state::<Arc<Core>>()
+        .is_some_and(|core| core.holds_popover());
+    if !hides_on_blur(window.label(), held) {
         return;
     }
     let _ = window.hide();
-    let app = window.app_handle();
     *app.state::<HiddenAt>()
         .0
         .lock()
@@ -465,6 +511,13 @@ mod tests {
             update_pending: false,
             desktop_behind: false,
         }
+    }
+
+    #[test]
+    fn the_popover_hides_on_blur_unless_a_next_step_holds_it() {
+        assert!(hides_on_blur(MAIN_WINDOW, false));
+        assert!(!hides_on_blur(MAIN_WINDOW, true));
+        assert!(!hides_on_blur("other", false));
     }
 
     #[test]

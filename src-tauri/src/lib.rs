@@ -184,6 +184,14 @@ pub fn run() {
                 core.set_t3_proxy(hub.clone(), gate);
                 tauri::async_runtime::spawn(async move { hub.start_saved().await });
             }
+            // A connect's next step shows a hidden popover, without the focus.
+            core.set_show_popover({
+                let h = handle.clone();
+                Arc::new(move || {
+                    let shown = h.clone();
+                    let _ = h.run_on_main_thread(move || tray::reveal_popover(&shown));
+                })
+            });
             app.manage(core.clone());
             let updates = Arc::new(Updater::new(
                 handle.package_info().version.clone(),
@@ -230,6 +238,7 @@ pub fn run() {
             // Closing the popover keeps the app in the menu bar.
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
+                tray::release(window.app_handle());
                 let _ = window.hide();
             }
             WindowEvent::Focused(false) => tray::hide_on_blur(window),
@@ -249,6 +258,8 @@ pub fn run() {
             commands::copy_t3_switch_url,
             commands::close_t3_switch,
             commands::dismiss_next_step,
+            commands::hide_popover,
+            commands::set_screen,
             commands::pause,
             commands::resume,
             commands::delete,

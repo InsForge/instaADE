@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { connectSandbox, createSandbox, getState, onState, openInAde, toErrorView } from "./api";
+import { connectSandbox, createSandbox, getState, hidePopover, onState, openInAde, setScreen, toErrorView } from "./api";
 import type { Mode } from "./ades";
 import { agentKey } from "./common";
 import type { AgentCache, OnAgentStatus } from "./common";
@@ -55,6 +55,26 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
       off?.();
     };
   }, []);
+
+  // Escape hides the popover, as a click elsewhere does, also while a new next step holds it
+  // open. An open menu or dialog takes Escape first; on the sign-in screen, none shows.
+  const signInShows = !state?.signedIn || (failure ?? state.error)?.kind === "signedOut";
+  const escapeTaken = !signInShows && (!!menu || switcher || !!state?.t3Switch);
+  useEffect(() => {
+    if (escapeTaken) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      hidePopover().catch(() => {});
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [escapeTaken]);
+
+  // A new step holds the popover open only while the screen shows it: the list every step, a
+  // sandbox's details its own, other screens none. The back end hears of each screen.
+  useEffect(() => {
+    setScreen(view.name === "list", view.name === "details" ? view.id : null).catch(() => {});
+  }, [view]);
 
   // A next step that just came scrolls into view, such as one on a row far down the list,
   // once it is on the screen: a step that came while another screen showed waits for the
