@@ -70,17 +70,8 @@ Every **Open in** wakes the sandbox first.
   - Installs Herdr on the sandbox and opens it in your terminal over SSH.
   - Closing the terminal leaves Herdr and its agents running. The next **Open in Herdr** attaches again.
 
-**Sleep**
-
-- A sandbox pauses after its auto sleep time with no activity.
-- While an agent works in T3 Code, Orca, Paradev or Paseo, a small probe on the sandbox keeps it awake.
-- cmux, Orca and Paseo connect with a background SSH token, so leaving them open does not keep the sandbox awake.
-- T3 Code 0.1.13 connects through a proxy in InstaADE, so leaving it open does not keep the sandbox awake either.
-
-**Your SSH config** (Orca and Paseo only)
-
-- InstaADE adds `Include ~/.ssh/instabox/config` at the top of `~/.ssh/config`, after a backup to `~/.ssh/config.instabox.bak`.
-- `~/.ssh/instabox/config` holds the sandboxes' hosts and their SSH tokens, which InstaADE renews. On macOS only you can read it.
+> [!NOTE]
+> If a sandbox stays awake while cmux, Orca, Paseo or T3 Code is open, update InstaADE to 0.1.14 or later, then open the sandbox from InstaADE again.
 
 Is your favorite ADE missing? Add it, or ask for it in an issue. See [CONTRIBUTING.md](CONTRIBUTING.md#add-an-ade). For how InstaADE works with each ADE, see [docs/ades.md](docs/ades.md).
 
