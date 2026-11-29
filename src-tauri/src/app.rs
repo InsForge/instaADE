@@ -149,6 +149,28 @@ pub struct T3SwitchView {
     pub new_address: String,
 }
 
+/// What the user does next in an ADE's app for one sandbox, when opening the app does not
+/// finish the job: connect the host in Orca, add it in Paseo, set it up in Paradev. It stays on
+/// the sandbox until the user clicks Done, the step is done (Paradev's host runs), its app does
+/// not start, the sandbox goes or the account changes. Facts only: the UI words the steps
+/// (`src/NextSteps.tsx`). It holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextStepView {
+    pub sandbox_id: String,
+    pub ade: Ade,
+    /// The alias of the sandbox's SSH host (Orca, Paseo). None for Paradev.
+    pub alias: Option<String>,
+    /// What the user adds the host by in the app (Paseo's `ssh://<alias>`). It holds no token.
+    pub address: Option<String>,
+}
+
+impl NextStepView {
+    fn is(&self, id: &str, ade: Ade) -> bool {
+        self.sandbox_id == id && self.ade == ade
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
@@ -174,6 +196,9 @@ pub struct AppState {
     /// The guide that moves a sandbox T3 Code saved with its published port to the T3 proxy,
     /// while it shows.
     pub t3_switch: Option<T3SwitchView>,
+    /// The next steps that wait for the user, at most one for each sandbox and ADE, in the
+    /// order they came. They belong to the account and are not kept when the app quits.
+    pub next_steps: Vec<NextStepView>,
     pub error: Option<ErrorView>,
     pub start_at_login: bool,
     /// This build's version and its updates (see `updater`). Set once the app starts.
@@ -202,6 +227,10 @@ pub struct Data {
     /// The hash of the probe an Open installed or found on each sandbox, per ADE
     /// (`Ade::probe_on_open`). Kept while the app runs, for the signed-in account.
     pub open_probes: HashMap<(String, Ade), String>,
+    /// The sandboxes and ADEs whose next step the user clicked Done on. An Open shows that
+    /// step no more; an Install or Reconnect shows it again. Kept while the app runs, for the
+    /// signed-in account.
+    pub steps_done: HashSet<(String, Ade)>,
 }
 
 impl Data {
@@ -488,6 +517,22 @@ pub fn prune_progress(p: Option<ProgressView>, machines: &[Machine]) -> Option<P
         (Some(_), Some(id)) => listed(id),
         _ => true,
     })
+}
+
+/// A next step ends once its sandbox is gone (deleted elsewhere). Only the steps of the
+/// sandboxes in `before`, the ones that showed before `machines` was read, count: a step that
+/// came since may be of a sandbox made after the read.
+pub fn prune_next_steps(
+    steps: &mut Vec<NextStepView>,
+    before: &HashSet<String>,
+    machines: &[Machine],
+) {
+    let listed = |id: &str| {
+        machines
+            .iter()
+            .any(|m| m.id == id && !matches!(m.state.as_str(), "deleting" | "deleted"))
+    };
+    steps.retain(|s| !before.contains(&s.sandbox_id) || listed(&s.sandbox_id));
 }
 
 /// A failed connect. With a machine id the progress stays, with the error, so Retry can
@@ -864,11 +909,6 @@ fn not_signed_in() -> ErrorView {
 }
 
 type Res<T> = Result<T, ErrorView>;
-
-/// What the user does next in an ADE's app after an action opened it, when opening it does not
-/// finish the job (Orca: connect the host InstaADE wrote; Paseo: add it once). None for every
-/// other ADE.
-pub type Notice = Option<String>;
 
 /// The ids of every sandbox in an account's whole machine list.
 struct Listed {
@@ -1349,6 +1389,15 @@ impl Core {
             return (Vec::new(), None);
         };
         let full = full || no_me;
+        let steps_before: HashSet<String> = self
+            .read_in(account, |i| {
+                i.state
+                    .next_steps
+                    .iter()
+                    .map(|s| s.sandbox_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let machines = if full {
             self.read_again_on_no_answer("machines", || client.machines())
                 .await
@@ -1388,6 +1437,7 @@ impl Core {
             match machines {
                 Ok(m) => {
                     i.state.progress = prune_progress(i.state.progress.take(), &m);
+                    prune_next_steps(&mut i.state.next_steps, &steps_before, &m);
                     listed = Some(Listed {
                         account,
                         ids: m.iter().map(|m| m.id.clone()).collect(),
@@ -1814,13 +1864,13 @@ impl Core {
 
     /// The ADE for an action on sandbox `id`: the one asked for, else the sandbox's own. An
     /// error when the sandbox is marked with an ADE this build does not know.
-    fn ade_for(&self, id: &str, asked: Option<Ade>) -> Res<Ade> {
+    pub fn ade_for(&self, id: &str, asked: Option<Ade>) -> Res<Ade> {
         asked
             .or_else(|| self.lock().data.ade_of(id))
             .ok_or_else(unknown_ade)
     }
 
-    pub async fn create_sandbox(self: &Arc<Self>, a: CreateArgs) -> Res<Notice> {
+    pub async fn create_sandbox(self: &Arc<Self>, a: CreateArgs) -> Res<()> {
         let (client, account, org_id) = match self.signed_in_with(|i| i.state.org_id.clone()) {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
@@ -1850,7 +1900,7 @@ impl Core {
         self.begin_progress("create", "creating", None, a.ade, account);
         let (Some(ade), Some(version)) = (a.ade, version) else {
             let r = connect::create(&client, &req, &self.progress_cb(account)).await;
-            return self.finish_create(r, account).await.map(|()| None);
+            return self.finish_create(r, account).await;
         };
         let r =
             connect::create_and_connect(&client, ade, &req, &version, self.progress_cb(account))
@@ -1866,7 +1916,7 @@ impl Core {
     /// A host ADE (Paradev) is checked: once its host runs, the sandbox is marked and opens in
     /// it; else the user sets the host up in the app (`open_host`). A terminal ADE (Herdr) is
     /// installed, then opens in a terminal (`open_terminal`).
-    pub async fn connect_sandbox(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<Notice> {
+    pub async fn connect_sandbox(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = match self.signed_in() {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
@@ -1904,7 +1954,7 @@ impl Core {
     /// A host ADE (Paradev) on a sandbox marked with it: wake it (the app does not), then open
     /// its link. A terminal ADE (Herdr) on a sandbox marked with it: `open_terminal`. Anything
     /// else goes through the connect flow.
-    pub async fn open_in_ade(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<Notice> {
+    pub async fn open_in_ade(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
         let snapshot = self.signed_in_with(|i| {
             // None: the sandbox is marked only with ADEs this build does not know.
             let ade = asked.or_else(|| i.data.ade_of(id));
@@ -1942,7 +1992,7 @@ impl Core {
                 return self.open_host(ade, id, Some(&link), account).await;
             }
             let Open::Pair(_) = ade.open() else {
-                return self.open_link(ade, id, account).await;
+                return self.open_link(ade, id, account, false).await;
             };
             sandbox::ensure_running(&client, id)
                 .await
@@ -1959,7 +2009,7 @@ impl Core {
                 Some(hub) => {
                     let link = self.proxy_pair_link(&hub, &client, id, account).await?;
                     if self.offer_t3_switch(&hub, id, account).await {
-                        return Ok(None);
+                        return Ok(());
                     }
                     link
                 }
@@ -1968,7 +2018,7 @@ impl Core {
                     .await
                     .map_err(ErrorView::from)?,
             };
-            self.open_for(account, &link).map(|()| None)
+            self.open_for(account, &link)
         };
         let out = self.act(account, r).await;
         if out.is_ok() {
@@ -2078,10 +2128,19 @@ impl Core {
     /// An SSH host ADE (Orca, Paseo) goes the same way. It checks the app, wakes the sandbox,
     /// checks the app again, makes or loads the background token, writes it into the sandbox's
     /// host in the user's SSH config, copies the host's address for an app that adds hosts by
-    /// it (Paseo), starts the app that passed the last check and returns what the user does
-    /// next there. A host an older release wrote with the ordinary token keeps its alias and
-    /// gets the background token as its `User`.
-    async fn open_link(self: &Arc<Self>, ade: Ade, id: &str, account: u64) -> Res<Notice> {
+    /// it (Paseo), starts the app that passed the last check and puts what the user does next
+    /// there on the sandbox (`show_next_step`). A host an older release wrote with the ordinary
+    /// token keeps its alias and gets the background token as its `User`.
+    ///
+    /// `connect`: the open ends an Install, a Reconnect or a create. Those show the next step
+    /// again after the user clicked Done on it; an Open of a sandbox that has the ADE does not.
+    async fn open_link(
+        self: &Arc<Self>,
+        ade: Ade,
+        id: &str,
+        account: u64,
+        connect: bool,
+    ) -> Res<()> {
         let open = ade.open();
         if let Open::Pair(_) = open {
             return Err(ErrorView::other(format!("{} opens by pairing", ade.name())));
@@ -2125,7 +2184,7 @@ impl Core {
                     user: &t.token,
                     title: &title,
                 });
-                self.open_with(account, &link, Some(&app)).map(|()| None)
+                self.open_with(account, &link, Some(&app))
             }
             Open::SshHost(h) => {
                 // Written only while the account is current, so a sign-out leaves no token.
@@ -2138,11 +2197,28 @@ impl Core {
                         "Could not add the sandbox to your SSH config: {e:#}"
                     ))
                 })?;
-                if let Some(address) = h.address {
-                    self.copy_address(ade, address(&alias)).await;
+                let address = h.address.map(|a| a(&alias));
+                if let Some(address) = &address {
+                    self.copy_address(ade, address.clone()).await;
                 }
                 self.open_with(account, &app.to_string_lossy(), None)?;
-                Ok(Some((h.notice)(&alias)))
+                let done = self
+                    .read_in(account, |i| {
+                        i.data.steps_done.contains(&(id.to_string(), ade))
+                    })
+                    .ok_or_else(account_changed)?;
+                if connect || !done {
+                    self.show_next_step(
+                        account,
+                        NextStepView {
+                            sandbox_id: id.to_string(),
+                            ade,
+                            alias: Some(alias),
+                            address,
+                        },
+                    )?;
+                }
+                Ok(())
             }
             Open::Pair(_) => Err(ErrorView::other(format!("{} opens by pairing", ade.name()))),
             Open::Host(_) => Err(host_not_link(ade)),
@@ -2151,8 +2227,8 @@ impl Core {
     }
 
     /// Copies the address the user adds an SSH host by in `ade`'s app (Paseo's `ssh://<alias>`).
-    /// It holds no token, so it stays on the clipboard. The notice names it too, so a copy that
-    /// fails (no clipboard here yet, as on Windows) is only logged.
+    /// It holds no token, so it stays on the clipboard. The next step names it and copies it
+    /// too, so a copy that fails (no clipboard here yet, as on Windows) is only logged.
     async fn copy_address(self: &Arc<Self>, ade: Ade, address: String) {
         // pbcopy blocks for a moment, so off the async runtime.
         let core = self.clone();
@@ -2207,25 +2283,30 @@ impl Core {
     /// again right before. With the sandbox's `link` (its host runs), it opens the sandbox in
     /// the app. Without one, the user sets the host up in the app: the SSH address, with the
     /// sandbox's ordinary SSH token (`ade_token`), goes on the clipboard, the app opens its host
-    /// setup, and the answer is the ADE's notice of what to do there. With no app, or one that
-    /// fails the check, no token is made, nothing is copied and nothing opens.
+    /// setup, and what to do there goes on the sandbox as its next step. Once the host runs,
+    /// that step is done. With no app, or one that fails the check, no token is made, nothing is
+    /// copied and nothing opens.
     async fn open_host(
         self: &Arc<Self>,
         ade: Ade,
         id: &str,
         link: Option<&str>,
         account: u64,
-    ) -> Res<Notice> {
+    ) -> Res<()> {
         let Open::Host(h) = ade.open() else {
             return Err(ErrorView::other(format!(
                 "{} does not run sandboxes as hosts",
                 ade.name()
             )));
         };
+        if link.is_some() {
+            // The host runs: the set-up the step asked for is done, whether or not the app
+            // passes its check or opens now.
+            self.drop_next_step(account, id, ade);
+        }
         let app = self.checked_app(ade).await?;
         if let Some(link) = link {
-            self.open_with(account, link, Some(&app))?;
-            return Ok(None);
+            return self.open_with(account, link, Some(&app));
         }
         let client = self
             .read_in(account, |i| i.client.clone())
@@ -2249,7 +2330,15 @@ impl Core {
         .ok_or_else(account_changed)?
         .map_err(ErrorView::other)?;
         self.open_with(account, h.setup_link, Some(&app))?;
-        Ok(Some(h.notice.to_string()))
+        self.show_next_step(
+            account,
+            NextStepView {
+                sandbox_id: id.to_string(),
+                ade,
+                alias: None,
+                address: None,
+            },
+        )
     }
 
     /// Opens a terminal ADE (Herdr) on sandbox `id`: the user's terminal opens with an SSH
@@ -2261,7 +2350,7 @@ impl Core {
     /// Terminal, and goes to that client only, on its command line, never through the SSH host
     /// Orca and Paseo use. A host or token that is not plain opens nothing
     /// (`ssh::terminal_args`).
-    async fn open_terminal(self: &Arc<Self>, ade: Ade, id: &str, account: u64) -> Res<Notice> {
+    async fn open_terminal(self: &Arc<Self>, ade: Ade, id: &str, account: u64) -> Res<()> {
         let Open::Terminal(t) = ade.open() else {
             return Err(ErrorView::other(format!(
                 "{} does not open in a terminal",
@@ -2281,8 +2370,7 @@ impl Core {
         let args = ssh::terminal_args(&tok, t.command).map_err(ErrorView::other)?;
         guarded(&self.gate(account), || (self.terminal)(&ssh_client, &args))
             .ok_or_else(account_changed)?
-            .map_err(ErrorView::other)?;
-        Ok(None)
+            .map_err(ErrorView::other)
     }
 
     /// Makes a new pairing link for a connected sandbox and opens it. Like Open, it makes none
@@ -2389,6 +2477,39 @@ impl Core {
         self.update(|i| {
             if i.state.t3_switch.as_ref().is_some_and(|g| g.id == id) {
                 i.state.t3_switch = None;
+            }
+        });
+    }
+
+    // ---- next steps ----
+
+    /// Puts `step` on its sandbox, in place of the one it had there in the same ADE, for a flow
+    /// that began under `account`. It stays until the user clicks Done (`dismiss_next_step`),
+    /// the sandbox goes or the account changes. An error when the account changed: nothing
+    /// shows then.
+    fn show_next_step(&self, account: u64, step: NextStepView) -> Res<()> {
+        self.update_in(account, |i| {
+            let key = (step.sandbox_id.clone(), step.ade);
+            i.data.steps_done.remove(&key);
+            i.state.next_steps.retain(|s| !s.is(&key.0, key.1));
+            i.state.next_steps.push(step);
+        })
+        .ok_or_else(account_changed)
+    }
+
+    /// Takes the next step in `ade` off sandbox `id`, for a flow that began under `account`:
+    /// the step is done (Paradev's host runs).
+    fn drop_next_step(&self, account: u64, id: &str, ade: Ade) {
+        self.update_in(account, |i| i.state.next_steps.retain(|s| !s.is(id, ade)));
+    }
+
+    /// Done on the next step in `ade` on sandbox `id`. An Open of that sandbox in that ADE
+    /// shows the step no more while the app runs; an Install or Reconnect shows it again.
+    pub fn dismiss_next_step(&self, id: &str, ade: Ade) {
+        self.update(|i| {
+            if i.state.next_steps.iter().any(|s| s.is(id, ade)) {
+                i.state.next_steps.retain(|s| !s.is(id, ade));
+                i.data.steps_done.insert((id.to_string(), ade));
             }
         });
     }
@@ -2502,10 +2623,10 @@ impl Core {
         r: Result<Connected, SandboxError>,
         version: &str,
         account: u64,
-    ) -> Res<Notice> {
+    ) -> Res<()> {
         if self.account() != account {
             // Signed out or switched account while this ran: drop the result.
-            return Ok(None);
+            return Ok(());
         }
         self.step("finish");
         let out = match r {
@@ -2540,13 +2661,13 @@ impl Core {
                                 Some(client) => self
                                     .proxy_pair_link(&hub, &client, &c.machine_id, account)
                                     .await
-                                    .and_then(|l| self.open_for(account, &l).map(|()| None)),
+                                    .and_then(|l| self.open_for(account, &l)),
                                 None => Err(not_signed_in()),
                             },
-                            None => self.open_for(account, link).map(|()| None),
+                            None => self.open_for(account, link),
                         }
                     }
-                    None => self.open_link(ade, &c.machine_id, account).await,
+                    None => self.open_link(ade, &c.machine_id, account, true).await,
                 };
                 let out = self.settle_in(account, opened);
                 // The connected set says a pairing ADE (T3) was paired from here. A link ADE
@@ -2641,6 +2762,8 @@ impl Core {
                 i.data.update_pending.remove(id);
                 i.data.desktop_behind.remove(id);
                 i.data.open_probes.retain(|(m, _), _| m != id);
+                i.data.steps_done.retain(|(m, _)| m != id);
+                i.state.next_steps.retain(|s| s.sandbox_id != id);
                 // A progress of this sandbox can only retry a sandbox that is gone.
                 let of_this = i.state.progress.as_ref().map(|p| p.machine_id.as_deref());
                 if of_this == Some(Some(id)) {
@@ -2920,6 +3043,7 @@ mod tests {
             connected: HashSet::from(["a".to_string(), "b".to_string(), "e".to_string()]),
             connected_user: Some(7),
             open_probes: HashMap::new(),
+            steps_done: HashSet::new(),
         }
     }
 
@@ -2967,6 +3091,21 @@ mod tests {
             old_address: "https://3774-e.instabox.sh".into(),
             new_address: "http://localhost:37800".into(),
         });
+        // a waits for its host in Paseo, f for its host set-up in Paradev.
+        s.next_steps = vec![
+            NextStepView {
+                sandbox_id: "a".into(),
+                ade: Ade::Paseo,
+                alias: Some("instabox-name-a".into()),
+                address: Some("ssh://instabox-name-a".into()),
+            },
+            NextStepView {
+                sandbox_id: "f".into(),
+                ade: Ade::Paradev,
+                alias: None,
+                address: None,
+            },
+        ];
         s.progress = Some(ProgressView {
             kind: "create".into(),
             step: "installing".into(),
@@ -3021,6 +3160,7 @@ mod tests {
             "progress",
             "oldApp",
             "t3Switch",
+            "nextSteps",
             "error",
             "startAtLogin",
             "update",
@@ -5002,7 +5142,7 @@ mod tests {
                 _dir,
             } = cmux_core(&base, Arc::new(MemorySshStore::default()), CmuxHere::Real);
             core.refresh(false).await;
-            assert_eq!(core.open_in_ade("m1", Some(Ade::Cmux)).await, Ok(None));
+            assert_eq!(core.open_in_ade("m1", Some(Ade::Cmux)).await, Ok(()));
             assert_eq!(*opened.lock().unwrap(), [cmux_opened(&app)], "{state}");
             assert_eq!(core.state().error, None);
             let r = requests(&server).await;
@@ -5345,8 +5485,8 @@ mod tests {
         assert!(core.state().sandboxes[0].connected);
 
         // Open in the popover, then Open in the tray, which names no ADE.
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
-        crate::tray::run_action(&core, "open", "m1", |_| {}).await;
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        crate::tray::run_action(&core, "open", "m1", || {}).await;
         let link =
             "t3code://pair?pairingUrl=https%3A%2F%2F3774-m1.example.test%2Fpair%23token%3Dabc123";
         assert_eq!(*opened.lock().unwrap(), [link, link]);
@@ -5382,7 +5522,7 @@ mod tests {
         stderr: &str,
     ) -> (
         Arc<Core>,
-        Res<Notice>,
+        Res<()>,
         Vec<String>,
         Vec<String>,
         wiremock::MockServer,
@@ -5472,7 +5612,7 @@ mod tests {
         assert_eq!(r.unwrap_err().kind, crate::errors::ErrorKind::AdeBusy);
         assert!(opened.is_empty() && !paired(&execs));
         // The tray's Open, which names no ADE, shows the same error in the popover.
-        crate::tray::run_action(&core, "open", "m1", |_| panic!("no notice")).await;
+        crate::tray::run_action(&core, "open", "m1", || panic!("no next step")).await;
         assert_eq!(core.state().error.map(|e| e.message).as_deref(), Some(BUSY));
         assert!(
             !core.state().sandboxes[0].update_pending,
@@ -5774,7 +5914,7 @@ mod tests {
         // guide shows instead of the pairing link, which T3 Code would refuse.
         let dir = tempfile::tempdir().unwrap();
         let (core, opened, copied, server) = t3_switch_core(true, Some(dir.path())).await;
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(take(&opened).is_empty(), "no pairing link opened");
         let guide = core.state().t3_switch.expect("the guide shows");
         assert_eq!((guide.id.as_str(), guide.name.as_str()), ("m1", "dev 1"));
@@ -5799,7 +5939,7 @@ mod tests {
         core.copy_t3_switch_url("m1").await.unwrap();
         add_route(&take(&copied).pop().unwrap()).await;
         core.close_t3_switch("m1", false).await;
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(proxy_link(&take(&opened)), "the proxy's pairing link opens");
         assert_eq!(core.state().t3_switch, None);
         // T3 Code updated itself to a version the proxy was not tried with. It reaches this
@@ -5812,11 +5952,11 @@ mod tests {
         // Done (or Don't show again): not offered again for that sandbox, also after a restart.
         let dir = tempfile::tempdir().unwrap();
         let (core, opened, _, _server) = t3_switch_core(true, Some(dir.path())).await;
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(core.state().t3_switch.is_some());
         core.close_t3_switch("m1", true).await;
         assert_eq!(core.state().t3_switch, None);
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(proxy_link(&take(&opened)));
         assert_eq!(core.state().t3_switch, None);
         let saved: t3proxy::runtime::Record = serde_json::from_slice(
@@ -5854,7 +5994,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         let opened = take(&opened);
         assert_eq!(opened.len(), 1);
         assert!(
@@ -5868,7 +6008,7 @@ mod tests {
     #[tokio::test]
     async fn the_t3_switch_guide_never_shows_with_the_proxy_off() {
         let (core, opened, _, _server) = t3_switch_core(true, None).await;
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(None));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert_eq!(core.pair_again("m1", None).await, Ok(()));
         let opened = take(&opened);
         assert_eq!(opened.len(), 2);
@@ -5893,7 +6033,7 @@ mod tests {
         for found in ["t3 v0.1.10\n", "t3 v0.1.12\n"] {
             let (core, r, opened, execs, _server) =
                 open_after_refresh("0.1.10", found, 1, "T3 server did not start").await;
-            assert_eq!(r, Ok(None), "{found}");
+            assert_eq!(r, Ok(()), "{found}");
             assert_eq!(opened.len(), 1, "{found}");
             assert!(paired(&execs), "{found}");
             assert_eq!(core.state().error, None, "{found}");
@@ -5905,7 +6045,7 @@ mod tests {
         // T3 Code 0.1.10 pairs with a bearer token, which the old setup takes.
         let (core, r, opened, execs, _server) =
             open_after_refresh("0.1.10", "t3 v0.1.10\n", 3, "T3 is busy, update deferred").await;
-        assert_eq!(r, Ok(None));
+        assert_eq!(r, Ok(()));
         assert_eq!(
             opened,
             ["t3code://pair?pairingUrl=https%3A%2F%2F3774-m1.example.test%2Fpair%23token%3Dabc123"]
@@ -5917,12 +6057,14 @@ mod tests {
 
     // ---- Paradev ----
 
-    /// What the popover shows once the Paradev host setup opened.
-    fn paradev_notice() -> Notice {
-        Some(
-            "The SSH address is copied. In Paradev, click Set up a host over SSH and paste it."
-                .to_string(),
-        )
+    /// The next step sandbox `m1` has once the Paradev host setup opened.
+    fn paradev_step() -> NextStepView {
+        NextStepView {
+            sandbox_id: "m1".to_string(),
+            ade: Ade::Paradev,
+            alias: None,
+            address: None,
+        }
     }
 
     /// The link to the host of the sandbox whose machine id `paradev_server` reports.
@@ -6032,7 +6174,8 @@ mod tests {
         } = paradev_core(&base, CmuxHere::Real);
         core.refresh(false).await;
         let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
-        assert_eq!(r, Ok(paradev_notice()));
+        assert_eq!(r, Ok(()));
+        assert_eq!(core.state().next_steps, [paradev_step()]);
         // The token is the SSH user, at the gateway's host and port.
         assert_eq!(
             *copied.lock().unwrap(),
@@ -6079,7 +6222,8 @@ mod tests {
         core.on_quit();
         assert!(copied.lock().unwrap().is_empty(), "nothing to clear yet");
         let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
-        assert_eq!(r, Ok(paradev_notice()));
+        assert_eq!(r, Ok(()));
+        assert_eq!(core.state().next_steps, [paradev_step()]);
         // The minute is not up: the quit clears it.
         core.on_quit();
         assert_eq!(
@@ -6101,7 +6245,7 @@ mod tests {
         } = paradev_core(&base, CmuxHere::Real);
         core.refresh(false).await;
         let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
-        assert_eq!(r, Ok(None));
+        assert_eq!(r, Ok(()));
         assert_eq!(
             *opened.lock().unwrap(),
             [format!("{PARADEV_LINK} in {}", app.display())]
@@ -6153,7 +6297,7 @@ mod tests {
         core.update(|i| i.state.set_desktop(Ade::Paradev, Some(shown)));
         core.refresh(false).await;
         let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
-        assert_eq!(r, Ok(None));
+        assert_eq!(r, Ok(()));
         assert_eq!(core.state().desktop(Ade::Paradev), Some("2.0.12"));
         assert_eq!(
             *opened.lock().unwrap(),
@@ -6195,7 +6339,7 @@ mod tests {
         } = paradev_core(&base, CmuxHere::Real);
         core.refresh(false).await;
         let r = core.open_in_ade("m1", Some(Ade::Paradev)).await;
-        assert_eq!(r, Ok(None));
+        assert_eq!(r, Ok(()));
         assert_eq!(
             *opened.lock().unwrap(),
             [format!("{PARADEV_LINK} in {}", app.display())]
@@ -6324,7 +6468,11 @@ mod tests {
         let (core, opened) = herdr_core(&base, true);
         core.refresh(false).await;
         let r = core.connect_sandbox("m1", Some(Ade::Herdr)).await;
-        assert_eq!(r, Ok(None), "no notice: the terminal shows Herdr");
+        assert_eq!(r, Ok(()));
+        assert!(
+            core.state().next_steps.is_empty(),
+            "the terminal shows Herdr"
+        );
         // Only the terminal opens: no link and no app.
         assert_eq!(*opened.lock().unwrap(), [HERDR_TERMINAL]);
         let reqs = server.received_requests().await.unwrap();
@@ -6381,7 +6529,7 @@ mod tests {
         let (core, opened) = herdr_core(&base, true);
         core.refresh(false).await;
         let r = core.open_in_ade("m1", Some(Ade::Herdr)).await;
-        assert_eq!(r, Ok(None));
+        assert_eq!(r, Ok(()));
         assert_eq!(*opened.lock().unwrap(), [HERDR_TERMINAL]);
         let r = requests(&server).await;
         let at = |p: &str| {
@@ -6403,18 +6551,17 @@ mod tests {
     async fn a_new_sandbox_in_herdr_mode_gets_herdr_and_opens_in_a_terminal() {
         let (server, base) = herdr_server(serde_json::json!({}), herdr_installed()).await;
         let (core, opened) = herdr_core(&base, true);
-        let notice = core
-            .create_sandbox(CreateArgs {
-                name: "dev 1".into(),
-                snapshot_id: None,
-                vcpus: 2,
-                mem_mib: 4096,
-                auto_suspend_after_seconds: Some(1800),
-                ade: Some(Ade::Herdr),
-            })
-            .await
-            .unwrap();
-        assert_eq!(notice, None);
+        core.create_sandbox(CreateArgs {
+            name: "dev 1".into(),
+            snapshot_id: None,
+            vcpus: 2,
+            mem_mib: 4096,
+            auto_suspend_after_seconds: Some(1800),
+            ade: Some(Ade::Herdr),
+        })
+        .await
+        .unwrap();
+        assert!(core.state().next_steps.is_empty());
         assert_eq!(*opened.lock().unwrap(), [HERDR_TERMINAL]);
         let r = requests(&server).await;
         assert_eq!(r.iter().filter(|x| x.ends_with("/exec")).count(), 1);
@@ -7231,10 +7378,21 @@ mod tests {
         }
     }
 
-    const ORCA_NOTICE: &str = "In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config \
-                               (Import in older Orca) if instabox-dev-1 is not listed, or … → \
-                               Restore removed hosts if you removed it, then connect it and \
-                               open /data/home.";
+    /// The next step of sandbox `id` in `ade` with the SSH host `instabox-dev-1`, added by
+    /// `address` in the app when it has one.
+    fn host_step(id: &str, ade: Ade, address: Option<&str>) -> NextStepView {
+        NextStepView {
+            sandbox_id: id.to_string(),
+            ade,
+            alias: Some("instabox-dev-1".to_string()),
+            address: address.map(str::to_string),
+        }
+    }
+
+    /// The next step an Orca connect or open leaves on sandbox `id`.
+    fn orca_step(id: &str) -> NextStepView {
+        host_step(id, Ade::Orca, None)
+    }
 
     fn hosts_of(home: &Path) -> String {
         std::fs::read_to_string(ssh_config::hosts_path(home)).unwrap_or_default()
@@ -7247,8 +7405,8 @@ mod tests {
                 .await;
         let o = orca_core(&base, OrcaHere::Real);
         o.core.refresh(false).await;
-        let notice = o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
-        assert_eq!(notice.as_deref(), Some(ORCA_NOTICE));
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
         // The app itself starts, with no link: Orca imports the host from the SSH config.
         assert_eq!(*o.opened.lock().unwrap(), [o.app.display().to_string()]);
         let hosts = hosts_of(o.home.path());
@@ -7276,8 +7434,12 @@ mod tests {
             Some(&probe.hash())
         );
         // Again: the same host, the stored token, the app started once more.
-        let again = o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
-        assert_eq!(again.as_deref(), Some(ORCA_NOTICE));
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(
+            o.core.state().next_steps,
+            [orca_step("m1")],
+            "one step, not two"
+        );
         assert_eq!(hosts_of(o.home.path()), hosts);
         assert_eq!(o.opened.lock().unwrap().len(), 2);
         o.core.probes_settled().await;
@@ -7296,8 +7458,8 @@ mod tests {
         o.core
             .update(|i| i.state.set_desktop(Ade::Orca, Some("1.4.269".into())));
         o.core.refresh(false).await;
-        let notice = o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
-        assert_eq!(notice.as_deref(), Some(ORCA_NOTICE));
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
         assert_eq!(*o.opened.lock().unwrap(), [o.app.display().to_string()]);
         o.core.probes_settled().await;
         let reqs = server.received_requests().await.unwrap();
@@ -7328,13 +7490,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_sandbox_in_orca_mode_gets_its_host_and_the_notice() {
+    async fn a_new_sandbox_in_orca_mode_gets_its_host_and_its_next_step() {
         let (_server, base) = cmux_server(serde_json::json!({})).await;
         let o = orca_core(&base, OrcaHere::Real);
         o.core
             .update(|i| i.state.set_desktop(Ade::Orca, Some("1.4.269".into())));
-        let notice = o
-            .core
+        o.core
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
@@ -7345,7 +7506,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(notice.as_deref(), Some(ORCA_NOTICE));
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
         assert!(hosts_of(o.home.path()).contains("Host instabox-dev-1\n"));
     }
 
@@ -7861,9 +8022,11 @@ mod tests {
         }
     }
 
-    const PASEO_NOTICE: &str = "In Paseo, finish or skip its setup if it shows one. Then add \
-                                this sandbox once: open Settings, click Switch host, Add host, \
-                                then Remote SSH, and enter ssh://instabox-dev-1.";
+    /// The next step a Paseo connect or open leaves on sandbox `id`: Paseo adds the host by
+    /// its address.
+    fn paseo_step(id: &str) -> NextStepView {
+        host_step(id, Ade::Paseo, Some("ssh://instabox-dev-1"))
+    }
 
     /// The commands the sandbox ran.
     async fn exec_cmds(server: &wiremock::MockServer) -> Vec<String> {
@@ -7885,8 +8048,8 @@ mod tests {
         let (server, base) = cmux_server(serde_json::json!({"instabox-bridge": "t3"})).await;
         let p = paseo_core(&base, OrcaHere::Real, true);
         p.core.refresh(false).await;
-        let notice = p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
-        assert_eq!(notice.as_deref(), Some(PASEO_NOTICE));
+        p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
+        assert_eq!(p.core.state().next_steps, [paseo_step("m1")]);
         // The setup at the desktop's version, then the mark, then the host and the app.
         assert_eq!(
             exec_cmds(&server).await,
@@ -7933,8 +8096,8 @@ mod tests {
         let p = paseo_core(&base, OrcaHere::Real, true);
         p.core.refresh(false).await;
         for _ in 0..2 {
-            let notice = p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
-            assert_eq!(notice.as_deref(), Some(PASEO_NOTICE));
+            p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
+            assert_eq!(p.core.state().next_steps, [paseo_step("m1")]);
         }
         p.core.probes_settled().await;
         // The daemon runs already: no setup, only the probe, once.
@@ -8026,9 +8189,9 @@ mod tests {
         let p = paseo_core(&base, OrcaHere::Real, true);
         p.core.refresh(false).await;
         let start = Instant::now();
-        let notice = p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
+        p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(2), "Open waited");
-        assert_eq!(notice.as_deref(), Some(PASEO_NOTICE));
+        assert_eq!(p.core.state().next_steps, [paseo_step("m1")]);
         assert_eq!(*p.opened.lock().unwrap(), [p.app.display().to_string()]);
         p.core.probes_settled().await;
         let s = p.core.state();
@@ -8099,11 +8262,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_sandbox_in_paseo_mode_gets_the_daemon_the_host_and_the_notice() {
+    async fn a_new_sandbox_in_paseo_mode_gets_the_daemon_the_host_and_its_next_step() {
         let (server, base) = cmux_server(serde_json::json!({})).await;
         let p = paseo_core(&base, OrcaHere::Real, true);
-        let notice = p
-            .core
+        p.core
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
@@ -8114,7 +8276,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(notice.as_deref(), Some(PASEO_NOTICE));
+        assert_eq!(p.core.state().next_steps, [paseo_step("m1")]);
         assert_eq!(
             exec_cmds(&server).await,
             [ade::paseo::setup_script("0.17.4")]
@@ -8130,9 +8292,9 @@ mod tests {
                 .await;
         let p = paseo_core(&base, OrcaHere::Real, false);
         p.core.refresh(false).await;
-        let notice = p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
-        // The notice names the address, so the user can type it.
-        assert_eq!(notice.as_deref(), Some(PASEO_NOTICE));
+        p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
+        // The next step names the address and copies it, so the user can still add it.
+        assert_eq!(p.core.state().next_steps, [paseo_step("m1")]);
         assert_eq!(*p.opened.lock().unwrap(), [p.app.display().to_string()]);
         assert_eq!(p.core.state().error, None);
         let logs = p.core.logs.lock().unwrap().clone();
@@ -8400,10 +8562,10 @@ mod tests {
         let o = orca_core(&base, OrcaHere::Real);
         let old = older_release_host(o.home.path(), &*o.core.ssh);
         o.core.refresh(false).await;
-        let notice = o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
         o.core.probes_settled().await;
         // The same alias, so the host Orca imported keeps working: only its login changed.
-        assert_eq!(notice.as_deref(), Some(ORCA_NOTICE));
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
         let hosts = hosts_of(o.home.path());
         assert_eq!(hosts.matches("# instabox-sandbox ").count(), 1, "{hosts}");
         assert!(
@@ -8430,10 +8592,10 @@ mod tests {
         let p = paseo_core(&base, OrcaHere::Real, true);
         older_release_host(p.home.path(), &*p.core.ssh);
         p.core.refresh(false).await;
-        let notice = p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
+        p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
         p.core.probes_settled().await;
         // The address the user added in Paseo stays the same: nothing to add again.
-        assert_eq!(notice.as_deref(), Some(PASEO_NOTICE));
+        assert_eq!(p.core.state().next_steps, [paseo_step("m1")]);
         assert_eq!(*p.copied.lock().unwrap(), ["ssh://instabox-dev-1"]);
         let hosts = hosts_of(p.home.path());
         assert!(hosts.contains("Host instabox-dev-1\n"), "{hosts}");
@@ -8503,37 +8665,300 @@ mod tests {
         assert_eq!(said, 1, "{logs:?}");
     }
 
+    // ---- next steps ----
+
+    const ORCA_MARK: &str = r#"{"instabox-bridge": "orca", "instabox-ades": "orca"}"#;
+
+    fn orca_mark() -> serde_json::Value {
+        serde_json::from_str(ORCA_MARK).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_next_step_stays_on_its_sandbox_until_the_user_clicks_done() {
+        let (_server, base) = cmux_server(orca_mark()).await;
+        let o = orca_core(&base, OrcaHere::Real);
+        o.core.refresh(false).await;
+        assert!(o.core.state().next_steps.is_empty());
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        // Other commands and refreshes leave it: the sandbox is still listed.
+        o.core.resume("m1").await.unwrap();
+        o.core.refresh(true).await;
+        o.core.refresh_ades().await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        // Done on another sandbox or ADE takes nothing.
+        o.core.dismiss_next_step("m2", Ade::Orca);
+        o.core.dismiss_next_step("m1", Ade::Paseo);
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        assert!(o.core.state().next_steps.is_empty());
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn after_done_open_shows_the_step_no_more_and_reconnect_shows_it_again() {
+        let (_server, base) = cmux_server(orca_mark()).await;
+        let o = orca_core(&base, OrcaHere::Real);
+        o.core
+            .update(|i| i.state.set_desktop(Ade::Orca, Some("1.4.269".into())));
+        o.core.refresh(false).await;
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        // The user connected the host in Orca: Open only opens Orca now.
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert!(o.core.state().next_steps.is_empty());
+        assert_eq!(o.opened.lock().unwrap().len(), 2, "Orca still opens");
+        // Reconnect sets Orca up again, and says again what to do there.
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        // So the next Open shows it too, until Done again.
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn an_app_that_does_not_start_leaves_no_next_step() {
+        let (_server, base) = cmux_server(orca_mark()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = ade::orca::test_bundle(dir.path(), ade::orca::BUNDLE_ID, "1.4.269");
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::new(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(ssh_config::SyncedStore::new(
+                MemorySshStore::default(),
+                home.path().to_path_buf(),
+            )),
+            Arc::new(MemoryConnectedStore::default()),
+            Arc::new(|_: &str, _: Option<&Path>| Err("no such app".to_string())),
+            Arc::new(|_| {}),
+            home.path().to_path_buf(),
+        )
+        .with_apps(
+            Arc::new(move |ade| (ade == Ade::Orca).then(|| app.clone())),
+            Arc::new(|_, _| true),
+        );
+        let core = Arc::new(core);
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        let r = core.open_in_ade("m1", Some(Ade::Orca)).await;
+        assert_eq!(r.unwrap_err().message, "no such app");
+        assert!(core.state().next_steps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_the_sandbox_removes_its_next_step() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = cmux_server(orca_mark()).await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/machines/m1"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "id": "op9", "machineId": "m1", "type": "delete", "state": "succeeded",
+                "machine": null
+            })))
+            .mount(&server)
+            .await;
+        let o = orca_core(&base, OrcaHere::Real);
+        // Its Reconnect reads Orca's version: the one set here, never this computer's.
+        o.core
+            .update(|i| i.state.set_desktop(Ade::Orca, Some("1.4.269".into())));
+        o.core.refresh(false).await;
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.delete("m1").await.unwrap();
+        assert!(o.core.state().next_steps.is_empty());
+        assert!(o.core.lock().data.steps_done.is_empty());
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn sign_out_drops_the_next_steps_and_a_flow_of_the_old_account_shows_none() {
+        let (_server, base) = cmux_server(orca_mark()).await;
+        let o = orca_core(&base, OrcaHere::Real);
+        o.core.refresh(false).await;
+        let account = o.core.account();
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.sign_out().await.unwrap();
+        assert!(o.core.state().next_steps.is_empty());
+        assert!(o.core.lock().data.steps_done.is_empty());
+        // A flow that began before the sign-out writes no step for the next account.
+        let late = o.core.show_next_step(account, orca_step("m1"));
+        assert_eq!(late, Err(account_changed()));
+        sign_in_as(&o.core, &base, 8);
+        assert!(o.core.state().next_steps.is_empty());
+        o.core.probes_settled().await;
+    }
+
+    #[test]
+    fn a_next_step_ends_once_its_sandbox_is_gone() {
+        let listed = vec![machine("m1", "org-me", "agent-browser", "running", false)];
+        let deleting = vec![machine("m1", "org-me", "agent-browser", "deleting", false)];
+        let before = HashSet::from(["m1".to_string()]);
+        let mut steps = vec![orca_step("m1")];
+        prune_next_steps(&mut steps, &before, &listed);
+        assert_eq!(steps, [orca_step("m1")]);
+        // A step that came after the list was read may be of a sandbox made since: it stays.
+        prune_next_steps(&mut steps, &HashSet::new(), &[]);
+        assert_eq!(steps, [orca_step("m1")]);
+        prune_next_steps(&mut steps, &before, &deleting);
+        assert!(steps.is_empty());
+        let mut steps = vec![orca_step("m1"), orca_step("m2")];
+        let both = HashSet::from(["m1".to_string(), "m2".to_string()]);
+        prune_next_steps(&mut steps, &both, &listed);
+        assert_eq!(steps, [orca_step("m1")], "m2 was deleted elsewhere");
+    }
+
+    #[tokio::test]
+    async fn paradev_keeps_its_step_until_the_host_runs() {
+        let (_server, base) = paradev_server(serde_json::json!({}), "inactive").await;
+        let p = paradev_core(&base, CmuxHere::Real);
+        p.core.refresh(false).await;
+        p.core
+            .connect_sandbox("m1", Some(Ade::Paradev))
+            .await
+            .unwrap();
+        assert_eq!(p.core.state().next_steps, [paradev_step()]);
+
+        // The host runs now: the sandbox opens and the step is done.
+        let (_server, base) =
+            paradev_server(serde_json::json!({"instabox-bridge": "t3"}), "active").await;
+        let p = paradev_core(&base, CmuxHere::Real);
+        p.core.refresh(false).await;
+        p.core.update(|i| i.state.next_steps = vec![paradev_step()]);
+        p.core
+            .connect_sandbox("m1", Some(Ade::Paradev))
+            .await
+            .unwrap();
+        assert!(p.core.state().next_steps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_paradev_step_goes_once_the_host_runs_even_when_paradev_does_not_open() {
+        let (_server, base) =
+            paradev_server(serde_json::json!({"instabox-bridge": "t3"}), "active").await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = ade::paradev::test_bundle(dir.path(), ade::paradev::BUNDLE_ID, "2.0.11", false);
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::new(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(ssh_config::SyncedStore::new(
+                MemorySshStore::default(),
+                home.path().to_path_buf(),
+            )),
+            Arc::new(MemoryConnectedStore::default()),
+            Arc::new(|_: &str, _: Option<&Path>| Err("no such app".to_string())),
+            Arc::new(|_| {}),
+            home.path().to_path_buf(),
+        )
+        .with_apps(
+            Arc::new(move |ade| (ade == Ade::Paradev).then(|| app.clone())),
+            Arc::new(|_, _| true),
+        );
+        let core = Arc::new(core);
+        sign_in_as(&core, &base, 7);
+        // The connect reads Paradev's version: the one set here, never this computer's.
+        core.update(|i| i.state.set_desktop(Ade::Paradev, Some("2.0.11".into())));
+        core.refresh(false).await;
+        core.update(|i| i.state.next_steps = vec![paradev_step()]);
+        let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
+        assert_eq!(r.unwrap_err().message, "no such app");
+        assert!(core.state().next_steps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_paradev_step_goes_once_the_host_runs_even_when_paradev_then_fails_its_check() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let (_server, base) =
+            paradev_server(serde_json::json!({"instabox-bridge": "t3"}), "active").await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = ade::paradev::test_bundle(dir.path(), ade::paradev::BUNDLE_ID, "2.0.11", false);
+        let home = tempfile::tempdir().unwrap();
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(ssh_config::SyncedStore::new(
+                MemorySshStore::default(),
+                home.path().to_path_buf(),
+            )),
+            home.path().to_path_buf(),
+        );
+        // Paradev passes the check before the sandbox is read, then fails the one right before
+        // it opens: removed or replaced meanwhile.
+        let broken = Arc::new(AtomicBool::new(false));
+        let fails = broken.clone();
+        let core = Arc::new(core.with_apps(
+            Arc::new(move |ade| (ade == Ade::Paradev).then(|| app.clone())),
+            Arc::new(move |ade, _| ade == Ade::Paradev && !fails.load(SeqCst)),
+        ));
+        *core.hook.lock().unwrap() = Some(Arc::new(move |step: &str| {
+            if step == "finish" {
+                broken.store(true, SeqCst);
+            }
+        }));
+        sign_in_as(&core, &base, 7);
+        // The connect reads Paradev's version: the one set here, never this computer's.
+        core.update(|i| i.state.set_desktop(Ade::Paradev, Some("2.0.11".into())));
+        core.refresh(false).await;
+        core.update(|i| i.state.next_steps = vec![paradev_step()]);
+        let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
+        assert_eq!(
+            r.unwrap_err().message,
+            "Could not verify the Paradev app. Install it again from its official download."
+        );
+        assert!(
+            core.state().next_steps.is_empty(),
+            "the host runs: its set-up is done"
+        );
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
     // ---- the tray's actions ----
 
     #[tokio::test]
-    async fn the_tray_open_in_orca_hands_its_notice_to_the_popover() {
+    async fn the_tray_open_in_orca_leaves_its_next_step_and_shows_the_popover() {
         let (_server, base) =
             cmux_server(serde_json::json!({"instabox-bridge": "orca", "instabox-ades": "orca"}))
                 .await;
         let o = orca_core(&base, OrcaHere::Real);
         o.core.refresh(false).await;
-        let got = Mutex::new(Vec::<String>::new());
+        let shown = Mutex::new(0);
         // Open opens the sandbox's own ADE, Orca here.
-        crate::tray::run_action(&o.core, "open", "m1", |n| got.lock().unwrap().push(n)).await;
-        assert_eq!(*got.lock().unwrap(), [ORCA_NOTICE]);
+        crate::tray::run_action(&o.core, "open", "m1", || *shown.lock().unwrap() += 1).await;
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        assert_eq!(*shown.lock().unwrap(), 1);
         assert_eq!(*o.opened.lock().unwrap(), [o.app.display().to_string()]);
-        // Pause and resume have no notice to hand over.
+        // Pause and resume show nothing, though the step still waits.
         for verb in ["pause", "resume", "unknown"] {
-            crate::tray::run_action(&o.core, verb, "m1", |n| got.lock().unwrap().push(n)).await;
+            crate::tray::run_action(&o.core, verb, "m1", || *shown.lock().unwrap() += 1).await;
         }
-        assert_eq!(got.lock().unwrap().len(), 1);
+        assert_eq!(*shown.lock().unwrap(), 1);
+        // After Done, Open opens Orca and shows nothing, also while the sandbox has a step of
+        // another ADE: that step is not this Open's.
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        let paseo = host_step("m1", Ade::Paseo, Some("ssh://instabox-dev-1"));
+        o.core.update(|i| i.state.next_steps.push(paseo));
+        crate::tray::run_action(&o.core, "open", "m1", || *shown.lock().unwrap() += 1).await;
+        assert_eq!(*shown.lock().unwrap(), 1);
+        assert_eq!(o.opened.lock().unwrap().len(), 2);
+        o.core.probes_settled().await;
     }
 
     #[tokio::test]
-    async fn a_failed_tray_open_shows_its_error_and_no_notice() {
+    async fn a_failed_tray_open_shows_its_error_and_no_next_step() {
         let (_server, base) =
             cmux_server(serde_json::json!({"instabox-bridge": "orca", "instabox-ades": "orca"}))
                 .await;
         let o = orca_core(&base, OrcaHere::Missing);
         o.core.refresh(false).await;
-        let got = Mutex::new(Vec::<String>::new());
-        crate::tray::run_action(&o.core, "open", "m1", |n| got.lock().unwrap().push(n)).await;
-        assert!(got.lock().unwrap().is_empty());
+        crate::tray::run_action(&o.core, "open", "m1", || panic!("nothing to show")).await;
+        assert!(o.core.state().next_steps.is_empty());
         assert_eq!(
             o.core.state().error.map(|e| e.message).as_deref(),
             Some("Orca is not installed. Install it first.")
@@ -8655,8 +9080,8 @@ mod tests {
         assert!(!o.home.path().join(".ssh").exists());
         // The real file again: read fresh, it passes and that exe starts.
         std::fs::write(&exe, &good).unwrap();
-        let notice = o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
-        assert_eq!(notice.as_deref(), Some(ORCA_NOTICE));
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
         assert_eq!(*o.opened.lock().unwrap(), [exe.display().to_string()]);
     }
 

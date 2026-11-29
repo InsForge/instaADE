@@ -1,0 +1,141 @@
+import { act, cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, test, vi } from "vitest";
+import fixture from "./fixtures/state.json";
+import { stepText } from "./NextSteps";
+import type { AppState, NextStepView } from "./types";
+
+const invoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a), isTauri: () => true }));
+vi.mock("./hero/HeroCube", () => ({ HeroCube: () => null }));
+let emit: (s: AppState) => void = () => {};
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (name: string, cb: (e: { payload: unknown }) => void) => {
+    if (name === "state") emit = (s) => cb({ payload: s });
+    return Promise.resolve(() => {});
+  },
+}));
+
+import App from "./App";
+
+afterEach(() => {
+  cleanup();
+  invoke.mockReset();
+  vi.restoreAllMocks();
+});
+
+const orca: NextStepView = { sandboxId: "e", ade: "orca", alias: "instabox-dev-1", address: null };
+const paseo: NextStepView = { sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1" };
+const paradev: NextStepView = { sandboxId: "f", ade: "paradev", alias: null, address: null };
+
+function show(nextSteps: NextStepView[]) {
+  const state: AppState = { ...(structuredClone(fixture) as AppState), progress: null, oldApp: null, error: null, update: null, t3Switch: null, nextSteps };
+  invoke.mockImplementation((cmd: string) => {
+    if (cmd === "get_state") return Promise.resolve(state);
+    if (cmd === "agent_status") return Promise.resolve(false);
+    return Promise.resolve();
+  });
+  render(<App />);
+  return state;
+}
+
+const rowOf = (name: string) => screen.getByText(name).closest("li") as HTMLElement;
+
+test("next steps: Orca's names the host, Sync and how to get a removed host back", () => {
+  expect(stepText(orca)).toEqual({
+    title: "Connect instabox-dev-1 in Orca",
+    steps: ["Open Settings → SSH Hosts", "Click Sync ~/.ssh/config (Import in older Orca)", "Click Connect on instabox-dev-1", "Add project → /data/home"],
+    note: "Not listed? Use … → Restore removed hosts",
+    copy: { label: "Copy host name", text: "instabox-dev-1" },
+  });
+});
+
+test("next steps: Paseo's says where to add the host, by the address it copies", () => {
+  expect(stepText(paseo)).toEqual({
+    title: "Add instabox-dev-1 in Paseo",
+    steps: ["Open Settings → Switch host → Add host → Remote SSH", "Enter ssh://instabox-dev-1 and click Connect"],
+    note: null,
+    copy: { label: "Copy address", text: "ssh://instabox-dev-1" },
+  });
+});
+
+test("next steps: Paradev's names the button on this screen and copies nothing, since the address holds a token", () => {
+  expect(stepText(paradev, "Connect")).toEqual({
+    title: "Set up the host in Paradev",
+    steps: ["Click Set up a host over SSH", "Paste the copied address (cleared after 1 min)", "Click Connect here again"],
+    note: "Clipboard empty? Click Connect again.",
+    copy: null,
+  });
+  // The details and the menu name that button Install Paradev.
+  const details = stepText(paradev, "Install Paradev")!;
+  expect([details.steps[2], details.note]).toEqual(["Click Install Paradev here again", "Clipboard empty? Click Install Paradev again."]);
+  // No ADE without a next step has words for one.
+  for (const ade of ["t3", "cmux", "herdr"] as const) expect(stepText({ ...paradev, ade })).toBeNull();
+});
+
+test("next steps: each shows on its own row, in plain short sentences", async () => {
+  show([paseo, paradev]);
+  const a = await within(await screen.findByText("name-a").then(() => rowOf("name-a"))).findByRole("region", { name: "Add instabox-dev-1 in Paseo" });
+  expect(within(a).getAllByRole("listitem").map((li) => li.textContent)).toEqual(stepText(paseo)!.steps);
+  expect(within(rowOf("name-f")).getByRole("region", { name: "Set up the host in Paradev" })).toBeTruthy();
+  expect(within(rowOf("name-e")).queryByRole("region")).toBeNull();
+  // Not a live region: its text does not interrupt a screen reader each time the state comes.
+  expect(a.getAttribute("role")).toBeNull();
+  for (const step of [orca, paseo, paradev]) {
+    const words = JSON.stringify(stepText(step));
+    expect(words).not.toMatch(/[—;]/);
+  }
+});
+
+test("next steps: Done asks the back end to take the step off, in the list and in the details", async () => {
+  const state = show([paseo]);
+  await screen.findByText("name-a");
+  await userEvent.click(screen.getByText("name-a"));
+  const block = screen.getByRole("region", { name: "Add instabox-dev-1 in Paseo" });
+  await userEvent.click(within(block).getByRole("button", { name: "Done" }));
+  expect(invoke).toHaveBeenCalledWith("dismiss_next_step", { id: "a", ade: "paseo" });
+  act(() => emit({ ...state, nextSteps: [] }));
+  expect(screen.queryByRole("region", { name: "Add instabox-dev-1 in Paseo" })).toBeNull();
+});
+
+test("next steps: Copy copies what the user types in the app, and says why when it cannot", async () => {
+  const user = userEvent.setup();
+  show([paseo]);
+  const block = within(await screen.findByRole("region", { name: "Add instabox-dev-1 in Paseo" }));
+  // It reads only "Copy", so the block's buttons stay on one row; its name says what it copies.
+  expect(block.getByRole("button", { name: "Copy address" }).textContent).toBe("Copy");
+  await user.click(block.getByRole("button", { name: "Copy address" }));
+  expect(await block.findByRole("button", { name: "Copied" })).toBeTruthy();
+  expect(await navigator.clipboard.readText()).toBe("ssh://instabox-dev-1");
+  vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("Clipboard access was denied"));
+  await user.click(block.getByRole("button", { name: "Copied" }));
+  expect((await block.findByRole("alert")).textContent).toBe("Clipboard access was denied");
+  expect(block.getByRole("button", { name: "Copy address" })).toBeTruthy();
+});
+
+test("next steps: a new one scrolls into view once it is on the screen, and only once", async () => {
+  const original = Element.prototype.scrollIntoView;
+  const scroll = vi.fn();
+  Element.prototype.scrollIntoView = scroll;
+  try {
+    const state = show([]);
+    await screen.findByText("name-a");
+    expect(scroll).not.toHaveBeenCalled();
+    act(() => emit({ ...state, nextSteps: [paradev] }));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    expect(scroll.mock.contexts[0]).toBe(screen.getByRole("region", { name: "Set up the host in Paradev" }));
+    // Going to another screen and back does not scroll again.
+    await userEvent.click(screen.getByText("name-a"));
+    await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    // A step that comes while another sandbox's details show scrolls once the list shows it.
+    await userEvent.click(screen.getByText("name-e"));
+    act(() => emit({ ...state, nextSteps: [paradev, paseo] }));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+    expect(scroll).toHaveBeenCalledTimes(2);
+    expect(scroll.mock.contexts[1]).toBe(screen.getByRole("region", { name: "Add instabox-dev-1 in Paseo" }));
+  } finally {
+    Element.prototype.scrollIntoView = original;
+  }
+});

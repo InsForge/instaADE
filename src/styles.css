@@ -1750,3 +1750,31 @@ ul.group {
 .connected-ade-state .btn {
   min-width: 0;
 }
+
+/* What the user does next in an ADE, under a row and at the top of the details: a warn-card */
+.next-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.next-step {
+  gap: 8px;
+  padding: 10px;
+  font-size: 12px;
+  cursor: default;
+}
+.next-step .warn-head {
+  align-items: center;
+}
+.next-step-title {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.next-step .dialog-steps {
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.next-step p {
+  margin: 0;
+}

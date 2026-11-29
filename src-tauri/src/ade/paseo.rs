@@ -27,7 +27,6 @@ pub const DOWNLOAD_URL: &str = "https://github.com/getpaseo/paseo/releases/lates
 pub const URL_SCHEME: &str = "";
 
 pub const SSH_HOST: SshHost = SshHost {
-    notice,
     address: Some(address),
     setup: Some(setup_script),
 };
@@ -40,15 +39,6 @@ pub const DAEMON_PORT: u16 = 6767;
 /// host in the SSH config.
 pub fn address(alias: &str) -> String {
     format!("ssh://{alias}")
-}
-
-/// What the user does in Paseo once InstaADE wrote the host `alias` and started Paseo. On its
-/// first start, Paseo shows its setup (Welcome to Paseo) before its window.
-pub fn notice(alias: &str) -> String {
-    format!(
-        "In Paseo, finish or skip its setup if it shows one. Then add this sandbox once: open Settings, click Switch host, Add host, then Remote SSH, and enter {}.",
-        address(alias)
-    )
 }
 
 // ---- this computer: macOS ----
@@ -309,15 +299,8 @@ mod tests {
     }
 
     #[test]
-    fn the_address_names_only_the_host_and_the_notice_says_where_to_add_it() {
+    fn the_address_names_only_the_host() {
         assert_eq!(address("instabox-dev-1"), "ssh://instabox-dev-1");
-        assert_eq!(
-            notice("instabox-dev-1"),
-            "In Paseo, finish or skip its setup if it shows one. Then add this sandbox once: \
-             open Settings, click Switch host, Add host, then Remote SSH, and enter \
-             ssh://instabox-dev-1."
-        );
-        assert_eq!((SSH_HOST.notice)("x"), notice("x"));
         assert_eq!(SSH_HOST.address.map(|a| a("x")).as_deref(), Some("ssh://x"));
         assert_eq!(
             SSH_HOST.setup.map(|s| s("0.17.4")),

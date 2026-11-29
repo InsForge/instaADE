@@ -27,24 +27,9 @@ pub const DOWNLOAD_URL: &str = "https://github.com/stablyai/orca/releases/latest
 pub const URL_SCHEME: &str = "";
 
 pub const SSH_HOST: SshHost = SshHost {
-    notice,
     address: None,
     setup: Some(setup_script),
 };
-
-/// The sandbox's home, which the user opens in Orca once the host is connected.
-const SANDBOX_HOME: &str = "/data/home";
-
-/// What the user does in Orca once InstaADE wrote the host `alias` and started Orca. Orca
-/// reads `~/.ssh/config` when it starts, and else only when the user clicks Sync ~/.ssh/config
-/// under Settings, SSH Hosts, so an Orca that already ran does not list a new host yet. Older
-/// versions of Orca named that button Import. A host the user once removed in Orca comes back
-/// only with Restore removed hosts, in the menu next to Add host.
-pub fn notice(alias: &str) -> String {
-    format!(
-        "In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older Orca) if {alias} is not listed, or … → Restore removed hosts if you removed it, then connect it and open {SANDBOX_HOME}."
-    )
-}
 
 // ---- the sandbox ----
 
@@ -592,17 +577,6 @@ mod tests {
             std::fs::write(&exe, &full[..0x250]).unwrap();
             assert!(!verify(&exe));
         }
-    }
-
-    #[test]
-    fn the_notice_names_the_host_and_the_sandbox_home() {
-        assert_eq!(
-            notice("instabox-dev-1"),
-            "In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older \
-             Orca) if instabox-dev-1 is not listed, or … → Restore removed hosts if you \
-             removed it, then connect it and open /data/home."
-        );
-        assert_eq!((SSH_HOST.notice)("x"), notice("x"));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use tauri::{AppHandle, State};
 
 use crate::ade::Ade;
 use crate::agents::Agent;
-use crate::app::{AppState, Core, CreateArgs, Notice, parse_mcp_client, parse_provider};
+use crate::app::{AppState, Core, CreateArgs, parse_mcp_client, parse_provider};
 use crate::errors::ErrorView;
 use crate::login;
 use crate::old_app;
@@ -53,7 +53,7 @@ pub async fn create_sandbox(
     memMiB: u32,
     auto_suspend_after_seconds: Option<i64>,
     ade: Option<Ade>,
-) -> Res<Notice> {
+) -> Res<()> {
     core.inner()
         .clone()
         .create_sandbox(CreateArgs {
@@ -68,7 +68,7 @@ pub async fn create_sandbox(
 }
 
 #[tauri::command]
-pub async fn connect_sandbox(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<Notice> {
+pub async fn connect_sandbox(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {
     core.inner().clone().connect_sandbox(&id, ade).await
 }
 
@@ -86,13 +86,20 @@ pub async fn refresh_t3(core: Shared<'_>) -> Res<()> {
 }
 
 /// Opens the sandbox in the ADE's app: T3 Code (a connected sandbox is woken, synced and
-/// paired again), cmux (its link, with an SSH token), Orca (its SSH host, then the app; the
-/// answer says what to do next in Orca), Paradev (the sandbox is woken, then its host
-/// opens), Paseo (like Orca, and its address is copied) or Herdr (the sandbox is woken, then
-/// a terminal runs Herdr there over SSH). A sandbox without the ADE gets it first.
+/// paired again), cmux (its link, with an SSH token), Orca (its SSH host, then the app; what
+/// to do next in Orca goes on the sandbox, `AppState::next_steps`), Paradev (the sandbox is
+/// woken, then its host opens), Paseo (like Orca, and its address is copied) or Herdr (the
+/// sandbox is woken, then a terminal runs Herdr there over SSH). A sandbox without the ADE
+/// gets it first.
 #[tauri::command]
-pub async fn open_in_t3(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<Notice> {
+pub async fn open_in_t3(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {
     core.inner().clone().open_in_ade(&id, ade).await
+}
+
+/// Done on the next step in the ADE on the sandbox (`AppState::next_steps`).
+#[tauri::command]
+pub fn dismiss_next_step(core: Shared<'_>, id: String, ade: Ade) {
+    core.dismiss_next_step(&id, ade);
 }
 
 /// A new pairing link for a connected sandbox, opened in the ADE's app.
