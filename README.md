@@ -25,9 +25,10 @@
 
 You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and your ADE's desktop app if it has one (see [Supported ADEs](#supported-ades)).
 
-1. Download the latest release from [Releases](https://github.com/InsForge/instaADE/releases/latest):
-   - macOS: the `.dmg`, `aarch64` for Apple silicon, `x64` for Intel.
-   - Windows: the `x64-setup.exe` installer.
+1. Download InstaADE:
+   - [macOS (Apple Silicon)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_aarch64.dmg)
+   - [macOS (Intel)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_x64.dmg)
+   - [Windows](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_x64-setup.exe)
 2. Install it:
    - macOS: drag InstaADE to Applications and open it.
    - Windows: run the installer. It is not signed yet, so SmartScreen asks once: click **More info**, then **Run anyway**.
