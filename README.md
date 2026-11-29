@@ -62,7 +62,7 @@ Every **Open in** wakes the sandbox first.
   - Opens the sandbox in cmux over SSH. Nothing is installed on the sandbox.
 - **[Orca](docs/ades.md#orca)** · macOS, Windows
   - Adds the sandbox as an SSH host and starts Orca.
-  - First time: in Orca, open **Settings** → **SSH Hosts**, connect the host InstaADE names, and open `/data/home`. Not listed? Click **Import**.
+  - First time: in Orca, open **Settings** → **SSH Hosts**, connect the host InstaADE names, and open `/data/home`. Not listed? Click **Sync ~/.ssh/config** (**Import** in older Orca). Removed it in Orca before? **…** → **Restore removed hosts**.
 - **[Paradev](docs/ades.md#paradev-macos)** · macOS, not the Canary build
   - **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings.
   - First time: click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.

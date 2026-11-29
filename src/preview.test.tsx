@@ -70,7 +70,7 @@ test("preview: Connect in Orca mode marks the sandbox and says where to connect 
   const row = within(screen.getByText("experiment").closest("li")!);
   await userEvent.click(row.getByRole("button", { name: "Connect" }));
   expect((await screen.findByRole("status")).textContent).toBe(
-    "In Orca, open Settings, then SSH Hosts. Click Import if instabox-experiment is not listed, then connect it and open /data/home.",
+    "In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older Orca) if instabox-experiment is not listed, or … → Restore removed hosts if you removed it, then connect it and open /data/home.",
   );
   expect(row.getByRole("img", { name: "Orca" })).toBeTruthy();
 });

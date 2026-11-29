@@ -1266,7 +1266,7 @@ test("a new sandbox in cmux mode sets cmux up", async () => {
 });
 
 const orcaNotice = (name: string) =>
-  `In Orca, open Settings, then SSH Hosts. Click Import if instabox-${name} is not listed, then connect it and open /data/home.`;
+  `In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older Orca) if instabox-${name} is not listed, or … → Restore removed hosts if you removed it, then connect it and open /data/home.`;
 const ORCA_NEXT = orcaNotice("dev-1");
 
 test("Orca mode: Connect writes the host and says where to connect it in Orca", async () => {

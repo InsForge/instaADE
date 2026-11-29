@@ -53,7 +53,7 @@ cmux has no idle probe yet, so the sandbox sleeps by its terminals and CPU.
 
 ## Orca
 
-Orca connects over SSH by itself and installs its own server on the sandbox under `~/.orca-remote`, so no versions must match. InstaADE adds only an [activity probe](#orcas-activity-probe) there. Orca has no link that adds a host, but it imports the hosts in `~/.ssh/config`. So **Install Orca** and **Open in Orca** wake the sandbox, write it as a host to `~/.ssh/instabox/config` and start Orca. Then open **Settings**, then **SSH Hosts** in Orca, connect the host and open `/data/home`. Orca imports the hosts when it starts, and else only when you click **Import** there. So when Orca was already running, click **Import** first.
+Orca connects over SSH by itself and installs its own server on the sandbox under `~/.orca-remote`, so no versions must match. InstaADE adds only an [activity probe](#orcas-activity-probe) there. Orca has no link that adds a host, but it imports the hosts in `~/.ssh/config`. So **Install Orca** and **Open in Orca** wake the sandbox, write it as a host to `~/.ssh/instabox/config` and start Orca. Then open **Settings**, then **SSH Hosts** in Orca, connect the host and open `/data/home`. Orca reads `~/.ssh/config` when it starts, and else only when you click **Sync ~/.ssh/config** there (**Import** in older versions of Orca). So when Orca was already running, click **Sync ~/.ssh/config** first. A host you once removed in Orca does not come back with Sync: open the **...** menu next to **Add host** and choose **Restore removed hosts**.
 
 ```
 # instabox-sandbox <sandbox id>
