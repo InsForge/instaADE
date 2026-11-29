@@ -163,6 +163,17 @@ jobs:
             update=${files[0]}
             uploads=("$update")
           fi
+          # The same installer without the version in its name, so that
+          # releases/latest/download/<name> always gives the newest one (the website's buttons).
+          name=$(basename "${files[0]}")
+          stable=${name/_${TAG#v}_/_}
+          if [ "$stable" = "$name" ]; then
+            echo "no version ${TAG#v} in $name" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/stable"
+          cp "${files[0]}" "$RUNNER_TEMP/stable/$stable"
+          uploads+=("$RUNNER_TEMP/stable/$stable")
           # The signature is not uploaded: latest.json carries its text, which is all the app reads.
           if [ ! -s "$update.sig" ]; then
             echo "no updater signature for $update" >&2
