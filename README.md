@@ -25,9 +25,12 @@
 
 You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and your ADE's desktop app if it has one (see [Supported ADEs](#supported-ades)).
 
-1. Download the latest release from [Releases](https://github.com/InsForge/instaADE/releases/latest):
-   - macOS: the `.dmg`, `aarch64` for Apple silicon, `x64` for Intel.
-   - Windows: the `x64-setup.exe` installer.
+1. Download InstaADE:
+
+   [![macOS (Apple Silicon)](https://img.shields.io/badge/macOS%20%28Apple%20Silicon%29-000000?style=flat&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xNi4zNyAxMi42Yy0uMDItMi4yMSAxLjgtMy4yNyAxLjg4LTMuMzItMS4wMy0xLjUtMi42Mi0xLjcxLTMuMTktMS43My0xLjM2LS4xNC0yLjY1LjgtMy4zNC44LS42OSAwLTEuNzUtLjc4LTIuODgtLjc2LTEuNDguMDItMi44NS44Ni0zLjYxIDIuMTktMS41NCAyLjY3LS4zOSA2LjYyIDEuMTEgOC43OS43MyAxLjA2IDEuNiAyLjI1IDIuNzUgMi4yMSAxLjEtLjA0IDEuNTItLjcxIDIuODUtLjcxIDEuMzMgMCAxLjcxLjcxIDIuODguNjkgMS4xOS0uMDIgMS45NC0xLjA4IDIuNjctMi4xNS44NC0xLjIzIDEuMTktMi40MiAxLjIxLTIuNDgtLjAzLS4wMS0yLjMyLS44OS0yLjMzLTMuNTNaTTE0LjE4IDYuMWMuNjEtLjc0IDEuMDItMS43Ny45MS0yLjgtLjg4LjA0LTEuOTQuNTktMi41NyAxLjMzLS41Ni42NS0xLjA2IDEuNy0uOTMgMi43MS45OC4wOCAxLjk4LS41IDIuNTktMS4yNFoiLz48L3N2Zz4%3D)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_aarch64.dmg)
+   [![macOS (Intel)](https://img.shields.io/badge/macOS%20%28Intel%29-000000?style=flat&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xNi4zNyAxMi42Yy0uMDItMi4yMSAxLjgtMy4yNyAxLjg4LTMuMzItMS4wMy0xLjUtMi42Mi0xLjcxLTMuMTktMS43My0xLjM2LS4xNC0yLjY1LjgtMy4zNC44LS42OSAwLTEuNzUtLjc4LTIuODgtLjc2LTEuNDguMDItMi44NS44Ni0zLjYxIDIuMTktMS41NCAyLjY3LS4zOSA2LjYyIDEuMTEgOC43OS43MyAxLjA2IDEuNiAyLjI1IDIuNzUgMi4yMSAxLjEtLjA0IDEuNTItLjcxIDIuODUtLjcxIDEuMzMgMCAxLjcxLjcxIDIuODguNjkgMS4xOS0uMDIgMS45NC0xLjA4IDIuNjctMi4xNS44NC0xLjIzIDEuMTktMi40MiAxLjIxLTIuNDgtLjAzLS4wMS0yLjMyLS44OS0yLjMzLTMuNTNaTTE0LjE4IDYuMWMuNjEtLjc0IDEuMDItMS43Ny45MS0yLjgtLjg4LjA0LTEuOTQuNTktMi41NyAxLjMzLS41Ni42NS0xLjA2IDEuNy0uOTMgMi43MS45OC4wOCAxLjk4LS41IDIuNTktMS4yNFoiLz48L3N2Zz4%3D)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_x64.dmg)
+   [![Windows](https://img.shields.io/badge/Windows-0078D4?style=flat&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPGcgZmlsbD0id2hpdGUiPjxyZWN0IHg9IjMiIHk9IjMiIHdpZHRoPSI4LjUiIGhlaWdodD0iOC41Ii8%2BPHJlY3QgeD0iMTIuNSIgeT0iMyIgd2lkdGg9IjguNSIgaGVpZ2h0PSI4LjUiLz48cmVjdCB4PSIzIiB5PSIxMi41IiB3aWR0aD0iOC41IiBoZWlnaHQ9IjguNSIvPjxyZWN0IHg9IjEyLjUiIHk9IjEyLjUiIHdpZHRoPSI4LjUiIGhlaWdodD0iOC41Ii8%2BPC9nPjwvc3ZnPg%3D%3D)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_x64-setup.exe)
+
 2. Install it:
    - macOS: drag InstaADE to Applications and open it.
    - Windows: run the installer. It is not signed yet, so SmartScreen asks once: click **More info**, then **Run anyway**.
@@ -52,18 +55,18 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 
 Every **Open in** wakes the sandbox first.
 
-- **[T3 Code](docs/ades.md#t3-code)** · macOS, Windows · [download](https://github.com/pingdotgg/t3code/releases/latest)
+- **[T3 Code](docs/ades.md#t3-code)** · macOS, Windows
   - **Install T3 Code** installs T3 on the sandbox and pairs it with the app.
   - **Open in T3 Code** pairs again, so T3 Code finds the sandbox even if it lost it.
-- **[cmux](docs/ades.md#cmux-macos)** · macOS · [download](https://github.com/manaflow-ai/cmux/releases/latest)
+- **[cmux](docs/ades.md#cmux-macos)** · macOS
   - Opens the sandbox in cmux over SSH. Nothing is installed on the sandbox.
-- **[Orca](docs/ades.md#orca)** · macOS, Windows · [download](https://github.com/stablyai/orca/releases/latest)
+- **[Orca](docs/ades.md#orca)** · macOS, Windows
   - Adds the sandbox as an SSH host and starts Orca.
   - First time: in Orca, open **Settings** → **SSH Hosts**, connect the host InstaADE names, and open `/data/home`. Not listed? Click **Import**.
-- **[Paradev](docs/ades.md#paradev-macos)** · macOS, not the Canary build · [download](https://github.com/paradevai/paradev/releases/latest)
+- **[Paradev](docs/ades.md#paradev-macos)** · macOS, not the Canary build
   - **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings.
   - First time: click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
-- **[Paseo](docs/ades.md#paseo)** · macOS, Windows · [download](https://github.com/getpaseo/paseo/releases/latest)
+- **[Paseo](docs/ades.md#paseo)** · macOS, Windows
   - Installs the Paseo daemon on the sandbox, adds it as an SSH host, copies its address and starts Paseo. On Windows, InstaADE shows the address.
   - First time: finish or skip Paseo's setup, then open **Settings** → **Switch host** → **Add host** → **Remote SSH** and paste the address.
 - **[Herdr](docs/ades.md#herdr)** · no app, runs in your terminal
