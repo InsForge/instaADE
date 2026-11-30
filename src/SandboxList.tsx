@@ -7,6 +7,7 @@ import { AdeBadge, adeName, connectedHere, hasAde, localAde } from "./ades";
 import type { Mode } from "./ades";
 import { AGENTS, agentKey, BUSY, cap, isAsleep, Line, openExternal, StateDot, stateLabel, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
+import { GitHubStep } from "./GitHubSignIn";
 import { ExternalLink, Gear, Plus } from "./icons";
 import pauseIcon from "./assets/machine-card/pause.svg";
 import dotsIcon from "./assets/machine-card/dots.svg";
@@ -144,6 +145,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onMe
       </div>
       {line?.kind === "progress" && <Progress state={state} run={run} mode={mode} onConnect={onConnect} />}
       <NextSteps state={state} id={s.id} run={run} connect={line?.kind === "install" ? line.ade : undefined} />
+      <GitHubStep state={state} id={s.id} run={run} />
       {line?.kind === "agent" && (
         <Line tone="amber" text={`${line.label} needs a sign-in`}>
           <button

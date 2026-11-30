@@ -12,7 +12,7 @@ Read this before you change the code, open a pull request, build a preview or cu
   - `ssh.rs`: the two SSH tokens of a sandbox (`Kind`: background and ordinary, see [SSH tokens](docs/ades.md#ssh-tokens)) and the login commands, and the terminal that Open in Terminal and Herdr open. `ssh_config.rs`: the SSH hosts InstaADE writes for Orca and Paseo, with the background token, and the one line it adds to `~/.ssh/config`.
   - `clipboard.rs`: copies a secret the user pastes once (Paradev's SSH address) and clears it a minute later, and copies Paseo's host address, which holds no secret and stays.
   - `old_app.rs`: finds a copy of the app from before it was InstaADE, and moves it to the Trash (see [The old app](#the-old-app)).
-  - `agents.rs`: signing Claude Code or Codex in on a sandbox. `tray.rs`: the menu bar popover. `login.rs`: start at login.
+  - `agents.rs`: signing Claude Code or Codex in on a sandbox. `github.rs`: signing GitHub's CLI in on a sandbox and setting up git there (see [GitHub sign-in](docs/ades.md#github-sign-in)). `settings.rs`: the app's saved settings, `settings.json`, which keep Later on that sign-in. `tray.rs`: the menu bar popover. `login.rs`: start at login.
   - `updater.rs`: checks for a new version of InstaADE and installs it when the user clicks Update in Settings (see [In-app updates](#in-app-updates)).
 - `src/` is the React UI. `api.ts` wraps the Rust commands and `types.ts` mirrors the Rust state. `mode.ts` keeps the ADE the user picked, and whether they saw the tip under the switcher.
 

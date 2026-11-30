@@ -41,6 +41,7 @@ const sample: AppState = {
   oldApp: null,
   t3Switch: null,
   nextSteps: [],
+  github: [],
   error: null,
   startAtLogin: false,
   update: null,
@@ -140,6 +141,7 @@ test("fixture and sample have the same nested keys", () => {
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },
     nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "", seen: null }],
+    github: [{ sandboxId: "", status: "signedIn", login: "", code: null, url: null, copied: false, commitsAs: { name: "", email: "" }, later: false }],
     error: { kind: "other", message: "" },
     update: { current: "", enabled: true, step: "idle", version: null, percent: null, error: null },
   };
@@ -844,11 +846,14 @@ test("details check agent status once for a running sandbox, never for a paused 
   show({}, [{}, { id: "b", name: "web", state: "paused" }]);
   await userEvent.click(await screen.findByText("dev-1"));
   await waitFor(() => expect(calls("agent_status").length).toBe(2));
-  expect(screen.queryByText("GitHub")).toBeNull();
+  // GitHub is checked the same way. Until a check says signed out, nothing is offered.
+  expect(calls("github_status")).toEqual([["github_status", { id: "a" }]]);
+  expect(screen.queryByRole("region", { name: "Sign in to GitHub on dev-1" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
   await userEvent.click(screen.getByText("web"));
   expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
   expect(calls("agent_status").length).toBe(2);
+  expect(calls("github_status").length).toBe(1);
 });
 
 test("details: Pause, Pair again and a confirmed delete", async () => {

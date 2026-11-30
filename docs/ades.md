@@ -6,6 +6,8 @@ When an ADE's app is installed more than once, such as in both `/Applications` a
 
 Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which tells instabox when the ADE is busy, so the sandbox sleeps only when it is idle. The ADE's setup installs it. When an ADE's Open runs nothing else on the sandbox (Orca, Paseo), Open also installs or updates its probe in the background, once per sandbox and probe version while InstaADE runs. Open never waits for it, and a failure only goes to the log: the next Open tries again. It does not run while a setup of the same sandbox runs.
 
+After Claude Code signs in on a sandbox, and in the background at each Open in cmux, Orca, Paradev or Herdr while it is signed in, InstaADE sets `hasCompletedOnboarding` in `~/.claude.json` there, so `claude` in a terminal does not ask to log in again.
+
 ## Picking an ADE
 
 The menu at the top picks the ADE your sandboxes open in. InstaADE keeps the pick on this computer, for each instabox account.
@@ -35,6 +37,17 @@ InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each to
 - The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Paradev's SSH address and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
 
 The SSH host that Orca and Paseo use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
+
+## GitHub sign-in
+
+So that git on a sandbox can clone and push your private repos, InstaADE signs GitHub's CLI (`gh`) in there, once for each sandbox, in every mode.
+
+- InstaADE runs `gh auth status --hostname github.com` on a running sandbox once when its details open, and once when **Install**, **Reconnect** or a new sandbox ends. It never asks on a timer. A sandbox without `gh` gets no offer, and its details say "GitHub CLI is not installed".
+- When `gh` is signed out, the sandbox shows **Sign in to GitHub** under its row and at the top of its details, after its ADE's next step. After **Install**, **Reconnect** or a new sandbox, it holds the popover open as a [next step](#next-steps) does.
+- **Later** hides it on that sandbox for good, also after a restart. InstaADE keeps this in `settings.json` in its config folder, for each instabox user, so another user of this computer still gets the offer. It drops the entry once the sandbox is gone. The **GitHub** row in the details always offers **Sign in**.
+- **Sign in to GitHub** wakes the sandbox and runs `gh auth login --hostname github.com --git-protocol https --web` there, with no terminal and no browser on the sandbox. InstaADE copies the one-time code to your clipboard and opens `https://github.com/login/device` in your browser. Paste the code and click **Authorize**. Until the sign-in succeeds, fails, times out or is cancelled, the popover stays open on top of the browser, as it does for a [next step](#next-steps), and leaves the focus in the browser. **Escape** or the InstaADE icon hides it, and the sign-in goes on. **Open page again** opens the page again, and **Cancel** stops `gh`. It stops only the login InstaADE started (its process group), never a `gh auth login` you run on the sandbox yourself. The login keeps its files in `/tmp/instaade-gh.` and ten random letters and digits, and InstaADE removes only a folder of exactly that name that is yours and not a link. The code lasts 15 minutes. On Windows, InstaADE does not copy the code: click **Copy** in the block.
+- Once `gh` is signed in, InstaADE runs `gh auth setup-git --hostname github.com`, so git uses `gh` for github.com. When `git config --global user.name` or `user.email` is empty, it sets your GitHub name (or your login) and your no-reply address, `<id>+<login>@users.noreply.github.com`. A value you set stays. The block turns green, with the account and who commits are by, until you click **Done**.
+- The token stays on the sandbox, in `gh`'s own config. InstaADE never reads, logs, stores or sends it.
 
 ## T3 Code
 

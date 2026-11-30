@@ -184,6 +184,42 @@ pub async fn agent_status(core: Shared<'_>, id: String, agent: Agent) -> Res<boo
     core.agent_status(&id, agent).await
 }
 
+/// Checks GitHub on the sandbox once, when it runs. The result goes in `state.github`.
+#[tauri::command]
+pub async fn github_status(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().github_status(&id).await
+}
+
+/// Signs GitHub's CLI in on the sandbox. Resolves when gh is signed in, or when Cancel ends it.
+#[tauri::command]
+pub async fn github_sign_in(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().github_sign_in(&id).await
+}
+
+#[tauri::command]
+pub fn github_cancel(core: Shared<'_>, id: String) {
+    core.github_cancel(&id);
+}
+
+/// Opens GitHub's page of the sign-in that waits on the sandbox again.
+#[tauri::command]
+pub fn github_open_page(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().github_open_page(&id)
+}
+
+/// Done on the block that says GitHub signed in on the sandbox.
+#[tauri::command]
+pub fn github_done(core: Shared<'_>, id: String) {
+    core.github_done(&id);
+}
+
+/// Later on the GitHub sign-in offer of the sandbox: it does not come back, also after a
+/// restart.
+#[tauri::command]
+pub async fn github_later(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().github_later(&id).await
+}
+
 #[tauri::command]
 pub async fn ssh_command(core: Shared<'_>, id: String) -> Res<String> {
     core.ssh_command(&id).await

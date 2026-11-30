@@ -1899,3 +1899,88 @@ ul.group {
     animation: none;
   }
 }
+
+/* GitHub sign-in on a sandbox: a next step's card, green once signed in, and a row in the details */
+.warn-card.ok-card {
+  background: rgba(34, 197, 94, 0.08);
+  border-color: rgba(34, 197, 94, 0.3);
+}
+.github-mark {
+  display: block;
+  flex-shrink: 0;
+}
+.github-box {
+  margin: 0;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.github-code {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 10px;
+}
+.github-code-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.github-code-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+.github-code-value {
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+.github-wait {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.github-waiting {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.github-account {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 4px;
+  padding: 8px 10px;
+}
+.github-account dt {
+  color: var(--muted);
+}
+.github-account dd {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.group-row.github-row {
+  min-height: 48px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+.spinner {
+  animation: spinner-turn 0.9s linear infinite;
+}
+@keyframes spinner-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}

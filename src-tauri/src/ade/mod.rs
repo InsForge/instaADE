@@ -529,6 +529,19 @@ impl Ade {
         }
     }
 
+    /// True when the user runs agents such as Claude Code in a terminal on the sandbox through
+    /// the ADE, so their first-run setup shows there. T3 and Paseo run the agents themselves.
+    pub fn agents_in_terminal(self) -> bool {
+        match self {
+            Ade::T3 => false,
+            Ade::Cmux => true,
+            Ade::Orca => true,
+            Ade::Paradev => true,
+            Ade::Paseo => false,
+            Ade::Herdr => true,
+        }
+    }
+
     /// True when the ADE can be set up again in place (Reinstall): it installs a version, a
     /// service to stop and a probe that says when it is idle.
     pub fn reinstalls(self) -> bool {
@@ -1095,6 +1108,16 @@ mod tests {
             assert_eq!(a.probe_on_open().map(|o| o.probe), a.probe());
             assert!(matches!(a.open(), Open::SshHost(_) | Open::Host(_)));
         }
+    }
+
+    #[test]
+    fn t3_and_paseo_run_the_agents_themselves_and_the_others_in_a_terminal() {
+        let terminal: Vec<Ade> = ALL
+            .iter()
+            .copied()
+            .filter(|a| a.agents_in_terminal())
+            .collect();
+        assert_eq!(terminal, [Ade::Cmux, Ade::Orca, Ade::Paradev, Ade::Herdr]);
     }
 
     #[test]
