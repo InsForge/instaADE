@@ -210,7 +210,7 @@ pub enum GithubStatus {
     /// A sign-in started, and gh has not printed its code yet.
     Starting,
     /// The user cancelled a sign-in, and gh on the sandbox has not stopped yet. Sign in waits
-    /// for it, so the old login's stop cannot end a new one.
+    /// for it: one sign-in runs on a sandbox at a time.
     Stopping,
     /// A sign-in waits for the user on GitHub's page.
     Signing,
@@ -10765,6 +10765,15 @@ mod tests {
         }
 
         async fn core(base: &Url, settings: Option<Arc<dyn SettingsStore>>) -> GhCore {
+            core_as(base, settings, 7).await
+        }
+
+        /// `core`, signed in as instabox user `user`.
+        async fn core_as(
+            base: &Url,
+            settings: Option<Arc<dyn SettingsStore>>,
+            user: i64,
+        ) -> GhCore {
             let (core, opened) = recording_core(
                 base.clone(),
                 Arc::new(MemoryKeyStore::default()),
@@ -10784,7 +10793,7 @@ mod tests {
             core.set_show_popover(Arc::new(move || {
                 count.fetch_add(1, SeqCst);
             }));
-            sign_in_as(&core, base, 7);
+            sign_in_as(&core, base, user);
             core.refresh(false).await;
             GhCore {
                 core,
@@ -10886,7 +10895,7 @@ mod tests {
                 [github::DEVICE_URL, github::DEVICE_URL]
             );
             c.core.github_cancel("m1");
-            // Sign in waits until gh stopped, so the old login's stop cannot end a new one.
+            // Sign in waits until gh stopped: one sign-in runs on a sandbox at a time.
             assert_eq!(view(&c.core, "m1").unwrap().status, GithubStatus::Stopping);
             c.core.github_sign_in("m1").await.unwrap();
             assert_eq!(task.await.unwrap(), Ok(()));
@@ -10894,7 +10903,7 @@ mod tests {
             assert_eq!(c.core.state().error, None);
             let cmds = s.cmds.lock().unwrap().clone();
             assert!(
-                cmds.last().unwrap().contains("pkill -f '[g]h auth login"),
+                cmds.last().unwrap().contains("kill -s TERM -- \"-$p\""),
                 "{cmds:?}"
             );
             assert_eq!(cmds.iter().filter(|c| c.contains("mktemp -d")).count(), 1);
@@ -10914,7 +10923,7 @@ mod tests {
             assert!(!view(&c.core, "m1").unwrap().later);
             c.core.github_later("m1").await.unwrap();
             assert!(view(&c.core, "m1").unwrap().later);
-            assert_eq!(saved(), serde_json::json!({"githubLater": {"m1": 7}}));
+            assert_eq!(saved(), serde_json::json!({"githubLater": {"7": ["m1"]}}));
 
             // A restart: the full refresh reads it back.
             let again = core(&s.base, Some(Arc::new(FileSettings::new(file.clone())))).await;
@@ -11011,8 +11020,40 @@ mod tests {
                     .unwrap()
                     .last()
                     .unwrap()
-                    .contains("pkill -f '[g]h auth login")
+                    .contains("kill -s TERM -- \"-$p\"")
             );
+        }
+
+        /// Two instabox users on this computer put off the sign-in on a sandbox of their
+        /// shared workspace: the second one's Later does not undo the first one's.
+        #[tokio::test]
+        async fn two_users_each_keep_their_later_on_a_shared_sandbox() {
+            let s = sandbox().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("settings.json");
+            let settings =
+                || -> Arc<dyn SettingsStore> { Arc::new(FileSettings::new(file.clone())) };
+            let first = core_as(&s.base, Some(settings()), 7).await;
+            first.core.github_status("m1").await.unwrap();
+            first.core.github_later("m1").await.unwrap();
+            let second = core_as(&s.base, Some(settings()), 8).await;
+            second.core.github_status("m1").await.unwrap();
+            assert!(!view(&second.core, "m1").unwrap().later);
+            second.core.github_later("m1").await.unwrap();
+
+            // The first user again, after a restart: their Later stands.
+            let again = core_as(&s.base, Some(settings()), 7).await;
+            let account = again.core.account();
+            let listed = HashSet::from(["m1".to_string(), "m2".to_string()]);
+            again
+                .core
+                .load_github_later(&Listed {
+                    account,
+                    ids: listed,
+                })
+                .await;
+            again.core.github_status("m1").await.unwrap();
+            assert!(view(&again.core, "m1").unwrap().later);
         }
     }
 }

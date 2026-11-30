@@ -41,16 +41,17 @@ fn status_command() -> String {
     )
 }
 
-/// Starts the login detached and prints its temp dir as the last line. gh's output goes to
-/// `$d/log`, and its exit code to `$d/exit` once it ends. `setsid -f` keeps the login alive
-/// after the exec returns.
+/// Starts the login detached and prints its temp dir as the last line. `setsid -f` keeps the
+/// login alive after the exec returns, in a session and process group of its own, whose id the
+/// shell around gh writes to `$d/pid`. gh's output goes to `$d/log`, and its exit code to
+/// `$d/exit` once it ends.
 fn start_command() -> String {
     format!(
         "command -v gh >/dev/null 2>&1 || exit {NO_GH}\n\
          d=$(mktemp -d) || exit 1\n\
          GH_PROMPT_DISABLED=1 GH_BROWSER=true NO_COLOR=1 GH_NO_UPDATE_NOTIFIER=1 \
-         setsid -f nohup sh -c '{LOGIN} </dev/null >\"$1/log\" 2>&1; echo $? >\"$1/exit\"' sh \"$d\" \
-         >/dev/null 2>&1\n\
+         setsid -f nohup sh -c 'echo $$ >\"$1/pid\"; {LOGIN} </dev/null >\"$1/log\" 2>&1; \
+         echo $? >\"$1/exit\"' sh \"$d\" >/dev/null 2>&1\n\
          echo \"$d\""
     )
 }
@@ -60,14 +61,18 @@ fn poll_command(dir: &str) -> String {
     format!("printf '%s\\n' \"$(cat '{dir}/exit' 2>/dev/null)\"; cat '{dir}/log' 2>/dev/null")
 }
 
-/// Best effort: drops the temp dir and, when gh may still run, stops it. The bracket keeps
-/// pkill from matching this command's own shell.
+/// Best effort: when gh may still run, stops the process group this login started in (its id
+/// is in `$d/pid`), so a `gh auth login` the user runs on the sandbox stays. Then drops the
+/// temp dir. An id that is missing, not a number, 0 or 1 stops nothing.
 fn stop_command(dir: &str, running: bool) -> String {
-    let mut cmd = format!("rm -rf '{dir}'");
-    if running {
-        cmd.push_str(&format!("; pkill -f '[{}]{}'", &LOGIN[..1], &LOGIN[1..]));
+    let rm = format!("rm -rf '{dir}'");
+    if !running {
+        return rm;
     }
-    cmd
+    format!(
+        "p=$(cat '{dir}/pid' 2>/dev/null); \
+         case \"$p\" in ''|*[!0-9]*|0|1) ;; *) kill -s TERM -- \"-$p\" 2>/dev/null ;; esac; {rm}"
+    )
 }
 
 /// Once gh is signed in: lets git use it for github.com (`gh auth setup-git`), then sets git's
@@ -490,7 +495,7 @@ mod tests {
     fn the_commands_name_the_login_and_stop_only_a_running_one() {
         let start = start_command();
         assert!(start.contains(
-            "'gh auth login --hostname github.com --git-protocol https --web </dev/null"
+            "'echo $$ >\"$1/pid\"; gh auth login --hostname github.com --git-protocol https --web </dev/null"
         ));
         assert!(start.contains("GH_PROMPT_DISABLED=1 GH_BROWSER=true"));
         assert!(start.contains("setsid -f nohup"));
@@ -511,11 +516,6 @@ mod tests {
     }
 
     // ---- the real shell snippets, with stub commands first on PATH ----
-
-    /// Held by the tests that run the login's command line, one at a time: the stop's pkill
-    /// would end another test's login, or the shell that starts it.
-    #[cfg(unix)]
-    static PKILL: Mutex<()> = Mutex::new(());
 
     #[cfg(unix)]
     struct Stubs(tempfile::TempDir);
@@ -607,7 +607,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_start_command_runs_gh_detached_and_records_its_output() {
-        let _one = PKILL.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let stubs = Stubs::new();
         stubs.write(
@@ -645,8 +644,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(exit.trim(), "0");
+        // The id of the shell around gh, which the stop needs.
+        assert!(pid.trim().parse::<u32>().is_ok_and(|p| p > 1), "{pid:?}");
         assert_eq!(parse_device(&log).unwrap().code, "ABCD-1234");
         assert_eq!(
             std::fs::read_to_string(&seen).unwrap(),
@@ -669,42 +671,112 @@ mod tests {
         assert_eq!(out.status.code(), Some(NO_GH));
     }
 
-    /// Cancel's stop ends a login that waits, and not the shell that runs the stop.
+    /// Whether process `pid` still runs.
+    #[cfg(unix)]
+    fn runs(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// Cancel's stop ends the login this flow started, with gh under it, and nothing else: not
+    /// a `gh auth login` the user runs on the sandbox, nor the shell that runs the stop.
     #[cfg(unix)]
     #[test]
-    fn the_stop_command_ends_the_login_and_spares_its_own_shell() {
-        let _one = PKILL.lock().unwrap_or_else(|e| e.into_inner());
+    fn the_stop_command_ends_only_the_login_it_started() {
         let home = tempfile::tempdir().unwrap();
         let stubs = Stubs::new();
-        // A gh that waits, as one does for the user.
-        stubs.write("gh", "#!/bin/sh\nwhile :; do sleep 0.1; done\n");
-        let mut login = std::process::Command::new(stubs.0.path().join("gh"))
+        // util-linux's setsid: the command runs in a session and process group of its own.
+        // macOS has none, so perl makes one.
+        stubs.write(
+            "setsid",
+            "#!/bin/sh\n[ \"$1\" = \"-f\" ] && shift\nperl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' -- \"$@\" &\n",
+        );
+        // A gh that waits, as one does for the user, and says which process it is.
+        stubs.write(
+            "gh",
+            "#!/bin/sh\n[ -n \"$GH_PROMPT_DISABLED\" ] && echo $$ > \"$HOME/flow-gh\"\nwhile :; do sleep 0.1; done\n",
+        );
+        // The user's own login, started by hand.
+        let mut theirs = std::process::Command::new(stubs.0.path().join("gh"))
             .args(LOGIN.split(' ').skip(1))
+            .env("HOME", home.path())
+            .env_remove("GH_PROMPT_DISABLED")
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        let dir = tempfile::tempdir().unwrap().keep();
+        let out = stubs.run(&start_command(), home.path());
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let dir = stdout.lines().last().unwrap().trim().to_string();
+        let read = |p: std::path::PathBuf| {
+            for _ in 0..100 {
+                let s = std::fs::read_to_string(&p).unwrap_or_default();
+                if !s.trim().is_empty() {
+                    return s.trim().to_string();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("{} was never written", p.display());
+        };
+        let group = read(std::path::Path::new(&dir).join("pid"));
+        let gh = read(home.path().join("flow-gh"));
+        assert!(runs(&group) && runs(&gh));
         let out = stubs.run(
-            &format!(
-                "{}; echo stopped",
-                stop_command(&dir.display().to_string(), true)
-            ),
+            &format!("{}; echo stopped", stop_command(&dir, true)),
             home.path(),
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout), "stopped\n");
-        let mut ended = None;
+        let mut gone = false;
         for _ in 0..50 {
-            ended = login.try_wait().unwrap();
-            if ended.is_some() {
+            gone = !runs(&group) && !runs(&gh);
+            if gone {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        if ended.is_none() {
-            let _ = login.kill();
+        let user_runs = theirs.try_wait().unwrap().is_none();
+        let _ = theirs.kill();
+        let _ = theirs.wait();
+        if !gone {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", "--", &format!("-{group}")])
+                .status();
         }
-        assert!(ended.is_some(), "the login still runs");
-        assert!(!dir.exists(), "the temp dir is gone");
+        assert!(gone, "the login InstaADE started still runs");
+        assert!(user_runs, "the user's own gh auth login was stopped");
+        assert!(!std::path::Path::new(&dir).exists(), "the temp dir is gone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_stop_command_signals_only_a_plain_process_group() {
+        let home = tempfile::tempdir().unwrap();
+        let stubs = Stubs::new();
+        // A `kill` that records what it was asked, and kills nothing. The shell's own `kill`
+        // comes first, so the stop calls this one by its path.
+        let log = home.path().join("kill");
+        stubs.write(
+            "kill",
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+        );
+        let stub = stubs.0.path().join("kill");
+        let asked = |pid: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("pid"), pid).unwrap();
+            let cmd = stop_command(&dir.path().display().to_string(), true)
+                .replace("kill -s", &format!("'{}' -s", stub.display()));
+            let _ = std::fs::remove_file(&log);
+            stubs.run(&cmd, home.path());
+            assert!(!dir.path().exists());
+            std::fs::read_to_string(&log).unwrap_or_default()
+        };
+        assert_eq!(asked("4242\n"), "-s TERM -- -4242\n");
+        for pid in ["", "abc", "12 34", "0", "1", "-5"] {
+            assert_eq!(asked(pid), "", "{pid:?}");
+        }
     }
 
     // ---- the identity: git config only where it is not set ----
@@ -1010,7 +1082,7 @@ mod tests {
     }
 
     const SHOW: &str = "SHOW ABCD-1234 https://github.com/login/device";
-    const STOP_RUNNING: &str = "rm -rf '/tmp/tmp.abc'; pkill -f '[g]h auth login --hostname github.com --git-protocol https --web'";
+    const STOP_RUNNING: &str = "p=$(cat '/tmp/tmp.abc/pid' 2>/dev/null); case \"$p\" in ''|*[!0-9]*|0|1) ;; *) kill -s TERM -- \"-$p\" 2>/dev/null ;; esac; rm -rf '/tmp/tmp.abc'";
     const STOP_ENDED: &str = "rm -rf '/tmp/tmp.abc'";
 
     #[tokio::test]

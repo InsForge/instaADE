@@ -1,9 +1,10 @@
 //! The app's saved settings, `settings.json` in the app config dir. It holds the sandboxes
-//! whose GitHub sign-in the user put off with Later, so the offer does not come back after a
-//! restart: `{"githubLater": {"<sandbox id>": <instabox user id>}}`. Each entry belongs to the
-//! user who clicked Later, so another user signed in on this computer neither sees nor drops it.
+//! whose GitHub sign-in each instabox user put off with Later, so the offer does not come back
+//! after a restart: `{"githubLater": {"<user id>": ["<sandbox id>", ...]}}`. Each user's Later
+//! stands on its own: another user signed in on this computer neither sees nor drops it, also
+//! for a sandbox they share in a workspace.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -26,6 +27,59 @@ pub trait SettingsStore: Send + Sync {
         listed: &HashSet<String>,
         gate: &dyn Gate,
     ) -> Result<HashSet<String>, String>;
+}
+
+/// The sandboxes each user put off, by user id.
+type Later = BTreeMap<String, BTreeSet<String>>;
+
+/// `githubLater` as written now, `{"<user id>": ["<sandbox id>", ...]}`, or as the first
+/// builds wrote it, `{"<sandbox id>": <user id>}`, which kept one user per sandbox. The flag
+/// says the first shape was read, so it is written back in the new one. Anything else is an
+/// error, with the reason.
+fn parse_later(value: Option<Value>) -> Result<(Later, bool), &'static str> {
+    let mut later = Later::new();
+    let mut old = false;
+    let entries = match value {
+        None => return Ok((later, old)),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err("githubLater is not an object"),
+    };
+    for (key, v) in entries {
+        match v {
+            Value::Array(ids) => {
+                let set = later.entry(key).or_default();
+                for id in ids {
+                    let id = id
+                        .as_str()
+                        .ok_or("githubLater holds a sandbox id that is not text")?;
+                    set.insert(id.to_string());
+                }
+            }
+            Value::Number(n) => {
+                let user = n
+                    .as_i64()
+                    .ok_or("githubLater holds a user id that is not a number")?;
+                later.entry(user.to_string()).or_default().insert(key);
+                old = true;
+            }
+            _ => return Err("githubLater holds an entry of another shape"),
+        }
+    }
+    Ok((later, old))
+}
+
+fn later_value(later: &Later) -> Value {
+    Value::Object(
+        later
+            .iter()
+            .map(|(user, ids)| {
+                (
+                    user.clone(),
+                    Value::from(ids.iter().cloned().collect::<Vec<_>>()),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// `settings.json`. Keys this build does not know are kept as they are.
@@ -79,25 +133,23 @@ impl FileSettings {
         std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
     }
 
-    /// Reads, lets `f` change the Later entries (sandbox id to user id), and writes through
-    /// `gate` when `f` changed them. Returns what `f` returns.
+    /// Reads, lets `f` change the Later entries, and writes through `gate` when `f` changed
+    /// them or the file had the first shape. Returns what `f` returns.
     fn change<R>(
         &self,
         gate: &dyn Gate,
-        f: impl FnOnce(&mut Map<String, Value>) -> (bool, R),
+        f: impl FnOnce(&mut Later) -> (bool, R),
     ) -> Result<R, String> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read()?;
-        let mut later = match map.remove(GITHUB_LATER) {
-            Some(Value::Object(m)) => m,
-            // Another shape from a newer build is not ours to fix: leave the file alone.
-            Some(_) => return Err(self.unreadable("githubLater is not an object")),
-            None => Map::new(),
-        };
+        // A shape from a newer build is not ours to fix: leave the file alone.
+        let (mut later, old) =
+            parse_later(map.remove(GITHUB_LATER)).map_err(|r| self.unreadable(r))?;
         let (changed, out) = f(&mut later);
-        if changed {
+        later.retain(|_, ids| !ids.is_empty());
+        if changed || old {
             if !later.is_empty() {
-                map.insert(GITHUB_LATER.into(), Value::Object(later));
+                map.insert(GITHUB_LATER.into(), later_value(&later));
             }
             guarded(gate, || self.write(&map)).unwrap_or(Ok(()))?;
         }
@@ -108,9 +160,11 @@ impl FileSettings {
 impl SettingsStore for FileSettings {
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
         self.change(gate, |later| {
-            let changed = later.get(id) != Some(&Value::from(user));
-            later.insert(id.to_string(), Value::from(user));
-            (changed, ())
+            let added = later
+                .entry(user.to_string())
+                .or_default()
+                .insert(id.to_string());
+            (added, ())
         })
     }
 
@@ -121,22 +175,18 @@ impl SettingsStore for FileSettings {
         gate: &dyn Gate,
     ) -> Result<HashSet<String>, String> {
         self.change(gate, |later| {
-            let before = later.len();
-            let mine = |v: &Value| v.as_i64() == Some(user);
-            later.retain(|id, v| !mine(v) || listed.contains(id));
-            let kept = later
-                .iter()
-                .filter(|(_, v)| mine(v))
-                .map(|(id, _)| id.clone())
-                .collect();
-            (later.len() != before, kept)
+            let mine = later.entry(user.to_string()).or_default();
+            let before = mine.len();
+            mine.retain(|id| listed.contains(id));
+            let kept = mine.iter().cloned().collect();
+            (mine.len() != before, kept)
         })
     }
 }
 
-/// Settings in memory, for tests.
+/// Settings in memory, for tests: the (user, sandbox) pairs.
 #[derive(Default)]
-pub struct MemorySettings(Mutex<std::collections::HashMap<String, i64>>);
+pub struct MemorySettings(Mutex<HashSet<(i64, String)>>);
 
 impl SettingsStore for MemorySettings {
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
@@ -144,7 +194,7 @@ impl SettingsStore for MemorySettings {
             self.0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(id.to_string(), user);
+                .insert((user, id.to_string()));
         });
         Ok(())
     }
@@ -157,12 +207,12 @@ impl SettingsStore for MemorySettings {
     ) -> Result<HashSet<String>, String> {
         let mut later = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guarded(gate, || {
-            later.retain(|id, u| *u != user || listed.contains(id));
+            later.retain(|(u, id)| *u != user || listed.contains(id));
         });
         Ok(later
             .iter()
-            .filter(|(_, u)| **u == user)
-            .map(|(id, _)| id.clone())
+            .filter(|(u, _)| *u == user)
+            .map(|(_, id)| id.clone())
             .collect())
     }
 }
@@ -189,6 +239,10 @@ mod tests {
         (dir, path)
     }
 
+    fn saved(path: &PathBuf) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
     #[test]
     fn later_survives_a_new_store_and_belongs_to_its_user() {
         let (_d, path) = file();
@@ -205,8 +259,69 @@ mod tests {
             again.prune_github_later(8, &all, &Open).unwrap(),
             set(&["m2"])
         );
-        let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(json, serde_json::json!({"githubLater": {"m1": 7, "m2": 8}}));
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({"githubLater": {"7": ["m1"], "8": ["m2"]}})
+        );
+    }
+
+    /// Two users of one workspace put off the same sandbox: each one's Later stands, and one
+    /// losing the sandbox from their list drops only theirs.
+    #[test]
+    fn two_users_put_off_the_same_sandbox_each_for_themselves() {
+        let (_d, path) = file();
+        let store = FileSettings::new(path.clone());
+        store.add_github_later(7, "shared", &Open).unwrap();
+        store.add_github_later(8, "shared", &Open).unwrap();
+        let again = FileSettings::new(path.clone());
+        let listed = set(&["shared"]);
+        assert_eq!(
+            again.prune_github_later(7, &listed, &Open).unwrap(),
+            set(&["shared"])
+        );
+        assert_eq!(
+            again.prune_github_later(8, &listed, &Open).unwrap(),
+            set(&["shared"])
+        );
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({"githubLater": {"7": ["shared"], "8": ["shared"]}})
+        );
+        // User 8 left the workspace: their list no longer has it.
+        assert!(
+            again
+                .prune_github_later(8, &set(&[]), &Open)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            again.prune_github_later(7, &listed, &Open).unwrap(),
+            set(&["shared"])
+        );
+    }
+
+    #[test]
+    fn the_first_shape_is_read_and_written_back_in_the_new_one() {
+        let (_d, path) = file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"future": 1, "githubLater": {"m1": 7, "m2": 8}}"#).unwrap();
+        let store = FileSettings::new(path.clone());
+        let all = set(&["m1", "m2"]);
+        assert_eq!(
+            store.prune_github_later(7, &all, &Open).unwrap(),
+            set(&["m1"])
+        );
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({"future": 1, "githubLater": {"7": ["m1"], "8": ["m2"]}})
+        );
+        // A second user's Later on m1 keeps the first one's.
+        std::fs::write(&path, r#"{"githubLater": {"m1": 7}}"#).unwrap();
+        store.add_github_later(8, "m1", &Open).unwrap();
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({"githubLater": {"7": ["m1"], "8": ["m1"]}})
+        );
     }
 
     #[test]
@@ -221,10 +336,15 @@ mod tests {
             store.prune_github_later(7, &set(&["kept"]), &Open).unwrap(),
             set(&["kept"])
         );
-        let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            json,
-            serde_json::json!({"githubLater": {"kept": 7, "theirs": 8}})
+            saved(&path),
+            serde_json::json!({"githubLater": {"7": ["kept"], "8": ["theirs"]}})
+        );
+        // Once a user has none, their entry goes.
+        store.prune_github_later(7, &set(&[]), &Open).unwrap();
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({"githubLater": {"8": ["theirs"]}})
         );
     }
 
@@ -236,10 +356,9 @@ mod tests {
         FileSettings::new(path.clone())
             .add_github_later(7, "m1", &Open)
             .unwrap();
-        let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            json,
-            serde_json::json!({"future": [1, 2], "githubLater": {"m1": 7}})
+            saved(&path),
+            serde_json::json!({"future": [1, 2], "githubLater": {"7": ["m1"]}})
         );
     }
 
@@ -247,7 +366,13 @@ mod tests {
     fn an_unreadable_file_is_never_written_over() {
         let (_d, path) = file();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        for text in ["not json", "[1]", r#"{"githubLater": [1]}"#] {
+        for text in [
+            "not json",
+            "[1]",
+            r#"{"githubLater": [1]}"#,
+            r#"{"githubLater": {"7": [1]}}"#,
+            r#"{"githubLater": {"m1": "7"}}"#,
+        ] {
             std::fs::write(&path, text).unwrap();
             let store = FileSettings::new(path.clone());
             let err = store.add_github_later(7, "m1", &Open).unwrap_err();
@@ -287,15 +412,16 @@ mod tests {
         store.add_github_later(7, "gone", &Open).unwrap();
         store.add_github_later(7, "kept", &Open).unwrap();
         store.add_github_later(8, "theirs", &Open).unwrap();
+        store.add_github_later(8, "kept", &Open).unwrap();
         assert_eq!(
             store.prune_github_later(7, &set(&["kept"]), &Open).unwrap(),
             set(&["kept"])
         );
         assert_eq!(
             store
-                .prune_github_later(8, &set(&["theirs"]), &Open)
+                .prune_github_later(8, &set(&["theirs", "kept"]), &Open)
                 .unwrap(),
-            set(&["theirs"])
+            set(&["theirs", "kept"])
         );
     }
 }
