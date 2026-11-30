@@ -129,6 +129,8 @@ pub enum HostSeen {
     Listed,
     /// The app has an SSH connection to the host. It may still set up its own server there.
     Connected,
+    /// The app has an SSH connection to the host and a project ready on it: every step is done.
+    Ready,
 }
 
 /// An ADE that runs the sandbox as one of its hosts (Paradev). The desktop app sets the host

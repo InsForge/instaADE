@@ -18,9 +18,12 @@ export interface StepText {
   done: number | null;
 }
 
-/** Orca's steps done by what it says: it lists the host after Sync (steps 1 and 2), and has an
- * SSH connection to it after Connect (step 3). That connection is all Orca's answer claims. */
-const ORCA_DONE = { notListed: 0, listed: 2, connected: 3 };
+/** Orca's steps done by what it says: it lists the host after Sync (steps 1 and 2), has an SSH
+ * connection to it after Connect (step 3), and a project ready on it once one is added (step 4). */
+const ORCA_DONE = { notListed: 0, listed: 2, connected: 3, ready: 4 };
+
+/** Every step of a followed next step is done: the block turns green, until Done. */
+export const allDone = (text: StepText) => text.done !== null && text.done >= text.steps.length;
 
 /** The words of each ADE's next step, from the facts the back end sends, in the apps' own
  * labels. `connect` names the button on this screen that sets the ADE up again. */
@@ -34,9 +37,14 @@ const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string) => StepT
       `Click Connect on ${alias}`,
       "Add project → /data/home",
     ],
-    // Orca says only that SSH is up: the project is the one thing left.
-    note: seen === "connected" ? "SSH connected. Now add /data/home as a project." : "Not listed? Use … → Restore removed hosts",
-    copy: alias ? { label: "Copy host name", text: alias } : null,
+    // Connected: SSH is up, and the project is the one thing left.
+    note:
+      seen === "ready"
+        ? "Orca is ready. Open an agent in the project and send a prompt."
+        : seen === "connected"
+          ? "SSH connected. Now add /data/home as a project."
+          : "Not listed? Use … → Restore removed hosts",
+    copy: alias && seen !== "ready" ? { label: "Copy host name", text: alias } : null,
     done: seen ? ORCA_DONE[seen] : null,
   }),
   paseo: ({ alias, address }) => ({
@@ -95,7 +103,7 @@ function NextStep({ step, text, run }: { step: NextStepView; text: StepText; run
     );
   };
   return (
-    <section className="warn-card next-step" aria-label={text.title} data-next-step={stepKey(step)}>
+    <section className={`warn-card next-step${allDone(text) ? " ok-card" : ""}`} aria-label={text.title} data-next-step={stepKey(step)}>
       <div className="warn-head">
         <AdeLogo ade={step.ade} decorative />
         <h3 className="next-step-title strong">{text.title}</h3>
