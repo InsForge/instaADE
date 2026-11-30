@@ -3,8 +3,8 @@
 //! InstaADE installs only an activity probe there (`setup_script`, and `OPEN_PROBE` at Open).
 //! Orca has no link or command that adds an SSH host, but it imports the `Host` blocks of
 //! `~/.ssh/config`. So InstaADE writes the sandbox as a host there (`ssh_config`), starts Orca,
-//! and the user connects the host under Orca's Settings, SSH Hosts, after Import when Orca was
-//! already running.
+//! and the user connects the host under Orca's Settings, SSH Hosts, after Sync ~/.ssh/config
+//! when Orca was already running.
 //! On this computer: find the real Orca app and read its version. On macOS that is its bundle
 //! identifier, its signature and its `Info.plist`; on Windows the installed `Orca.exe` and the
 //! version in its file header.
@@ -36,11 +36,13 @@ pub const SSH_HOST: SshHost = SshHost {
 const SANDBOX_HOME: &str = "/data/home";
 
 /// What the user does in Orca once InstaADE wrote the host `alias` and started Orca. Orca
-/// imports the hosts when it starts, and else only when the user clicks Import under Settings,
-/// SSH Hosts, so an Orca that already ran does not list a new host yet.
+/// reads `~/.ssh/config` when it starts, and else only when the user clicks Sync ~/.ssh/config
+/// under Settings, SSH Hosts, so an Orca that already ran does not list a new host yet. Older
+/// versions of Orca named that button Import. A host the user once removed in Orca comes back
+/// only with Restore removed hosts, in the menu next to Add host.
 pub fn notice(alias: &str) -> String {
     format!(
-        "In Orca, open Settings, then SSH Hosts. Click Import if {alias} is not listed, then connect it and open {SANDBOX_HOME}."
+        "In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older Orca) if {alias} is not listed, or … → Restore removed hosts if you removed it, then connect it and open {SANDBOX_HOME}."
     )
 }
 
@@ -596,8 +598,9 @@ mod tests {
     fn the_notice_names_the_host_and_the_sandbox_home() {
         assert_eq!(
             notice("instabox-dev-1"),
-            "In Orca, open Settings, then SSH Hosts. Click Import if instabox-dev-1 is not \
-             listed, then connect it and open /data/home."
+            "In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older \
+             Orca) if instabox-dev-1 is not listed, or … → Restore removed hosts if you \
+             removed it, then connect it and open /data/home."
         );
         assert_eq!((SSH_HOST.notice)("x"), notice("x"));
     }

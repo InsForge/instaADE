@@ -78,7 +78,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
       }
       patchSandbox({ ades: [...new Set<AdeId>([...sandbox.ades, ade])],
         ...(ade === "t3" ? { connected: true, t3Version: state.t3 } : {}) });
-      if (ade === "orca") result = `In Orca, open Settings, then SSH Hosts. Click Import if instabox-${sandbox.name} is not listed, then connect it and open /data/home.`;
+      if (ade === "orca") result = `In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older Orca) if instabox-${sandbox.name} is not listed, or … → Restore removed hosts if you removed it, then connect it and open /data/home.`;
       if (ade === "paseo") result = `In Paseo, finish or skip its setup if it shows one. Then add this sandbox once: open Settings, click Switch host, Add host, then Remote SSH, and enter ssh://instabox-${sandbox.name}.`;
       break;
     }
