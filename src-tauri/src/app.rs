@@ -377,6 +377,11 @@ pub struct Data {
     /// step's screen since. The ADE's app takes the focus right after, and the step must stay in
     /// sight while the user follows it.
     pub steps_holding: HashSet<(String, Ade)>,
+    /// An Open in an ADE holds the popover open when it loses focus, whether or not a next
+    /// step waits: the ADE's app takes the focus, and the popover stays what the user looks
+    /// at. It holds, on any screen of the popover, until the user clicks the menu bar icon or
+    /// presses Escape (`release_popover`). An Open that fails holds nothing.
+    pub open_holding: bool,
     /// The number of the watch that follows each next step (`Core::watch_host`). A new watch
     /// of the same step gets a new number, and an older one stops at its next look.
     pub step_watches: HashMap<(String, Ade), u64>,
@@ -2231,6 +2236,21 @@ impl Core {
         self.finish_connect(ade, r, &version, account).await
     }
 
+    /// Open in the ADE's app (`open_in_ade_now`), from the popover or the tray menu. The ADE's
+    /// app takes the focus, so the Open holds the popover (`Data::open_holding`), whether or
+    /// not a next step waits, until the user clicks the menu bar icon or presses Escape. The
+    /// hold only keeps the popover: it never shows it or takes the focus. An Open that fails
+    /// opens nothing and holds nothing.
+    pub async fn open_in_ade(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
+        let account = self.account();
+        self.update_in(account, |i| i.data.open_holding = true);
+        let r = self.open_in_ade_now(id, asked).await;
+        if r.is_err() {
+            self.update_in(account, |i| i.data.open_holding = false);
+        }
+        r
+    }
+
     /// Open in the ADE's app. A pairing ADE (T3) on a sandbox connected from here and marked
     /// with it: wake it, sync the ADE, then open a new pairing link (no setup, no mark change),
     /// so the app gets the sandbox back even when it lost it. No link when the sync left a setup
@@ -2241,7 +2261,7 @@ impl Core {
     /// A host ADE (Paradev) on a sandbox marked with it: wake it (the app does not), then open
     /// its link. A terminal ADE (Herdr) on a sandbox marked with it: `open_terminal`. Anything
     /// else goes through the connect flow.
-    pub async fn open_in_ade(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
+    async fn open_in_ade_now(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
         let snapshot = self.signed_in_with(|i| {
             // None: the sandbox is marked only with ADEs this build does not know.
             let ade = asked.or_else(|| i.data.ade_of(id));
@@ -2794,7 +2814,8 @@ impl Core {
     /// started and may have left for another window while it ran. The step then holds the
     /// popover (`holds_popover`), and a hidden popover shows, without taking the focus, so the
     /// step is in sight without a hunt for the icon and the user's typing stays where it is. A
-    /// plain Open neither shows nor holds it.
+    /// plain Open's step neither shows nor holds it: the Open itself holds the popover
+    /// (`open_in_ade`).
     fn show_next_step(&self, account: u64, step: NextStepView, connect: bool) -> Res<()> {
         let hold = self
             .update_in(account, |i| {
@@ -2811,7 +2832,8 @@ impl Core {
                 i.state.next_steps.retain(|s| !s.is(&key.0, key.1));
                 i.state.next_steps.push(NextStepView { seen, ..step });
                 // As for a step that came before the user went to another screen or workspace:
-                // only one the screen shows holds the popover. A plain Open ends an earlier hold.
+                // only one the screen shows holds the popover. A plain Open's step holds nothing
+                // itself, and ends an earlier step's hold: the Open holds the popover instead.
                 let hold = connect && i.steps_shown.show(&key.0) && i.in_view(&key.0);
                 if hold {
                     i.data.steps_holding.insert(key);
@@ -2978,27 +3000,30 @@ impl Core {
         let _ = self.popover_shown.set(shown);
     }
 
-    /// Whether the popover stays when it loses focus: a step that holds it still shows on a
-    /// sandbox of the list, or a GitHub sign-in offer or sign-in that holds it still shows.
+    /// Whether the popover stays when it loses focus: an Open holds it, a step that holds it
+    /// still shows on a sandbox of the list, or a GitHub sign-in offer or sign-in that holds it
+    /// still shows.
     pub fn holds_popover(&self) -> bool {
         let i = self.lock();
         let shows = |(id, ade): &(String, Ade)| {
             i.state.next_steps.iter().any(|s| s.is(id, *ade))
                 && i.state.sandboxes.iter().any(|m| &m.id == id)
         };
-        i.data.steps_holding.iter().any(shows)
+        i.data.open_holding
+            || i.data.steps_holding.iter().any(shows)
             || i.data
                 .github_holding
                 .iter()
                 .any(|id| i.offers_github(id) || i.signs_in_github(id))
     }
 
-    /// The user hid the popover: from now on it hides again when it loses focus. The steps and
-    /// GitHub offers stay on their sandboxes.
+    /// The user hid the popover, or clicked the menu bar icon: from now on it hides again when
+    /// it loses focus. The steps and GitHub offers stay on their sandboxes.
     pub fn release_popover(&self) {
         let mut i = self.lock();
         i.data.steps_holding.clear();
         i.data.github_holding.clear();
+        i.data.open_holding = false;
     }
 
     /// The popover's screen changed and shows `shown` of the next steps and GitHub offers: one
@@ -3841,6 +3866,7 @@ mod tests {
             open_probes: HashMap::new(),
             steps_done: HashSet::new(),
             steps_holding: HashSet::new(),
+            open_holding: false,
             step_watches: HashMap::new(),
             github: HashMap::new(),
             github_later: HashSet::new(),
@@ -10016,14 +10042,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plain_open_neither_shows_nor_holds_the_popover() {
+    async fn a_plain_open_holds_the_popover_but_never_shows_it() {
         // Also after a restart, when the step shows again on the first Open.
         let (o, count, _server) = orca_core_counting().await;
         o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
         assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
-        assert!(!o.core.holds_popover());
+        assert!(o.core.holds_popover(), "Orca takes the focus");
+        // The hold only keeps the popover: it never shows it, so it takes no focus.
         assert_eq!(shows(&count), 0);
         o.core.probes_settled().await;
+    }
+
+    /// Every Open holds the popover while its ADE has the focus, whether or not a step waits,
+    /// on any screen of the popover, until the menu bar icon or Escape (both end every hold:
+    /// `release_popover`). Done on a step does not end it.
+    #[tokio::test]
+    async fn every_open_holds_the_popover_until_the_icon_or_escape() {
+        let (o, count, _server) = orca_core_counting().await;
+        // With a step that waits.
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        assert!(o.core.holds_popover());
+        // Another screen of the popover is still the popover: it keeps the hold.
+        for screen in [
+            StepsShown::None,
+            StepsShown::Of("m2".into()),
+            StepsShown::All,
+        ] {
+            o.core.set_screen(screen);
+            assert!(o.core.holds_popover());
+        }
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        assert!(
+            o.core.holds_popover(),
+            "Done on the step keeps the Open's hold"
+        );
+        o.core.release_popover();
+        assert!(!o.core.holds_popover());
+        // Without a step: Done in this run, so this Open shows none, and holds all the same.
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert!(o.core.state().next_steps.is_empty());
+        assert!(o.core.holds_popover());
+        o.core.release_popover();
+        assert!(!o.core.holds_popover());
+        // A sign-out ends it too.
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert!(o.core.holds_popover());
+        o.core.probes_settled().await;
+        o.core.sign_out().await.unwrap();
+        assert!(!o.core.holds_popover());
+        assert_eq!(
+            shows(&count),
+            0,
+            "no Open shows the popover or takes the focus"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_in_an_ade_without_steps_holds_the_popover() {
+        let (_server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3,cmux"}))
+                .await;
+        // `_dir` holds the cmux.app the test made, for as long as the test runs.
+        let CmuxCore {
+            core, opened, _dir, ..
+        } = cmux_core(&base, Arc::new(MemorySshStore::default()), CmuxHere::Real);
+        let count = count_shows(&core);
+        core.update(|i| i.state.set_desktop(Ade::Cmux, Some("0.64.25".into())));
+        core.refresh(false).await;
+        core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        assert_eq!(opened.lock().unwrap().len(), 1, "cmux opened");
+        assert!(core.state().next_steps.is_empty());
+        assert!(core.holds_popover(), "cmux takes the focus");
+        assert_eq!(shows(&count), 0);
+        core.release_popover();
+        assert!(!core.holds_popover());
     }
 
     /// Shows the workspace `id` in the list, as a workspace switch does.
@@ -10094,12 +10187,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plain_open_ends_the_hold_of_an_earlier_install() {
+    async fn a_plain_open_after_an_install_holds_the_popover_by_itself() {
         let (o, _count, _server) = orca_core_counting().await;
         o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
         assert!(o.core.holds_popover());
         o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
-        assert!(!o.core.holds_popover(), "Open never keeps the popover open");
+        // The step's hold went, and the Open's holds: also on a screen without the step.
+        assert!(o.core.lock().data.steps_holding.is_empty());
+        o.core.set_screen(StepsShown::None);
+        assert!(o.core.holds_popover(), "the Open keeps the popover open");
         assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
         o.core.probes_settled().await;
     }
@@ -10347,6 +10443,34 @@ mod tests {
         crate::tray::run_action(&o.core, "open", "m1", || *shown.lock().unwrap() += 1).await;
         assert_eq!(*shown.lock().unwrap(), 1);
         assert_eq!(o.opened.lock().unwrap().len(), 2);
+        o.core.probes_settled().await;
+    }
+
+    /// An Open from the tray menu holds the popover as one from the popover does, with a step
+    /// or without; Pause and Resume hold nothing.
+    #[tokio::test]
+    async fn a_tray_open_holds_the_popover_like_any_open() {
+        let (_server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "orca", "instabox-ades": "orca"}))
+                .await;
+        let o = orca_core(&base, OrcaHere::Real);
+        let count = count_shows(&o.core);
+        o.core.refresh(false).await;
+        let shown = Mutex::new(0);
+        crate::tray::run_action(&o.core, "open", "m1", || *shown.lock().unwrap() += 1).await;
+        assert_eq!(*shown.lock().unwrap(), 1, "it leaves a step, which shows");
+        assert!(o.core.holds_popover());
+        o.core.release_popover();
+        for verb in ["pause", "resume"] {
+            crate::tray::run_action(&o.core, verb, "m1", || *shown.lock().unwrap() += 1).await;
+            assert!(!o.core.holds_popover(), "{verb}");
+        }
+        // Without a step to show, it holds all the same.
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        crate::tray::run_action(&o.core, "open", "m1", || *shown.lock().unwrap() += 1).await;
+        assert_eq!(*shown.lock().unwrap(), 1);
+        assert!(o.core.holds_popover());
+        assert_eq!(shows(&count), 0, "the hold itself shows nothing");
         o.core.probes_settled().await;
     }
 
