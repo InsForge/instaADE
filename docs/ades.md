@@ -27,6 +27,17 @@ InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each to
 
 The SSH host that Orca and Paseo use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
 
+## GitHub sign-in
+
+So that git on a sandbox can clone and push your private repos, InstaADE signs GitHub's CLI (`gh`) in there, once for each sandbox, in every mode.
+
+- InstaADE runs `gh auth status --hostname github.com` on a running sandbox once when its details open, and once when **Install**, **Reconnect** or a new sandbox ends. It never asks on a timer. A sandbox without `gh` gets no offer, and its details say "GitHub CLI is not installed".
+- When `gh` is signed out, the sandbox shows **Sign in to GitHub** under its row and at the top of its details, after its ADE's next step. After **Install**, **Reconnect** or a new sandbox, it holds the popover open as a [next step](#next-steps) does.
+- **Later** hides it on that sandbox for good, also after a restart. InstaADE keeps this in `settings.json` in its config folder, and drops it once the sandbox is gone. The **GitHub** row in the details always offers **Sign in**.
+- **Sign in to GitHub** wakes the sandbox and runs `gh auth login --hostname github.com --git-protocol https --web` there, with no terminal and no browser on the sandbox. InstaADE copies the one-time code to your clipboard and opens `https://github.com/login/device` in your browser. Paste the code and click **Authorize**. **Open page again** opens the page again, and **Cancel** stops `gh`. The code lasts 15 minutes. On Windows, InstaADE does not copy the code: click **Copy** in the block.
+- Once `gh` is signed in, InstaADE runs `gh auth setup-git --hostname github.com`, so git uses `gh` for github.com. When `git config --global user.name` or `user.email` is empty, it sets your GitHub name (or your login) and your no-reply address, `<id>+<login>@users.noreply.github.com`. A value you set stays. The block turns green, with the account and who commits are by, until you click **Done**.
+- The token stays on the sandbox, in `gh`'s own config. InstaADE never reads, logs, stores or sends it.
+
 ## T3 Code
 
 InstaADE installs T3 at the same version as your T3 Code desktop app, then pairs them. On the sandbox it adds:
