@@ -1,10 +1,10 @@
 //! Paradev (formerly Superset), a macOS app for coding agents. It runs a sandbox as one of its
-//! hosts. The app sets a host up once over SSH: it installs its CLI and a `superset-host` user
-//! service on the sandbox, which then connects out to Paradev's relay. After that a link opens a
-//! new workspace on the host by its host id. Paradev has no link or CLI that adds a host from
-//! an SSH address without the user, so InstaADE copies the address and opens the app's host
-//! settings, and the user finishes there. Once the host runs, InstaADE's host check installs
-//! an idle probe next to it.
+//! hosts. A host is set up once over SSH: Paradev's CLI installs itself and a `superset-host`
+//! user service on the sandbox, which then connects out to Paradev's relay. After that a link
+//! opens a new workspace on the host by its host id. The CLI in the app bundle does this with
+//! `hosts add` when it is signed in (`add_host`). Else InstaADE copies the SSH address and
+//! opens the app's host settings, and the user finishes there. Once the host runs, InstaADE's
+//! host check installs an idle probe next to it.
 //! On this computer: find the real Paradev app (its identifier and its signature, not only its
 //! name), the newest when there are several, and read its version from its bundle.
 
@@ -13,8 +13,8 @@ use ring::hmac;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::ade::{Host, HostState, Platform, Probe, SshLogin};
-use crate::process::{command, run_bounded};
+use crate::ade::{Host, HostAdded, HostState, Platform, Probe, SshLogin};
+use crate::process::{RunError, command, run_bounded};
 
 pub const ID: &str = "paradev";
 pub const NAME: &str = "Paradev";
@@ -183,7 +183,8 @@ echo "service=$service"
 echo "machineid=$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null)""#
 );
 
-/// Opens Paradev's host settings, where the user clicks Set up a host over SSH.
+/// Opens Paradev's host settings, where the user clicks Set up a host over SSH. On its own, the
+/// page goes on to the first online host by name, not to the sandbox.
 pub const SETUP_LINK: &str = "superset://settings/hosts";
 
 pub const HOST: Host = Host {
@@ -192,6 +193,8 @@ pub const HOST: Host = Host {
     setup_link: SETUP_LINK,
     ssh_address,
     link: workspace_link,
+    add: Some(add_host),
+    added_link: host_link,
 };
 
 /// Reads `HOST_SCRIPT`'s output. The host runs only when systemd says `active`. A machine id
@@ -230,6 +233,12 @@ pub fn workspace_link(machine_id: &str) -> String {
     format!("{URL_SCHEME}://new-workspace?host={}", host_id(machine_id))
 }
 
+/// The link that opens the host's own page in Paradev's settings: its name, whether it is
+/// online, its version. Paradev's Set up a host over SSH goes there when it is done.
+pub fn host_link(machine_id: &str) -> String {
+    format!("{URL_SCHEME}://settings/hosts/{}", host_id(machine_id))
+}
+
 /// Percent-encodes everything but the unreserved characters. ssh decodes the user and host of
 /// an `ssh://` address.
 fn encode(s: &str) -> String {
@@ -254,6 +263,194 @@ pub fn ssh_address(login: &SshLogin<'_>) -> String {
     } else {
         format!("ssh://{at}:{}", login.port)
     }
+}
+
+// ---- this computer: Paradev's CLI adds the host ----
+
+/// Paradev's CLI in its app bundle, under its old name, which Paradev 2.0.12 still ships.
+const CLI_IN_BUNDLE: &str = "Contents/Resources/resources/bin/superset";
+/// The OpenSSH client that accepts the gateway's host key. The CLI runs `ssh` from `CLI_PATH`,
+/// which finds this one.
+const SSH: &str = "/usr/bin/ssh";
+const CLI_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The time limits of `add_host`.
+#[derive(Debug, Clone, Copy)]
+pub struct CliTimes {
+    /// The checks: whether the CLI has `hosts add`, and whether it is signed in. The sign-in
+    /// check may renew the CLI's login over the network first.
+    pub check: Duration,
+    /// The first SSH login, which only accepts the gateway's host key.
+    pub ssh: Duration,
+    /// `hosts add`: it installs Paradev's CLI on the sandbox, signs it in, starts the host
+    /// service and waits up to 2 minutes for the host to come online.
+    pub add: Duration,
+}
+
+pub const CLI_TIMES: CliTimes = CliTimes {
+    check: Duration::from_secs(15),
+    ssh: Duration::from_secs(30),
+    add: Duration::from_secs(300),
+};
+
+/// Has the CLI of the Paradev app at `app`, which `verify` accepted, add the sandbox as a host
+/// (`Host::add`). macOS only, since Paradev has no Windows build. See `add_host_with`.
+pub fn add_host(app: &Path, login: &SshLogin<'_>, started: &dyn Fn()) -> HostAdded {
+    if !cfg!(target_os = "macos") {
+        return HostAdded::NotTried("Paradev's CLI is used on macOS only");
+    }
+    add_host_with(
+        &app.join(CLI_IN_BUNDLE),
+        Path::new(SSH),
+        login,
+        started,
+        CLI_TIMES,
+    )
+}
+
+/// Adds the sandbox as a Paradev host with the CLI at `cli`, as Paradev's Set up a host over
+/// SSH does, with no question asked:
+/// 1. `hosts add --help` must succeed, so the CLI has the command, and `auth whoami --json`
+///    must succeed, so it is signed in. Else it does not try. InstaADE never signs it in: a
+///    sign-in opens a browser and may ask which organization to use.
+/// 2. `started` is called. `ssh` logs in to the sandbox once and runs `true`, so it accepts the
+///    gateway's host key the first time, as InstaADE's other SSH logins do. The CLI's own
+///    login has no terminal to ask about a new key.
+/// 3. `hosts add <ssh address> --yes --name <title>` installs the CLI on the sandbox, signs it
+///    in to the CLI's organization, starts `superset-host` and waits until the host is online.
+///
+/// Each run gets a bare environment (`HOME` and `CLI_PATH`) and no input. The SSH address
+/// holds the token, as the user name: it goes on the command line only, as for Open in
+/// Terminal. A failure's reason leaves out the address and the token (`redact`).
+pub fn add_host_with(
+    cli: &Path,
+    ssh: &Path,
+    login: &SshLogin<'_>,
+    started: &dyn Fn(),
+    times: CliTimes,
+) -> HostAdded {
+    if !cli.is_file() {
+        return HostAdded::NotTried("the Paradev app has no CLI");
+    }
+    if !crate::ssh::plain_field(login.user) || !crate::ssh::plain_field(login.host) {
+        return HostAdded::NotTried("the SSH login is not plain");
+    }
+    if !succeeds(cli, &["hosts", "add", "--help"], times.check) {
+        return HostAdded::NotTried("Paradev's CLI cannot add a host");
+    }
+    if !succeeds(cli, &["auth", "whoami", "--json"], times.check) {
+        return HostAdded::NotTried("Paradev's CLI is not signed in");
+    }
+    started();
+    let address = ssh_address(login);
+    let secrets = [address.as_str(), login.user];
+    let mut first = command(ssh);
+    first.args([
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=20",
+        "-o",
+        "LogLevel=ERROR",
+        "-T",
+        "-p",
+        &login.port.to_string(),
+        &format!("{}@{}", login.user, login.host),
+        "true",
+    ]);
+    bare(&mut first);
+    match run_bounded(first, times.ssh) {
+        Ok((Some(0), _, _)) => {}
+        Ok((_, out, err)) => {
+            return HostAdded::Failed(format!(
+                "Could not log in to the sandbox over SSH: {}",
+                last_words(&err, &out, &secrets)
+            ));
+        }
+        Err(_) => return HostAdded::Failed("Could not log in to the sandbox over SSH".into()),
+    }
+    let mut args = vec!["hosts", "add", address.as_str(), "--yes"];
+    if !login.title.trim().is_empty() {
+        args.extend(["--name", login.title.trim()]);
+    }
+    let mut add = command(cli);
+    add.args(&args);
+    bare(&mut add);
+    match run_bounded(add, times.add) {
+        Ok((Some(0), _, _)) => HostAdded::Added,
+        Ok((_, out, err)) => HostAdded::Failed(last_words(&err, &out, &secrets)),
+        Err(RunError::TimedOut) => {
+            let minutes = times.add.as_secs().div_ceil(60).max(1);
+            let unit = if minutes == 1 { "minute" } else { "minutes" };
+            HostAdded::Failed(format!("It did not finish within {minutes} {unit}"))
+        }
+        Err(RunError::Spawn(_)) => HostAdded::Failed("Paradev's CLI did not start".into()),
+    }
+}
+
+/// True when the CLI at `cli` run with `args` (`bare`) exits with 0 within `timeout`. For the
+/// checks, which only read.
+fn succeeds(cli: &Path, args: &[&str], timeout: Duration) -> bool {
+    let mut cmd = command(cli);
+    cmd.args(args);
+    bare(&mut cmd);
+    matches!(run_bounded(cmd, timeout), Ok((Some(0), _, _)))
+}
+
+/// Gives `cmd` only `HOME` and `CLI_PATH`, so nothing of InstaADE's own environment, such as
+/// a Paradev terminal's sign-in, reaches it.
+fn bare(cmd: &mut std::process::Command) {
+    cmd.env_clear();
+    if let Some(home) = dirs::home_dir() {
+        cmd.env("HOME", home);
+    }
+    cmd.env("PATH", CLI_PATH);
+}
+
+/// What a failed command said, in a line for the error: the CLI's own `Error: ` line, else the
+/// last line it printed. Every secret in `secrets` is taken out (`redact`), and the line is cut
+/// to 200 characters.
+fn last_words(stderr: &[u8], stdout: &[u8], secrets: &[&str]) -> String {
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    );
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .rev()
+        .find_map(|l| l.strip_prefix("Error: "))
+        .or(lines.last().copied())
+        .unwrap_or("It exited with an error");
+    let line = redact(line, secrets);
+    let line = line.trim_end_matches('.');
+    let mut out: String = line.chars().take(200).collect();
+    if out.chars().count() < line.chars().count() {
+        out.push('…');
+    }
+    out
+}
+
+/// `text` with the SSH address (the first secret) put as "the sandbox", so the CLI's "Could
+/// not connect to <address> over SSH" still reads, and every other secret as "***", also in
+/// its percent-encoded form.
+fn redact(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for (i, s) in secrets.iter().enumerate() {
+        if s.is_empty() {
+            continue;
+        }
+        let with = if i == 0 { "the sandbox" } else { "***" };
+        out = out.replace(s, with).replace(&encode(s), with);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -313,12 +510,288 @@ mod tests {
             link,
             "superset://new-workspace?host=977b9d5310b351a8e85d4a4b333d5481"
         );
-        for l in [link.as_str(), SETUP_LINK] {
+        let host = host_link("0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            host,
+            "superset://settings/hosts/977b9d5310b351a8e85d4a4b333d5481"
+        );
+        for l in [link.as_str(), host.as_str(), SETUP_LINK] {
             assert!(l.starts_with("superset://"), "{l}");
             assert!(!l.contains("https:"), "{l}");
         }
         assert_eq!(SETUP_LINK, "superset://settings/hosts");
         assert_eq!(HOST.setup_link, SETUP_LINK);
+        assert_eq!((HOST.added_link)("0123456789abcdef0123456789abcdef"), host);
+    }
+
+    // ---- the CLI adds the host ----
+
+    /// A stand-in Paradev CLI and `ssh` in a temporary folder. Each logs its arguments to
+    /// `calls`, one line per run, and the CLI logs its environment to `env`. A file in the
+    /// folder changes what they do: `no-hosts-add`, `signed-out`, `add-fails`, `add-hangs`,
+    /// `ssh-fails`.
+    #[cfg(unix)]
+    struct FakeCli {
+        dir: tempfile::TempDir,
+        cli: PathBuf,
+        ssh: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeCli {
+        fn new() -> FakeCli {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path().display().to_string();
+            let cli = dir.path().join("superset");
+            write_exe(
+                &cli,
+                &format!(
+                    r#"#!/bin/sh
+d='{d}'
+{{ printf cli; for a in "$@"; do printf ' [%s]' "$a"; done; echo; }} >> "$d/calls"
+env > "$d/env"
+case "$1 $2" in
+"hosts add")
+  if [ "$3" = --help ]; then
+    [ -e "$d/no-hosts-add" ] && {{ echo "Error: Unknown command: hosts" >&2; exit 1; }}
+    exit 0
+  fi
+  [ -e "$d/add-hangs" ] && exec sleep 30
+  if [ -e "$d/add-fails" ]; then
+    echo "paradev hosts add $3"
+    echo "Error: Could not connect to $3 over SSH." >&2
+    echo "Hint: Check that ssh $3 works" >&2
+    exit 1
+  fi
+  echo "dev 1 is ready. Pick it as the host when you create a workspace."
+  exit 0;;
+"auth whoami")
+  [ -e "$d/signed-out" ] && {{ echo "Error: Not logged in" >&2; exit 1; }}
+  echo '{{"userId":"u1","organizationId":"o1"}}'
+  exit 0;;
+esac
+exit 2
+"#
+                ),
+            );
+            let ssh = dir.path().join("ssh");
+            write_exe(
+                &ssh,
+                &format!(
+                    r#"#!/bin/sh
+d='{d}'
+{{ printf ssh; for a in "$@"; do printf ' [%s]' "$a"; done; echo; }} >> "$d/calls"
+if [ -e "$d/ssh-fails" ]; then
+  echo "ibssh_AbC-12_x@ssh.instabox.sh: Host key verification failed." >&2
+  exit 255
+fi
+"#
+                ),
+            );
+            FakeCli { dir, cli, ssh }
+        }
+
+        fn set(&self, flag: &str) {
+            std::fs::write(self.dir.path().join(flag), "").unwrap();
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn add(&self, login: &SshLogin<'_>, times: CliTimes) -> (HostAdded, Option<usize>) {
+            let at = std::cell::Cell::new(None);
+            let added = add_host_with(
+                &self.cli,
+                &self.ssh,
+                login,
+                &|| {
+                    assert_eq!(at.get(), None, "started once");
+                    at.set(Some(self.calls().len()));
+                },
+                times,
+            );
+            (added, at.get())
+        }
+    }
+
+    #[cfg(unix)]
+    const QUICK: CliTimes = CliTimes {
+        check: Duration::from_secs(10),
+        ssh: Duration::from_secs(10),
+        add: Duration::from_secs(10),
+    };
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cli_adds_the_host_after_it_checks_its_command_and_sign_in() {
+        let fake = FakeCli::new();
+        let (added, started) = fake.add(&login(2222), QUICK);
+        assert_eq!(added, HostAdded::Added);
+        assert_eq!(
+            fake.calls(),
+            [
+                "cli [hosts] [add] [--help]",
+                "cli [auth] [whoami] [--json]",
+                "ssh [-o] [StrictHostKeyChecking=accept-new] [-o] [BatchMode=yes] [-o] [ConnectTimeout=20] [-o] [LogLevel=ERROR] [-T] [-p] [2222] [ibssh_AbC-12_x@ssh.instabox.sh] [true]",
+                "cli [hosts] [add] [ssh://ibssh_AbC-12_x@ssh.instabox.sh:2222] [--yes] [--name] [dev 1]",
+            ]
+        );
+        // The sandbox is reached only after both checks.
+        assert_eq!(started, Some(2));
+        // A bare environment: HOME and the short PATH, and what sh sets by itself.
+        let env = std::fs::read_to_string(fake.dir.path().join("env")).unwrap();
+        assert!(
+            env.lines().any(|l| l == format!("PATH={CLI_PATH}")),
+            "{env}"
+        );
+        for (name, _) in env.lines().filter_map(|l| l.split_once('=')) {
+            assert!(
+                ["HOME", "PATH", "PWD", "SHLVL", "_", "OLDPWD"].contains(&name),
+                "{name} reached the CLI"
+            );
+        }
+        // A sandbox without a name gets the name Paradev gives it.
+        let fake = FakeCli::new();
+        let unnamed = SshLogin {
+            title: " ",
+            ..login(22)
+        };
+        assert_eq!(fake.add(&unnamed, QUICK).0, HostAdded::Added);
+        assert_eq!(
+            fake.calls().last().unwrap(),
+            "cli [hosts] [add] [ssh://ibssh_AbC-12_x@ssh.instabox.sh] [--yes]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_reaches_the_sandbox_when_the_cli_cannot_add_the_host() {
+        // No CLI in the bundle, as in an older Paradev.
+        let fake = FakeCli::new();
+        let none = fake.dir.path().join("none");
+        let added = add_host_with(&none, &fake.ssh, &login(2222), &|| panic!(), QUICK);
+        assert!(matches!(added, HostAdded::NotTried(_)), "{added:?}");
+        assert!(fake.calls().is_empty());
+        assert!(matches!(
+            add_host(fake.dir.path(), &login(2222), &|| panic!()),
+            HostAdded::NotTried(_)
+        ));
+        // A CLI without hosts add.
+        fake.set("no-hosts-add");
+        let (added, started) = fake.add(&login(2222), QUICK);
+        assert_eq!(
+            added,
+            HostAdded::NotTried("Paradev's CLI cannot add a host")
+        );
+        assert_eq!((fake.calls().len(), started), (1, None));
+        // A CLI that is not signed in: InstaADE does not sign it in.
+        let fake = FakeCli::new();
+        fake.set("signed-out");
+        let (added, started) = fake.add(&login(2222), QUICK);
+        assert_eq!(added, HostAdded::NotTried("Paradev's CLI is not signed in"));
+        assert_eq!(
+            fake.calls(),
+            ["cli [hosts] [add] [--help]", "cli [auth] [whoami] [--json]"]
+        );
+        assert_eq!(started, None);
+        // A login that could read as an option or hold shell syntax is never passed on.
+        let fake = FakeCli::new();
+        for odd in ["-oProxyCommand=x", "a b", "a;b"] {
+            let bad = SshLogin {
+                user: odd,
+                ..login(2222)
+            };
+            assert!(matches!(fake.add(&bad, QUICK).0, HostAdded::NotTried(_)));
+        }
+        assert!(fake.calls().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_says_why_without_the_token() {
+        let fake = FakeCli::new();
+        fake.set("add-fails");
+        let (added, started) = fake.add(&login(2222), QUICK);
+        assert_eq!(
+            added,
+            HostAdded::Failed("Could not connect to the sandbox over SSH".into())
+        );
+        assert_eq!(started, Some(2));
+        // The first login fails: the CLI does not run.
+        let fake = FakeCli::new();
+        fake.set("ssh-fails");
+        let (added, _) = fake.add(&login(2222), QUICK);
+        assert_eq!(
+            added,
+            HostAdded::Failed(
+                "Could not log in to the sandbox over SSH: ***@ssh.instabox.sh: Host key verification failed"
+                    .into()
+            )
+        );
+        assert!(fake.calls().last().unwrap().starts_with("ssh "));
+        // A CLI that hangs is cut off at its limit.
+        let fake = FakeCli::new();
+        fake.set("add-hangs");
+        let started = std::time::Instant::now();
+        let (added, _) = fake.add(
+            &login(2222),
+            CliTimes {
+                add: Duration::from_millis(300),
+                ..QUICK
+            },
+        );
+        assert_eq!(
+            added,
+            HostAdded::Failed("It did not finish within 1 minute".into())
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(CLI_TIMES.add, Duration::from_secs(300));
+    }
+
+    /// The CLI of each installed Paradev, under either name, where InstaADE looks for it, has
+    /// `hosts add`. Only `--help` runs: nothing is signed in, added or opened.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_installed_paradev_cli_has_hosts_add() {
+        for b in BUNDLES {
+            let cli = Path::new("/Applications").join(b).join(CLI_IN_BUNDLE);
+            if cli.is_file() {
+                assert!(
+                    succeeds(&cli, &["hosts", "add", "--help"], CLI_TIMES.check),
+                    "{}",
+                    cli.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn last_words_take_the_error_line_without_secrets() {
+        let address = "ssh://ibssh_a%40b@ssh.instabox.sh:2222";
+        let secrets = [address, "ibssh_a@b"];
+        let say = |err: &str, out: &str| last_words(err.as_bytes(), out.as_bytes(), &secrets);
+        assert_eq!(
+            say(
+                &format!("Error: Signing in on {address} failed.\nHint: {address} said: no.\n"),
+                &format!("paradev hosts add {address}\n")
+            ),
+            "Signing in on the sandbox failed"
+        );
+        // No Error line: the last line, with the token in either form taken out.
+        assert_eq!(
+            say("ssh: ibssh_a@b@host refused\nibssh_a%40b again\n", ""),
+            "*** again"
+        );
+        assert_eq!(say("", ""), "It exited with an error");
+        let long = format!("Error: {}", "x".repeat(300));
+        let said = say(&long, "");
+        assert_eq!(said.chars().count(), 201);
+        assert!(said.ends_with('…'));
     }
 
     #[test]

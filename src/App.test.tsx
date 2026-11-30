@@ -1480,7 +1480,7 @@ test("a new sandbox in Paradev mode says Paradev finishes the setup", async () =
   picked("paradev");
   show({ ades: [t3Ade, paradevAde], tier: "pro" }, [{}], { create_sandbox: createsDev2("paradev") });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
-  expect(screen.getByText("Copies the SSH address of the new sandbox and opens Paradev, where you set it up as a host.")).toBeTruthy();
+  expect(screen.getByText("Sets the new sandbox up as a host with Paradev's CLI, then opens it in Paradev. Without a signed-in CLI, you set it up in Paradev.")).toBeTruthy();
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "paradev" }));

@@ -39,7 +39,7 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 4. Sign in with GitHub or Google.
 5. Pick your ADE in the menu at the top. **InstaBox** shows sandboxes only.
 6. Click **New sandbox**, pick a size, then click **Create sandbox**.
-7. Confirm the sandbox in your ADE if it asks. Orca, Paradev and Paseo need one more step the first time, below. InstaADE shows it on the sandbox until you click **Done**; Paradev's goes by itself once its host runs.
+7. Confirm the sandbox in your ADE if it asks. Orca and Paseo need one more step the first time, below, and so does Paradev when its CLI is not signed in. InstaADE shows it on the sandbox until you click **Done**. Paradev's goes by itself once its host runs.
 
 ## Features
 
@@ -64,8 +64,8 @@ Every **Open in** wakes the sandbox first.
   - Adds the sandbox as an SSH host and starts Orca.
   - First time: in Orca, open **Settings** → **SSH Hosts**, connect the host InstaADE names, and open `/data/home`. Not listed? Click **Sync ~/.ssh/config** (**Import** in older Orca). Removed it in Orca before? **…** → **Restore removed hosts**. On macOS, InstaADE ticks the steps as Orca reports them.
 - **[Paradev](docs/ades.md#paradev-macos)** · macOS, not the Canary build
-  - **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings.
-  - First time: click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
+  - **Install Paradev** has Paradev's CLI set the sandbox up as a host, then opens the host in Paradev. This needs the CLI signed in once: run `paradev auth login` in a Paradev terminal.
+  - Without that, **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings. Click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
 - **[Paseo](docs/ades.md#paseo)** · macOS, Windows
   - Installs the Paseo daemon on the sandbox, adds it as an SSH host and starts Paseo. On macOS it copies the address; on Windows, click **Copy** on the sandbox's next step in InstaADE.
   - First time: finish or skip Paseo's setup, then open **Settings** → **Switch host** → **Add host** → **Remote SSH** and paste the address.

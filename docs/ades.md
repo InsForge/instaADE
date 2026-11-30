@@ -8,7 +8,7 @@ Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which t
 
 ## Next steps
 
-For Orca, Paseo and a first Paradev setup, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
+For Orca, Paseo and a first Paradev setup that Paradev's CLI does not do, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
 
 - The step stays through other actions and screens, and when the popover hides. It goes when you click **Done**, when the sandbox is deleted, and when you sign out or the account changes. InstaADE does not keep it when it quits.
 - While a new step of **Install**, **Reconnect** or a new sandbox waits, the popover stays open when the ADE takes the focus, on top of the ADE's window, so you can read the steps while you follow them. When you went on working in another window and the popover hid before the step came, the step shows it again, on top, without taking the focus from what you type in. A step that comes while the popover is on a screen without it, such as Settings, or for a sandbox of another workspace than the one shown, does neither, and a hold ends for good once its sandbox leaves the list.
@@ -23,7 +23,7 @@ For Orca, Paseo and a first Paradev setup, opening the ADE does not finish the j
 InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each token lasts 30 days. InstaADE uses the stored one while it has more than a day left, else it makes a new one.
 
 - The **background token** is for an app that stays connected by itself and checks the connection every few seconds: cmux, Orca and Paseo. When instabox applies background tokens to the sandbox, the connections of this token do not wake the sandbox and do not count as activity. So an idle app does not keep the sandbox awake. An agent at work still keeps it awake, through the ADE's activity probe and the sandbox's terminals and CPU. InstaADE asks for this token with `background: true`. An instabox that does not know background tokens makes an ordinary token. InstaADE then uses that token in its place, and writes this to its log once.
-- The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Paradev's SSH address and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
+- The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Paradev's host setup (its CLI and its SSH address) and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
 
 The SSH host that Orca and Paseo use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
 
@@ -111,15 +111,36 @@ That server, `orcad`, is what Orca 1.4.225 and later run on an SSH host. Orca 1.
 
 ## Paradev (macOS)
 
-Paradev (formerly Superset) runs a sandbox as one of its hosts, and sets the host up by itself over SSH: it installs its CLI and a `superset-host` user service on the sandbox, which then connects out to Paradev's relay. Paradev has no link that adds a host without you, so InstaADE hands the setup to Paradev, and adds only an idle probe once the host runs:
+Paradev (formerly Superset) runs a sandbox as one of its hosts, and sets the host up by itself over SSH: its CLI installs itself and a `superset-host` user service on the sandbox, which then connects out to Paradev's relay. InstaADE has Paradev's own CLI do this when the CLI is signed in. Else it hands the setup to you in Paradev. Either way InstaADE adds only an idle probe, once the host runs.
 
-1. **Install Paradev** wakes the sandbox, copies its SSH address, `ssh://<SSH token>@<gateway>:<port>`, and opens Paradev's host settings. A minute later InstaADE clears the address from the clipboard, unless you copied something else since. When InstaADE quits before then, it clears the address on the way out by the same rule. The sandbox shows steps 2 and 3 as its [next step](#next-steps). Click **Install Paradev** again to copy the address again.
+**Install Paradev**, a new sandbox in Paradev mode, and **Reconnect** wake the sandbox and check with one command on it that `superset-host` is active. When it is, the sandbox gets the idle probe and `paradev` in its mark, and a new workspace on it opens in Paradev. When it is not, Paradev's CLI sets the host up.
+
+### Paradev's CLI sets the host up
+
+InstaADE runs the CLI in the Paradev app it checked, `Contents/Resources/resources/bin/superset`, with only `HOME` and a short `PATH` in its environment:
+
+1. `superset hosts add --help` must succeed, so the CLI has the command (Paradev 2.0.12 has it). `superset auth whoami --json` must succeed, so the CLI is signed in. Both only read.
+2. InstaADE logs in to the sandbox once with `/usr/bin/ssh` and the [ordinary token](#ssh-tokens), and runs `true`. The first time, ssh adds the gateway's host key to `~/.ssh/known_hosts` without asking, as for **Open in Terminal**. The CLI's own login has no terminal to ask about a new key.
+3. `superset hosts add ssh://<SSH token>@<gateway>:<port> --yes --name <sandbox name>` installs the CLI on the sandbox, signs it in to the CLI's organization with an API key named for the host, starts `superset-host`, and waits until the host is online. The progress says **Installing Paradev**. InstaADE stops the CLI after 5 minutes.
+4. InstaADE checks `superset-host` again with the same command. When it is active, the sandbox gets the probe and `paradev` in its mark, and Paradev opens on the host's own page, `superset://settings/hosts/<host id>`. That page shows the host's name and whether it is online, and it is where Paradev's own **Set up a host over SSH** goes when it is done. No next step shows.
+
+When the CLI is missing, has no `hosts add`, or is not signed in, InstaADE says nothing and you set the host up in Paradev, below. When the CLI fails or runs past 5 minutes, or the host still does not run after it, you get the same steps, and the error line says why. The reason never holds the address or the token.
+
+InstaADE never starts `superset auth login`. It opens a browser, can ask you to paste a code, and asks which organization to use when you have several, and InstaADE has no terminal to show that in. It would also leave the CLI signed in for every later use. To have **Install Paradev** set the host up for you, sign the CLI in once: run `paradev auth login` in a Paradev terminal.
+
+### Set up the host in Paradev
+
+When the CLI does not set the host up:
+
+1. **Install Paradev** copies the sandbox's SSH address, `ssh://<SSH token>@<gateway>:<port>`, and opens Paradev's host settings. A minute later InstaADE clears the address from the clipboard, unless you copied something else since. When InstaADE quits before then, it clears the address on the way out by the same rule. The sandbox shows steps 2 and 3 as its [next step](#next-steps). Click **Install Paradev** again to copy the address again.
 2. In Paradev, click **Set up a host over SSH** and paste the address.
 3. Click **Install Paradev** again. InstaADE checks with one command on the sandbox that `superset-host` is active. Only then does the sandbox get the idle probe and `paradev` in its mark, a new workspace on it opens in Paradev, and its next step goes.
 
+### Open in Paradev
+
 **Open in Paradev** wakes the sandbox, since Paradev does not wake a sleeping one, reads its machine id, and opens `superset://new-workspace?host=<host id>`, with the host id Paradev derives from that machine id. **Reconnect** checks the host again.
 
-The address holds an SSH token, so InstaADE copies it, and opens Paradev's links, only for the real Paradev app in `/Applications` or `~/Applications`, named `Paradev.app` or, before the rename, `Superset.app`. Its bundle identifier must be `com.superset.desktop` (the Canary build is not supported), and `codesign` must find it signed with Paradev's Developer ID (team `2HVBK29S3C`). InstaADE checks this when it looks for Paradev, again before it wakes, creates or marks a sandbox for Paradev, and again right before it makes or loads the token or opens a link. It never opens a `superset://` link in another handler. A Mac can have both `Paradev.app` and `Superset.app`, with the same identifier. InstaADE then uses the newest, and opens the links in it by its path, never in the copy macOS would pick.
+The address holds an SSH token, so InstaADE copies it, gives it to Paradev's CLI, and opens Paradev's links only for the real Paradev app in `/Applications` or `~/Applications`, named `Paradev.app` or, before the rename, `Superset.app`. Its bundle identifier must be `com.superset.desktop` (the Canary build is not supported), and `codesign` must find it signed with Paradev's Developer ID (team `2HVBK29S3C`). InstaADE checks this when it looks for Paradev, again before it wakes, creates or marks a sandbox for Paradev, again right before it makes or loads the token or opens a link, and again after the CLI ran. The CLI runs only from the app that passed the check, whose signature covers the CLI's file. The address goes to the CLI on its command line, as the token does for **Open in Terminal**. Of what the CLI prints, the log and the error line get only the reason of a failure, without the address or the token. It never opens a `superset://` link in another handler. A Mac can have both `Paradev.app` and `Superset.app`, with the same identifier. InstaADE then uses the newest, and opens the links in it by its path, never in the copy macOS would pick.
 
 ### The Paradev probe
 

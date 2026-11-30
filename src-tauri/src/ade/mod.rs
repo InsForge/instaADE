@@ -132,9 +132,11 @@ pub enum HostSeen {
 }
 
 /// An ADE that runs the sandbox as one of its hosts (Paradev). The desktop app sets the host
-/// up over SSH by itself, with the user: the app copies `ssh_address`, opens `setup_link` and
-/// shows the sandbox's next step. `script` reads on the sandbox whether the host runs and its machine id,
-/// `state` parses that, and once the host runs `link` opens the sandbox from its machine id.
+/// up over SSH by itself. When its CLI can (`add`), InstaADE has it add the host and opens
+/// `added_link`. Else the user does it: the app copies `ssh_address`, opens `setup_link` and
+/// shows the sandbox's next step. `script` reads on the sandbox whether the host runs and its
+/// machine id, `state` parses that, and once the host runs `link` opens the sandbox from its
+/// machine id.
 #[derive(Debug, Clone, Copy)]
 pub struct Host {
     pub script: &'static str,
@@ -142,6 +144,29 @@ pub struct Host {
     pub setup_link: &'static str,
     pub ssh_address: fn(&SshLogin<'_>) -> String,
     pub link: fn(&str) -> String,
+    /// None: the app cannot add a host by itself.
+    pub add: Option<AddHost>,
+    /// The link to the host's own page in the app, from its machine id, opened once `add`
+    /// set the host up.
+    pub added_link: fn(&str) -> String,
+}
+
+/// Has the CLI in the desktop app at the path add the sandbox as a host over the SSH login,
+/// named by its title (`Host::add`). It calls the last argument right before it reaches the
+/// sandbox. It blocks for minutes.
+pub type AddHost = fn(&Path, &SshLogin<'_>, &dyn Fn()) -> HostAdded;
+
+/// What a host ADE's CLI did when asked to add the sandbox as a host (`Host::add`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAdded {
+    /// It did not try, for the reason given (for the log): no CLI, one that cannot add a host,
+    /// or one that is not signed in. Nothing reached the sandbox.
+    NotTried(&'static str),
+    /// The CLI says it added the host.
+    Added,
+    /// The CLI tried and failed, or ran past its time limit. Why, in a form that holds no
+    /// token.
+    Failed(String),
 }
 
 /// An ADE that runs on the sandbox in a terminal (Herdr). `command` is what the SSH session
@@ -828,6 +853,7 @@ mod tests {
         };
         assert_eq!(h.script, paradev::HOST_SCRIPT);
         assert_eq!(h.setup_link, "superset://settings/hosts");
+        assert!(h.add.is_some(), "its CLI adds the host");
         assert_eq!(p.setup_script("ignored"), paradev::HOST_SCRIPT);
         assert_eq!(p.platforms(), &[Platform::MacOs]);
     }
@@ -982,6 +1008,7 @@ mod tests {
                     assert!(h.setup_link.starts_with(&scheme), "{a:?}");
                     let id = "0123456789abcdef0123456789abcdef";
                     assert!((h.link)(id).starts_with(&scheme), "{a:?}");
+                    assert!((h.added_link)(id).starts_with(&scheme), "{a:?}");
                 }
             }
         }

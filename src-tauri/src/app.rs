@@ -15,7 +15,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use url::Url;
 
-use crate::ade::{self, Ade, HostSeen, Open, SshLogin};
+use crate::ade::{self, Ade, HostAdded, HostSeen, Open, SshLogin};
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
 use crate::auth::{self, Provider, Session};
@@ -70,6 +70,8 @@ pub type Locator = Arc<dyn Fn(Ade) -> Option<PathBuf> + Send + Sync>;
 pub type Verifier = Arc<dyn Fn(Ade, &Path) -> bool + Send + Sync>;
 /// Asks an ADE's app at a path about the host with an alias (`ade::SshHost::watch`).
 pub type HostSeer = Arc<dyn Fn(Ade, &Path, &str) -> HostSeen + Send + Sync>;
+/// Has an ADE's app at a path add the sandbox as a host over an SSH login (`ade::Host::add`).
+pub type HostAdder = Arc<dyn Fn(Ade, &Path, &SshLogin<'_>, &dyn Fn()) -> HostAdded + Send + Sync>;
 
 /// How often a watch asks the ADE's app about a next step's host. The call stays on this
 /// computer and takes about 0.2 seconds.
@@ -90,6 +92,15 @@ fn host_seen(ade: Ade, app: &Path, alias: &str) -> HostSeen {
         _ => HostSeen::CannotSay,
     }
 }
+
+/// Has the ADE's own app add the sandbox as a host, for a host ADE whose CLI can (Paradev).
+fn add_host(ade: Ade, app: &Path, login: &SshLogin<'_>, started: &dyn Fn()) -> HostAdded {
+    match ade.open() {
+        Open::Host(ade::Host { add: Some(add), .. }) => add(app, login, started),
+        _ => HostAdded::NotTried("its app cannot add a host"),
+    }
+}
+
 /// Test only: called with the name of a step a flow reached.
 #[cfg(test)]
 type Hook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -877,6 +888,9 @@ pub struct Core {
     watch_every: Duration,
     watch_for: Duration,
     watch_grace: Duration,
+    /// Has a host ADE's app add the sandbox as a host (`open_host`); a test puts its own in
+    /// place.
+    adder: HostAdder,
     /// Numbers the watches, so each is told apart from those before it.
     watches: std::sync::atomic::AtomicU64,
     /// The clipboard for secrets, which clears them a minute later; a test puts its own in
@@ -975,6 +989,16 @@ fn unknown_ade() -> ErrorView {
     )
 }
 
+/// What came of a host ADE's app adding the sandbox as a host (`Core::add_host`).
+enum AddedHost {
+    /// The app did not try: the user sets the host up in the app.
+    NotTried,
+    /// The host runs and the sandbox is marked: the link to the host's page in the app.
+    Runs(String),
+    /// The app tried and the host does not run: the error, shown next to the user's set-up.
+    Failed(ErrorView),
+}
+
 /// A host ADE (Paradev) opens through `open_host`, never by a link.
 fn host_not_link(ade: Ade) -> ErrorView {
     ErrorView::other(format!("{} runs sandboxes as hosts", ade.name()))
@@ -1035,6 +1059,7 @@ impl Core {
             watch_every: WATCH_EVERY,
             watch_for: WATCH_FOR,
             watch_grace: WATCH_GRACE,
+            adder: Arc::new(add_host),
             watches: std::sync::atomic::AtomicU64::new(0),
             clipboard: Arc::new(SecretClipboard::system()),
             emit,
@@ -1070,8 +1095,16 @@ impl Core {
     fn with_apps(mut self, locate: Locator, verify: Verifier) -> Core {
         self.locate = locate;
         self.verify = verify;
-        // A test's app cannot be asked about a host.
+        // A test's app cannot be asked about a host, and has no CLI to add one.
         self.seer = Arc::new(|_, _, _| HostSeen::CannotSay);
+        self.adder = Arc::new(|_, _, _, _| HostAdded::NotTried("a test app has no CLI"));
+        self
+    }
+
+    /// Test only: adds hosts with `adder` instead of the ADE's app.
+    #[cfg(test)]
+    fn with_adder(mut self, adder: HostAdder) -> Core {
+        self.adder = adder;
         self
     }
 
@@ -2026,8 +2059,8 @@ impl Core {
     /// (Orca, Paseo) gets its setup (Orca's probe, Paseo's daemon), then its host written and
     /// its app started.
     /// A host ADE (Paradev) is checked: once its host runs, the sandbox is marked and opens in
-    /// it; else the user sets the host up in the app (`open_host`). A terminal ADE (Herdr) is
-    /// installed, then opens in a terminal (`open_terminal`).
+    /// it; else the app's CLI, or the user in the app, sets the host up (`open_host`). A
+    /// terminal ADE (Herdr) is installed, then opens in a terminal (`open_terminal`).
     pub async fn connect_sandbox(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = match self.signed_in() {
             Ok(v) => v,
@@ -2403,11 +2436,13 @@ impl Core {
 
     /// Opens a host ADE (Paradev) for running sandbox `id`, only in the ADE's own app, checked
     /// again right before. With the sandbox's `link` (its host runs), it opens the sandbox in
-    /// the app. Without one, the user sets the host up in the app: the SSH address, with the
-    /// sandbox's ordinary SSH token (`ade_token`), goes on the clipboard, the app opens its host
-    /// setup, and what to do there goes on the sandbox as its next step. Once the host runs,
-    /// that step is done. With no app, or one that fails the check, no token is made, nothing is
-    /// copied and nothing opens.
+    /// the app. Without one, the app's CLI adds the host when it can (`add_host`), with the
+    /// sandbox's ordinary SSH token (`ade_token`), and the app opens on the host's own page.
+    /// Else the user sets the host up in the app: the SSH address, with that token, goes on the
+    /// clipboard, the app opens its host setup, and what to do there goes on the sandbox as its
+    /// next step. Once the host runs, that step is done. When the CLI tried and the host does
+    /// not run, the user gets the same set-up and the error says why. With no app, or one that
+    /// fails the check, no token is made, nothing is copied and nothing opens.
     async fn open_host(
         self: &Arc<Self>,
         ade: Ade,
@@ -2435,6 +2470,16 @@ impl Core {
             .flatten()
             .ok_or_else(account_changed)?;
         let t = self.ade_token(ade, &client, id, account).await?;
+        let (app, failed) = match self.add_host(ade, &client, id, &app, &t, account).await? {
+            AddedHost::NotTried => (app, None),
+            // The CLI ran for minutes: the app is checked again before its links open.
+            AddedHost::Runs(link) => {
+                let app = self.checked_app(ade).await?;
+                self.drop_next_step(account, id, ade);
+                return self.open_with(account, &link, Some(&app));
+            }
+            AddedHost::Failed(e) => (self.checked_app(ade).await?, Some(e)),
+        };
         let address = (h.ssh_address)(&SshLogin {
             host: &t.host,
             port: t.port,
@@ -2465,7 +2510,87 @@ impl Core {
         if opened.is_err() {
             self.drop_next_step(account, id, ade);
         }
-        opened
+        opened?;
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Has the host ADE's app add running sandbox `id` as a host over the SSH login `t`
+    /// (`ade::Host::add`), named as the sandbox, off the async runtime: it can take minutes.
+    /// The progress moves to installing once the app reaches the sandbox. Whatever the app's
+    /// CLI says, the sandbox says whether the host runs (`connect::mark_added_host`): only
+    /// then is it marked, and the link to the host's page comes back.
+    async fn add_host(
+        self: &Arc<Self>,
+        ade: Ade,
+        client: &Client,
+        id: &str,
+        app: &Path,
+        t: &crate::api::SshToken,
+        account: u64,
+    ) -> Res<AddedHost> {
+        let listed = self
+            .read_in(account, |i| {
+                i.data
+                    .machines
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.name.clone())
+            })
+            .ok_or_else(account_changed)?;
+        // A sandbox made just now is not in the list yet.
+        let name = match listed {
+            Some(name) => name,
+            None => client.machine(id).await.map(|m| m.name).unwrap_or_default(),
+        };
+        let core = self.clone();
+        let adder = self.adder.clone();
+        let (app, t) = (app.to_path_buf(), t.clone());
+        let added = tokio::task::spawn_blocking(move || {
+            let login = SshLogin {
+                host: &t.host,
+                port: t.port,
+                user: &t.token,
+                title: &name,
+            };
+            let started = || (core.progress_cb(account))(Step::Installing(String::new()));
+            adder(ade, &app, &login, &started)
+        })
+        .await
+        .unwrap_or_else(|_| HostAdded::Failed("The CLI run stopped".into()));
+        let why = match added {
+            HostAdded::NotTried(why) => {
+                self.log(format!(
+                    "{}: {why}, so the user sets the host up in the app",
+                    ade.name()
+                ));
+                return Ok(AddedHost::NotTried);
+            }
+            HostAdded::Added => None,
+            HostAdded::Failed(why) => {
+                self.log(format!(
+                    "{}: its CLI could not add sandbox {id} as a host: {why}",
+                    ade.name()
+                ));
+                Some(why)
+            }
+        };
+        let not_added = |why: &str| {
+            ErrorView::other(format!(
+                "{name}'s CLI could not add the sandbox as a host: {why}. Set it up in {name} instead.",
+                name = ade.name()
+            ))
+        };
+        Ok(match connect::mark_added_host(client, ade, id).await {
+            Ok(Some(link)) => AddedHost::Runs(link),
+            Ok(None) => AddedHost::Failed(not_added(
+                why.as_deref()
+                    .unwrap_or("The host does not run on the sandbox"),
+            )),
+            Err(e) => AddedHost::Failed(match why {
+                Some(why) => not_added(&why),
+                None => ErrorView::from(e),
+            }),
+        })
     }
 
     /// Opens a terminal ADE (Herdr) on sandbox `id`: the user's terminal opens with an SSH
@@ -2945,11 +3070,16 @@ impl Core {
         self.step("finish");
         let out = match r {
             Ok(c) => {
+                // A host ADE's app may add the host next (`open_host`), which takes minutes:
+                // the progress stays until then.
+                let adds = c.link.is_none() && matches!(ade.open(), Open::Host(_));
                 // A sandbox that kept a newer version is not moved to the desktop's: the
                 // desktop is behind. One that kept an older version because the ADE was busy
                 // offers the update.
                 self.update_in(account, |i| {
-                    i.state.progress = None;
+                    if !adds {
+                        i.state.progress = None;
+                    }
                     if let Some(v) = &c.version {
                         i.data.set_version(&c.machine_id, v);
                         if c.update_pending {
@@ -2983,6 +3113,9 @@ impl Core {
                     }
                     None => self.open_link(ade, &c.machine_id, account, true).await,
                 };
+                if adds {
+                    self.update_in(account, |i| i.state.progress = None);
+                }
                 let out = self.settle_in(account, opened);
                 // The connected set says a pairing ADE (T3) was paired from here. A link ADE
                 // (cmux) pairs nothing, so it must not add the sandbox: T3 would then count
@@ -6437,6 +6570,12 @@ mod tests {
     }
 
     fn paradev_core(base: &Url, here: CmuxHere) -> ParadevCore {
+        paradev_core_with(base, here, None)
+    }
+
+    /// `paradev_core`, whose Paradev app adds hosts with `adder` when there is one. Else its
+    /// app has no CLI, as `with_apps` gives.
+    fn paradev_core_with(base: &Url, here: CmuxHere, adder: Option<HostAdder>) -> ParadevCore {
         let dir = tempfile::tempdir().unwrap();
         let id = if here == CmuxHere::OtherId {
             "com.superset.desktop.canary"
@@ -6453,8 +6592,8 @@ mod tests {
         let copied = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = copied.clone();
         let found = app.clone();
-        let core = Arc::new(
-            core.with_apps(
+        let mut core = core
+            .with_apps(
                 Arc::new(move |ade| {
                     (here != CmuxHere::Missing && ade == Ade::Paradev).then(|| found.clone())
                 }),
@@ -6467,8 +6606,11 @@ mod tests {
             .with_clipboard(SecretClipboard::new(
                 Arc::new(RecordingClipboard(sink)),
                 Arc::new(|_| Box::pin(std::future::pending())),
-            )),
-        );
+            ));
+        if let Some(adder) = adder {
+            core = core.with_adder(adder);
+        }
+        let core = Arc::new(core);
         sign_in_as(&core, base, 7);
         if here != CmuxHere::Missing {
             core.update(|i| i.state.set_desktop(Ade::Paradev, Some("2.0.11".into())));
@@ -6578,6 +6720,257 @@ mod tests {
         assert_eq!(body["metadata"]["instabox-bridge"], "t3");
         assert_eq!(body["metadata"]["instabox-ades"], "t3,paradev");
         assert!(!core.lock().data.connected.contains("m1"));
+    }
+
+    /// `cmux_server`, whose exec answers Paradev's host check with the host service `first`,
+    /// then with `then` from the second check on.
+    async fn paradev_server_then(first: &str, then: &str) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = cmux_server(serde_json::json!({"instabox-bridge": "t3"})).await;
+        for (state, priority, times) in [(first, 1, Some(1)), (then, 2, None)] {
+            let stdout = format!("service={state}\nmachineid=0123456789abcdef0123456789abcdef\n");
+            let mock = Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains("superset-host"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": stdout, "stderr": "", "exitCode": 0}),
+                ))
+                .with_priority(priority);
+            match times {
+                Some(n) => mock.up_to_n_times(n).mount(&server).await,
+                None => mock.mount(&server).await,
+            }
+        }
+        (server, base)
+    }
+
+    /// What the stand-in for Paradev's CLI got: the app, the SSH login and the sandbox's
+    /// name, and the progress step shown once it said it reached the sandbox.
+    type AddCalls = Arc<Mutex<Vec<(PathBuf, String, Option<String>)>>>;
+
+    /// A stand-in for Paradev's CLI that says `answer`, after it reached the sandbox unless
+    /// it did not try. It records each call in the list it returns.
+    fn paradev_adder(
+        answer: HostAdded,
+    ) -> (HostAdder, AddCalls, Arc<OnceLock<std::sync::Weak<Core>>>) {
+        let calls: AddCalls = Arc::new(Mutex::new(Vec::new()));
+        let core: Arc<OnceLock<std::sync::Weak<Core>>> = Arc::new(OnceLock::new());
+        let (sink, of) = (calls.clone(), core.clone());
+        let adder: HostAdder = Arc::new(move |ade, app, login, started| {
+            assert_eq!(ade, Ade::Paradev);
+            if !matches!(answer, HostAdded::NotTried(_)) {
+                started();
+            }
+            let step = of
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|c| c.state().progress)
+                .map(|p| p.step);
+            let login = format!(
+                "{}@{}:{} {}",
+                login.user, login.host, login.port, login.title
+            );
+            sink.lock().unwrap().push((app.to_path_buf(), login, step));
+            answer.clone()
+        });
+        (adder, calls, core)
+    }
+
+    #[tokio::test]
+    async fn installing_paradev_has_its_cli_add_the_host_and_opens_the_host_page() {
+        let (server, base) = paradev_server_then("inactive", "active").await;
+        let (adder, calls, of) = paradev_adder(HostAdded::Added);
+        let ParadevCore {
+            core,
+            opened,
+            copied,
+            app,
+            _dir,
+        } = paradev_core_with(&base, CmuxHere::Real, Some(adder));
+        of.set(Arc::downgrade(&core)).unwrap();
+        core.refresh(false).await;
+        let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
+        assert_eq!(r, Ok(()));
+        // The CLI of the checked app got the ordinary token at the gateway, and the sandbox's
+        // name. While it worked, the progress said installing.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(
+                app.clone(),
+                "ibssh_new@ssh.example.test:2222 dev 1".to_string(),
+                Some("installing".to_string())
+            )]
+        );
+        // Nothing to paste and no step: Paradev opens on the new host's page.
+        assert!(copied.lock().unwrap().is_empty());
+        let s = core.state();
+        assert_eq!(s.next_steps, []);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [format!(
+                "superset://settings/hosts/977b9d5310b351a8e85d4a4b333d5481 in {}",
+                app.display()
+            )]
+        );
+        // The host was checked before and after, and only then marked.
+        let r = requests(&server).await;
+        assert_eq!(
+            r.iter().filter(|x| x.ends_with("/exec")).count(),
+            2,
+            "{r:?}"
+        );
+        let reqs = server.received_requests().await.unwrap();
+        let patch = reqs.iter().find(|r| r.method.as_str() == "PATCH").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+        assert_eq!(body["metadata"]["instabox-ades"], "t3,paradev");
+        assert_eq!((s.progress, s.error), (None, None));
+        // An older step of the sandbox goes once the host runs.
+        let (_server, base) = paradev_server_then("inactive", "active").await;
+        let (adder, _, _) = paradev_adder(HostAdded::Added);
+        let p = paradev_core_with(&base, CmuxHere::Real, Some(adder));
+        p.core.refresh(false).await;
+        p.core.update(|i| i.state.next_steps.push(paradev_step()));
+        assert_eq!(
+            p.core.connect_sandbox("m1", Some(Ade::Paradev)).await,
+            Ok(())
+        );
+        assert_eq!(p.core.state().next_steps, []);
+    }
+
+    #[tokio::test]
+    async fn a_paradev_cli_that_does_not_try_leaves_the_set_up_to_the_user() {
+        let (server, base) = paradev_server(serde_json::json!({}), "inactive").await;
+        let (adder, calls, _) =
+            paradev_adder(HostAdded::NotTried("Paradev's CLI is not signed in"));
+        let ParadevCore {
+            core,
+            opened,
+            copied,
+            app,
+            _dir,
+        } = paradev_core_with(&base, CmuxHere::Real, Some(adder));
+        core.refresh(false).await;
+        let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
+        assert_eq!(r, Ok(()), "no error: nothing failed");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(core.state().next_steps, [paradev_step()]);
+        assert_eq!(
+            *copied.lock().unwrap(),
+            ["ssh://ibssh_new@ssh.example.test:2222"]
+        );
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [format!("superset://settings/hosts in {}", app.display())]
+        );
+        let r = requests(&server).await;
+        assert_eq!(
+            r.iter().filter(|x| x.ends_with("/exec")).count(),
+            1,
+            "{r:?}"
+        );
+        assert!(!r.iter().any(|x| x.starts_with("PATCH")), "{r:?}");
+        let s = core.state();
+        assert_eq!((s.progress, s.error), (None, None));
+        assert!(core.logs.lock().unwrap().iter().any(|l| l
+            == "Paradev: Paradev's CLI is not signed in, so the user sets the host up in the app"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_paradev_cli_falls_back_to_the_set_up_and_says_why() {
+        for (answer, why) in [
+            (
+                HostAdded::Failed("Could not connect to the sandbox over SSH".into()),
+                "Could not connect to the sandbox over SSH",
+            ),
+            (HostAdded::Added, "The host does not run on the sandbox"),
+        ] {
+            let (server, base) = paradev_server(serde_json::json!({}), "inactive").await;
+            let (adder, calls, _) = paradev_adder(answer.clone());
+            let ParadevCore {
+                core,
+                opened,
+                copied,
+                app,
+                _dir,
+            } = paradev_core_with(&base, CmuxHere::Real, Some(adder));
+            core.refresh(false).await;
+            let e = core
+                .connect_sandbox("m1", Some(Ade::Paradev))
+                .await
+                .unwrap_err();
+            let want = format!(
+                "Paradev's CLI could not add the sandbox as a host: {why}. Set it up in Paradev instead."
+            );
+            assert_eq!(e.message, want, "{answer:?}");
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            // Today's set-up, with the error on the error line.
+            let s = core.state();
+            assert_eq!(s.error.map(|e| e.message), Some(want));
+            assert_eq!(s.progress, None);
+            assert_eq!(s.next_steps, [paradev_step()]);
+            assert_eq!(
+                *copied.lock().unwrap(),
+                ["ssh://ibssh_new@ssh.example.test:2222"]
+            );
+            assert_eq!(
+                *opened.lock().unwrap(),
+                [format!("superset://settings/hosts in {}", app.display())]
+            );
+            let r = requests(&server).await;
+            assert_eq!(
+                r.iter().filter(|x| x.ends_with("/exec")).count(),
+                2,
+                "{r:?}"
+            );
+            assert!(
+                !r.iter().any(|x| x.starts_with("PATCH")),
+                "not marked: {r:?}"
+            );
+            assert!(!e.message.contains("ibssh_new"));
+            assert!(
+                !core
+                    .logs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.contains("ibssh_new"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paradev_cli_that_failed_late_counts_once_the_host_runs() {
+        let (_server, base) = paradev_server_then("inactive", "active").await;
+        let (adder, _, _) = paradev_adder(HostAdded::Failed(
+            "It did not finish within 5 minutes".into(),
+        ));
+        let ParadevCore {
+            core,
+            opened,
+            copied,
+            app,
+            _dir,
+        } = paradev_core_with(&base, CmuxHere::Real, Some(adder));
+        core.refresh(false).await;
+        assert_eq!(core.connect_sandbox("m1", Some(Ade::Paradev)).await, Ok(()));
+        assert!(copied.lock().unwrap().is_empty());
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [format!(
+                "superset://settings/hosts/977b9d5310b351a8e85d4a4b333d5481 in {}",
+                app.display()
+            )]
+        );
+        let s = core.state();
+        assert_eq!((s.next_steps, s.error), (vec![], None));
+        assert!(
+            core.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.ends_with("as a host: It did not finish within 5 minutes"))
+        );
     }
 
     /// A Mac with the old Superset.app 2.0.11 and the new Paradev.app 2.0.12: the version shown

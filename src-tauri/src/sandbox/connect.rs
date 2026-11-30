@@ -357,8 +357,8 @@ async fn install(
 }
 
 /// Checks a host ADE on the running sandbox, with one exec. When its host runs, the sandbox
-/// gets the ADE in its mark and the link that opens it. Else nothing changes, and the user sets
-/// the host up in the app (`link` is None). InstaADE installs nothing for it either way.
+/// gets the ADE in its mark and the link that opens it. Else nothing changes, and the app's CLI
+/// or the user sets the host up (`link` is None). InstaADE installs only the idle probe.
 async fn check_host(
     client: &Client,
     ade: Ade,
@@ -416,6 +416,34 @@ fn link_of(ade: Ade, h: Host, state: &HostState) -> Result<String, SandboxError>
             stderr_tail: "The sandbox has no valid /etc/machine-id".to_string(),
         })?;
     Ok((h.link)(id))
+}
+
+/// After a host ADE's CLI added running sandbox `id` as a host (`Host::add`): checks the host
+/// as `check_host` does, with one exec that also installs the idle probe once it runs. Only
+/// when it runs does the sandbox get the ADE in its mark, and the link to the host's own page
+/// in the app comes back. None: the host does not run, and nothing is marked.
+pub async fn mark_added_host(
+    client: &Client,
+    ade: Ade,
+    id: &str,
+) -> Result<Option<String>, SandboxError> {
+    let Open::Host(h) = ade.open() else {
+        return Err(SandboxError::Setup {
+            ade,
+            stderr_tail: format!("{} does not run sandboxes as hosts", ade.name()),
+        });
+    };
+    let state = host_state(client, ade, h, id).await?;
+    if !state.running {
+        return Ok(None);
+    }
+    let added = Host {
+        link: h.added_link,
+        ..h
+    };
+    let link = link_of(ade, added, &state)?;
+    mark_connected(client, ade, id).await?;
+    Ok(Some(link))
 }
 
 /// The link that opens running sandbox `id`, which has its host set up, in a host ADE: one
@@ -2057,6 +2085,61 @@ mod tests {
         let c = calls(&server).await;
         assert_eq!(c, ["POST /v1/machines/m1/exec"], "no mark, no wake");
         assert!(host_link(&client(&server), Ade::Cmux, "m1").await.is_err());
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_host_paradev_added_is_marked_only_once_it_runs_and_opens_on_its_page() {
+        let server = MockServer::start().await;
+        running_for_host(
+            &server,
+            serde_json::json!({"instabox-bridge": "t3"}),
+            HOST_RUNS,
+            0,
+        )
+        .await;
+        let link = mark_added_host(&client(&server), Ade::Paradev, "m1")
+            .await
+            .unwrap();
+        assert_eq!(
+            link.as_deref(),
+            Some("superset://settings/hosts/977b9d5310b351a8e85d4a4b333d5481")
+        );
+        let reqs = server.received_requests().await.unwrap();
+        let exec = reqs
+            .iter()
+            .find(|r| r.url.path().ends_with("/exec"))
+            .unwrap();
+        let check: serde_json::Value = serde_json::from_slice(&exec.body).unwrap();
+        assert_eq!(
+            check["cmd"],
+            crate::ade::paradev::HOST_SCRIPT,
+            "with the probe"
+        );
+        let patch = reqs.iter().find(|r| r.method.as_str() == "PATCH").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+        assert_eq!(body["metadata"]["instabox-ades"], "t3,paradev");
+        drop(server);
+
+        // The CLI said it added the host, yet it does not run: nothing is marked.
+        let server = MockServer::start().await;
+        running_for_host(
+            &server,
+            serde_json::json!({}),
+            "service=failed\nmachineid=0123456789abcdef0123456789abcdef\n",
+            0,
+        )
+        .await;
+        let link = mark_added_host(&client(&server), Ade::Paradev, "m1")
+            .await
+            .unwrap();
+        assert_eq!(link, None);
+        assert!(!calls(&server).await.iter().any(|x| x.starts_with("PATCH")));
+        assert!(
+            mark_added_host(&client(&server), Ade::Cmux, "m1")
+                .await
+                .is_err()
+        );
         drop(server);
     }
 
