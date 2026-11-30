@@ -14,7 +14,20 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import App from "./App";
-import { connectSandbox, deleteSandbox, getState, openInAde, pause, signIn, signOut } from "./api";
+import {
+  connectSandbox,
+  deleteSandbox,
+  getState,
+  githubCancel,
+  githubDone,
+  githubLater,
+  githubSignIn,
+  githubStatus,
+  openInAde,
+  pause,
+  signIn,
+  signOut,
+} from "./api";
 
 // Each test starts from the preview's own sample data: the next import of the preview module
 // builds it again.
@@ -101,6 +114,38 @@ test("preview Install Paradev hands the setup over and leaves the sandbox's mark
   // Deleting the sandbox takes it along.
   await deleteSandbox(before.id);
   expect((await getState()).nextSteps).toEqual([]);
+});
+
+test("preview: a fake GitHub sign-in shows a sample code, then a sample account until Done", async () => {
+  vi.useFakeTimers();
+  try {
+    const github = async (id: string) => (await getState()).github.find((g) => g.sandboxId === id);
+    const sandboxes = (await getState()).sandboxes;
+    const id = sandboxes.find((s) => s.state === "running")!.id;
+    // A sandbox that sleeps is not checked.
+    const asleep = sandboxes.find((s) => s.state !== "running")!.id;
+    await githubStatus(asleep);
+    expect(await github(asleep)).toBeUndefined();
+    await githubStatus(id);
+    expect((await github(id))?.status).toBe("signedOut");
+    let signIn = githubSignIn(id);
+    expect((await github(id))?.status).toBe("starting");
+    await vi.advanceTimersByTimeAsync(600);
+    expect(await github(id)).toMatchObject({ status: "signing", code: "4F2A-91BC", copied: true });
+    await githubCancel(id);
+    await signIn;
+    expect((await github(id))?.status).toBe("signedOut");
+    signIn = githubSignIn(id);
+    await vi.advanceTimersByTimeAsync(10000);
+    await signIn;
+    expect(await github(id)).toMatchObject({ status: "signedIn", login: "octocat", commitsAs: { name: "The Octocat" } });
+    await githubDone(id);
+    expect((await github(id))?.commitsAs).toBeNull();
+    await githubLater(id);
+    expect((await github(id))?.later).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("preview: signing out drops the next steps, as the app does", async () => {

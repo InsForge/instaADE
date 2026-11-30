@@ -49,6 +49,7 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 - Pause, resume, resize and set auto sleep
 - Copy the SSH command or open it in a terminal
 - Sign in to Claude Code or Codex on the sandbox
+- Sign in to GitHub on the sandbox, so git can clone and push your private repos
 - Starts at login, and updates itself from **Update** in Settings
 
 ## Supported ADEs

@@ -171,6 +171,31 @@
       "seen": null
     }
   ],
+  "github": [
+    {
+      "sandboxId": "b",
+      "status": "signedIn",
+      "login": "octocat",
+      "code": null,
+      "url": null,
+      "copied": false,
+      "commitsAs": {
+        "name": "The Octocat",
+        "email": "583231+octocat@users.noreply.github.com"
+      },
+      "later": false
+    },
+    {
+      "sandboxId": "d",
+      "status": "signing",
+      "login": null,
+      "code": "ABCD-1234",
+      "url": "https://github.com/login/device",
+      "copied": true,
+      "commitsAs": null,
+      "later": true
+    }
+  ],
   "progress": {
     "kind": "create",
     "step": "installing",
