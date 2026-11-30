@@ -171,16 +171,26 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent) -> bool {
 /// file as it is (exit 1, the reason on one line of stderr) when it is not a JSON object in
 /// UTF-8, or when a number in it would come back with another value: a double holds it only
 /// rounded (`0.1234567890123456789`, `9007199254740993`, `5e-400`) or not at all (`1e400`). Only
-/// the spelling of a number may change (`1e-7` to `1e-07`, `100.0` to `100`). It writes a new
-/// file next to the old one and renames it over, with the old one's mode. A link is followed to
-/// its end, also to a target that does not exist yet, so a link stays a link. python3 runs it,
-/// else node, and both give the same values, but for the order of keys that look like
-/// integers, which node, like Claude Code, puts first.
+/// the spelling of a number may change (`1e-7` to `1e-07`, `100.0` to `100`).
+///
+/// Claude Code saves this file holding a lock, the directory `~/.claude.json.lock` (its
+/// proper-lockfile, stale once its mtime is 10 s old), and reads the file again under it. The
+/// merge holds the same lock, so neither loses the other's change. It waits up to 2 s for the
+/// lock, removes a stale one as Claude Code does, and else leaves the file as it is. A writer
+/// that takes no lock is caught too: right before the rename the file must still have the bytes
+/// the merge read, else it reads and merges again, three times at most.
+///
+/// It writes a new file next to the old one and renames it over, with the old one's mode. A
+/// link is followed to its end, also to a target that does not exist yet, so a link stays a
+/// link. python3 runs it, else node, and both give the same values, but for the order of keys
+/// that look like integers, which node, like Claude Code, puts first.
 const ONBOARDING_COMMAND: &str = r#"if command -v python3 >/dev/null 2>&1; then
 python3 - <<'__ONBOARDING_EOF__'
-import json, math, os, stat, sys, tempfile
+import contextlib, json, math, os, stat, sys, tempfile, time
 from decimal import Decimal
-path = os.path.realpath(os.path.expanduser("~/.claude.json"))
+name = os.path.expanduser("~/.claude.json")
+path = os.path.realpath(name)
+lock = name + ".lock"
 class Changed(ValueError):
     pass
 # Every number must keep its value through a double, as node and Claude Code read it.
@@ -193,102 +203,199 @@ def kept(parse):
     return check
 def refuse(text):
     raise ValueError(text)
+def leave(why):
+    sys.exit(f"{path}{why}: left as it is")
+def reason(e):
+    return e.strerror if isinstance(e, OSError) else e
+# The bytes and the mode of the file, or None when there is none.
+def read():
+    try:
+        with open(path, "rb") as f:
+            return f.read(), stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+    except FileNotFoundError:
+        return None, 0o600
+def merge():
+    for attempt in range(3):
+        try:
+            before, mode = read()
+        except OSError as e:
+            leave(f": {reason(e)}")
+        config = {}
+        if before is not None:
+            try:
+                config = json.loads(before.decode("utf-8"), parse_int=kept(int),
+                                    parse_float=kept(float), parse_constant=refuse)
+            except Changed as e:
+                leave(f": the number {e} would change")
+            except ValueError:
+                config = None
+            if not isinstance(config, dict):
+                leave(" is not a JSON object")
+            if config.get("hasCompletedOnboarding") is True:
+                return
+        config["hasCompletedOnboarding"] = True
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".claude.json.", dir=os.path.dirname(path))
+            # A lone surrogate stays a \u escape, as node writes it.
+            with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as f:
+                json.dump(config, f, indent=2, ensure_ascii=False)
+            os.chmod(tmp, mode)
+            if read()[0] == before:
+                os.replace(tmp, path)
+                tmp = None
+                return
+        except Exception as e:
+            leave(f": {reason(e)}")
+        finally:
+            if tmp is not None:
+                os.unlink(tmp)
+    leave(" kept changing while it was merged")
+def acquire():
+    for attempt in range(20):
+        try:
+            os.mkdir(lock)
+            return
+        except FileExistsError:
+            pass
+        except OSError as e:
+            leave(f": {lock}: {reason(e)}")
+        try:
+            if time.time() - os.stat(lock).st_mtime > 10:
+                os.rmdir(lock)
+                continue
+        except OSError:
+            continue
+        time.sleep(0.1)
+    leave(f": {lock} is held by another process")
+acquire()
 try:
-    with open(path, encoding="utf-8") as f:
-        config = json.load(f, parse_int=kept(int), parse_float=kept(float),
-                           parse_constant=refuse)
-    mode = stat.S_IMODE(os.stat(path).st_mode)
-except FileNotFoundError:
-    config, mode = {}, 0o600
-except Changed as e:
-    sys.exit(f"{path}: the number {e} would change: left as it is")
-except ValueError:
-    config = None
-except OSError as e:
-    sys.exit(f"{path}: {e.strerror}: left as it is")
-if not isinstance(config, dict):
-    sys.exit(path + " is not a JSON object: left as it is")
-if config.get("hasCompletedOnboarding") is True:
-    sys.exit(0)
-config["hasCompletedOnboarding"] = True
-tmp = None
-try:
-    fd, tmp = tempfile.mkstemp(prefix=".claude.json.", dir=os.path.dirname(path))
-    # A lone surrogate stays a \u escape, as node writes it.
-    with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
-except BaseException as e:
-    if tmp:
-        os.unlink(tmp)
-    sys.exit(f"{path}: {e.strerror if isinstance(e, OSError) else e}: left as it is")
+    merge()
+finally:
+    with contextlib.suppress(OSError):
+        os.rmdir(lock)
 __ONBOARDING_EOF__
 elif command -v node >/dev/null 2>&1; then
 node - <<'__ONBOARDING_EOF__'
 const fs = require("fs");
 const path = require("path");
+const name = path.join(require("os").homedir(), ".claude.json");
+const lock = `${name}.lock`;
 // Like python's realpath: the links to their end, also to a target that does not exist yet.
-let file = path.join(require("os").homedir(), ".claude.json");
+let file = name;
 for (let hops = 0; hops < 40; hops++) {
   let target;
   try { target = fs.readlinkSync(file); } catch (e) { break; }
   file = path.resolve(fs.realpathSync(path.dirname(file)), target);
 }
 try { file = path.join(fs.realpathSync(path.dirname(file)), path.basename(file)); } catch (e) {}
+let held = false;
+process.on("exit", () => {
+  if (held) try { fs.rmdirSync(lock); } catch (e) {}
+});
 const leave = (why) => {
   console.error(`${file}${why}: left as it is`);
   process.exit(1);
 };
-let config = {};
-let mode = 0o600;
-let bytes = null;
-try {
-  bytes = fs.readFileSync(file);
-} catch (e) {
-  if (e.code !== "ENOENT") leave(`: ${e.message}`);
-}
-if (bytes !== null) {
-  let text = "";
+// The bytes and the mode of the file, or null when there is none.
+const read = () => {
+  let fd;
   try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    config = JSON.parse(text);
+    fd = fs.openSync(file, "r");
   } catch (e) {
-    config = null;
+    if (e.code === "ENOENT") return [null, 0o600];
+    throw e;
   }
-  if (config === null || typeof config !== "object" || Array.isArray(config)) {
-    leave(" is not a JSON object");
+  try {
+    return [fs.readFileSync(fd), fs.fstatSync(fd).mode & 0o7777];
+  } finally {
+    fs.closeSync(fd);
   }
-  // A number is written back as String(Number(text)): it must have the value it has in the
-  // file. The value of a decimal: its sign, its digits without zeros at either end, and the
-  // exponent of the last digit.
-  const value = (s) => {
-    const [, sign, whole, frac = "", exp = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(s);
-    const lead = (whole + frac).replace(/^0+/, "");
-    const digits = lead.replace(/0+$/, "");
-    if (digits === "") return "0";
-    return `${sign}${digits}e${Number(exp) - frac.length + lead.length - digits.length}`;
-  };
-  for (const [token] of text.matchAll(/"(?:[^"\\]|\\[\s\S])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
-    if (token[0] === '"') continue;
-    const n = Number(token);
-    if (!Number.isFinite(n) || value(token) !== value(String(n))) {
-      leave(`: the number ${token} would change`);
+};
+// The value of a decimal: its sign, its digits without zeros at either end, and the exponent
+// of the last digit.
+const value = (s) => {
+  const [, sign, whole, frac = "", exp = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(s);
+  const lead = (whole + frac).replace(/^0+/, "");
+  const digits = lead.replace(/0+$/, "");
+  if (digits === "") return "0";
+  return `${sign}${digits}e${Number(exp) - frac.length + lead.length - digits.length}`;
+};
+const merge = () => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let before;
+    let mode;
+    try {
+      [before, mode] = read();
+    } catch (e) {
+      leave(`: ${e.message}`);
     }
+    let config = {};
+    if (before !== null) {
+      let text = "";
+      try {
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(before);
+        config = JSON.parse(text);
+      } catch (e) {
+        config = null;
+      }
+      if (config === null || typeof config !== "object" || Array.isArray(config)) {
+        leave(" is not a JSON object");
+      }
+      // A number is written back as String(Number(text)): it must have the value it has in
+      // the file.
+      for (const [token] of text.matchAll(/"(?:[^"\\]|\\[\s\S])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+        if (token[0] === '"') continue;
+        const n = Number(token);
+        if (!Number.isFinite(n) || value(token) !== value(String(n))) {
+          leave(`: the number ${token} would change`);
+        }
+      }
+      if (config.hasCompletedOnboarding === true) return;
+    }
+    config.hasCompletedOnboarding = true;
+    const tmp = path.join(path.dirname(file), `.claude.json.${process.pid}.${Date.now()}`);
+    let failed = null;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600, flag: "wx" });
+      fs.chmodSync(tmp, mode);
+      const [now] = read();
+      if (before === null ? now === null : now !== null && before.equals(now)) {
+        fs.renameSync(tmp, file);
+        return;
+      }
+    } catch (e) {
+      failed = e;
+    }
+    try { fs.unlinkSync(tmp); } catch (e) {}
+    if (failed !== null) leave(`: ${failed.message}`);
   }
-  if (config.hasCompletedOnboarding === true) process.exit(0);
-  mode = fs.statSync(file).mode & 0o7777;
-}
-config.hasCompletedOnboarding = true;
-const tmp = path.join(path.dirname(file), `.claude.json.${process.pid}.${Date.now()}`);
-try {
-  fs.writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600, flag: "wx" });
-  fs.chmodSync(tmp, mode);
-  fs.renameSync(tmp, file);
-} catch (e) {
-  try { fs.unlinkSync(tmp); } catch (e2) {}
-  leave(`: ${e.message}`);
-}
+  leave(" kept changing while it was merged");
+};
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const acquire = () => {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      fs.mkdirSync(lock);
+      held = true;
+      return;
+    } catch (e) {
+      if (e.code !== "EEXIST") leave(`: ${lock}: ${e.message}`);
+    }
+    try {
+      if (Date.now() - fs.statSync(lock).mtimeMs > 10000) {
+        fs.rmdirSync(lock);
+        continue;
+      }
+    } catch (e) {
+      continue;
+    }
+    pause(100);
+  }
+  leave(`: ${lock} is held by another process`);
+};
+acquire();
+merge();
 __ONBOARDING_EOF__
 else
   echo "Neither python3 nor node is on the sandbox: ~/.claude.json was not changed" >&2
@@ -940,7 +1047,7 @@ mod tests {
     }
 
     /// Runs `cmd` with `sh` as a user whose home is `home`, with only `tools` on PATH (found on
-    /// this computer; false when one is missing) and a `claude` that exits `claude`.
+    /// this computer; None when one is missing) and a `claude` that exits `claude`.
     #[cfg(unix)]
     fn run_as_sandbox(
         cmd: &str,
@@ -948,6 +1055,17 @@ mod tests {
         tools: &[&str],
         claude: i32,
     ) -> Option<std::process::Output> {
+        Some(sandbox_command(cmd, home, tools, claude)?.output().unwrap())
+    }
+
+    /// The command `run_as_sandbox` runs, not started.
+    #[cfg(unix)]
+    fn sandbox_command(
+        cmd: &str,
+        home: &std::path::Path,
+        tools: &[&str],
+        claude: i32,
+    ) -> Option<std::process::Command> {
         use std::os::unix::fs::PermissionsExt;
         let bin = home.join(".bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -960,15 +1078,192 @@ mod tests {
         let stub = bin.join("claude");
         std::fs::write(&stub, format!("#!/bin/sh\nexit {claude}\n")).unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Some(
-            std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(cmd)
-                .env("PATH", &bin)
-                .env("HOME", home)
-                .output()
-                .unwrap(),
-        )
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(cmd)
+            .env("PATH", &bin)
+            .env("HOME", home)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        Some(command)
+    }
+
+    /// Puts `tool` on the sandbox's PATH in `home` (`sandbox_command`) as a wrapper that loads
+    /// `hook` before the script: a writer that changes `~/.claude.json` while the merge runs,
+    /// without taking Claude Code's lock. It changes the file at the merge's first `races`
+    /// writes of its new file, which come after the merge read the file and before it renames.
+    #[cfg(unix)]
+    fn with_racing_writer(home: &std::path::Path, tool: &str, races: u32) -> Option<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let real = std::fs::canonicalize(which::which(tool).ok()?).unwrap();
+        let hooks = home.join(".hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let wrapper = if tool == "python3" {
+            std::fs::write(
+                hooks.join("sitecustomize.py"),
+                format!(
+                    r#"import json, os, tempfile
+_mkstemp = tempfile.mkstemp
+_races = [0]
+def mkstemp(*args, **kwargs):
+    if _races[0] < {races}:
+        _races[0] += 1
+        target = os.path.join(os.environ["HOME"], ".claude.json")
+        config = json.load(open(target))
+        config["numStartups"] = config.get("numStartups", 0) + 1
+        open(target, "w").write(json.dumps(config))
+    return _mkstemp(*args, **kwargs)
+tempfile.mkstemp = mkstemp
+"#
+                ),
+            )
+            .unwrap();
+            format!(
+                "#!/bin/sh\nPYTHONPATH={} exec {} \"$@\"\n",
+                hooks.display(),
+                real.display()
+            )
+        } else {
+            std::fs::write(
+                hooks.join("race.js"),
+                format!(
+                    r#"const fs = require("fs");
+const write = fs.writeFileSync;
+let races = 0;
+fs.writeFileSync = (file, ...rest) => {{
+  if (String(file).includes(".claude.json.") && races < {races}) {{
+    races += 1;
+    const target = require("path").join(process.env.HOME, ".claude.json");
+    const config = JSON.parse(fs.readFileSync(target, "utf8"));
+    config.numStartups = (config.numStartups || 0) + 1;
+    write(target, JSON.stringify(config));
+  }}
+  return write(file, ...rest);
+}};
+"#
+                ),
+            )
+            .unwrap();
+            format!(
+                "#!/bin/sh\nexec {} --require {} \"$@\"\n",
+                real.display(),
+                hooks.join("race.js").display()
+            )
+        };
+        let bin = home.join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let _ = std::fs::remove_file(bin.join(tool));
+        std::fs::write(bin.join(tool), wrapper).unwrap();
+        std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(())
+    }
+
+    /// A writer that takes no lock changes the file after the merge read it: the merge reads
+    /// and merges again, so the writer's change stays. One that keeps changing it leaves the
+    /// file as the writer left it.
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_keeps_a_change_made_while_it_merged_on_both_paths() {
+        for tool in ["python3", "node"] {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
+            if with_racing_writer(home.path(), tool, 1).is_none() {
+                eprintln!("{tool} not found: skipped");
+                continue;
+            }
+            // The wrapper is on PATH already: no tool to link.
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[], 0).unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert_eq!(
+                read_json(&file),
+                serde_json::json!({"theme": "dark", "numStartups": 1,
+                    "hasCompletedOnboarding": true}),
+                "{tool}"
+            );
+            assert!(!home.path().join(".claude.json.lock").exists(), "{tool}");
+
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
+            with_racing_writer(home.path(), tool, u32::MAX).unwrap();
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[], 0).unwrap();
+            assert_left(&out, "kept changing while it was merged", tool);
+            assert_eq!(
+                read_json(&file),
+                serde_json::json!({"theme": "dark", "numStartups": 3}),
+                "{tool}: the writer's last change"
+            );
+            let left: Vec<_> = std::fs::read_dir(home.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.starts_with(".claude.json."))
+                .collect();
+            assert!(left.is_empty(), "{tool}: {left:?}");
+        }
+    }
+
+    /// Claude Code's own lock: the merge waits while Claude Code holds it, then merges into
+    /// what Claude Code wrote. It removes a stale lock, as Claude Code does, and gives up on one
+    /// held too long, leaving the file and the lock as they are.
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_holds_claude_codes_lock_on_both_paths() {
+        use std::time::{Duration, SystemTime};
+        for tool in ["python3", "node"] {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            let lock = home.path().join(".claude.json.lock");
+            std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
+            std::fs::create_dir(&lock).unwrap();
+            let Some(mut command) = sandbox_command(ONBOARDING_COMMAND, home.path(), &[tool], 0)
+            else {
+                eprintln!("{tool} not found: skipped");
+                continue;
+            };
+            let mut child = command.spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(child.try_wait().unwrap().is_none(), "{tool}: it waits");
+            assert_eq!(read_json(&file), serde_json::json!({"theme": "dark"}));
+            // Claude Code saves, then lets go of the lock.
+            std::fs::write(&file, r#"{"theme": "dark", "numStartups": 2}"#).unwrap();
+            std::fs::remove_dir(&lock).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert_eq!(
+                read_json(&file),
+                serde_json::json!({"theme": "dark", "numStartups": 2,
+                    "hasCompletedOnboarding": true}),
+                "{tool}"
+            );
+            assert!(!lock.exists(), "{tool}: the merge let go of the lock");
+
+            // A lock 20 s old is stale: removed, and the merge runs.
+            std::fs::write(&file, "{}").unwrap();
+            std::fs::create_dir(&lock).unwrap();
+            let old = SystemTime::now() - Duration::from_secs(20);
+            std::fs::File::open(&lock)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert_eq!(
+                read_json(&file),
+                serde_json::json!({"hasCompletedOnboarding": true}),
+                "{tool}"
+            );
+            assert!(!lock.exists(), "{tool}");
+
+            // Held for longer than the merge waits: nothing changes.
+            std::fs::write(&file, "{}").unwrap();
+            std::fs::create_dir(&lock).unwrap();
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
+            assert_left(&out, "is held by another process", tool);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}", "{tool}");
+            assert!(lock.is_dir(), "{tool}: the lock it did not take stays");
+        }
     }
 
     #[cfg(unix)]

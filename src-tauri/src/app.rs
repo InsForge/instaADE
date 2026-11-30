@@ -2064,7 +2064,10 @@ impl Core {
     /// sandbox signed in by an older release, or with `claude auth login`, also stops asking
     /// for a login at the first `claude` in a terminal. Once per sandbox while the app runs: one
     /// where Claude Code is not signed in, or where it failed, is tried again at the next Open.
-    /// Open never waits for it, and a failure is only logged.
+    /// Open never waits for it, and a failure is only logged. It runs also while `claude` runs
+    /// there: the merge holds the lock Claude Code saves the file under, and Claude Code reads
+    /// the file again under it, so neither loses the other's change. Waiting for no `claude` to
+    /// run would put it off for good on a sandbox whose agents always run.
     fn finish_claude_onboarding(self: &Arc<Self>, ade: Ade, id: &str, account: u64) {
         if !ade.agents_in_terminal() {
             return;
