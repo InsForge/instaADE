@@ -61,7 +61,7 @@ test("preview shows every ADE: all six in the switcher, Orca, Paradev, Paseo and
   expect(design.getByRole("img", { name: "Herdr" })).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
   const names = screen.getAllByRole("menuitemradio").map((item) => item.querySelector(".strong")?.textContent);
-  expect(names).toEqual(["InstaBox", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr"]);
+  expect(names).toEqual(["No ADE", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr"]);
 });
 
 test("preview: Connect in Orca mode marks the sandbox, and its row says how to connect it until Done", async () => {
@@ -112,4 +112,42 @@ test("preview: signing out drops the next steps, as the app does", async () => {
   await signOut();
   await signIn("github");
   expect((await getState()).nextSteps).toEqual([]);
+});
+
+test("preview: ?firstRun= shows each first-run screen, again at each load", async () => {
+  const load = async (firstRun: string) => {
+    cleanup();
+    vi.resetModules();
+    window.history.replaceState(null, "", `/?firstRun=${firstRun}`);
+    render(<App />);
+  };
+  const tip = () => screen.queryByRole("note", { name: "Tip" });
+  try {
+    await load("picker");
+    await userEvent.click(await screen.findByRole("radio", { name: /^Orca/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Continue with Orca" }));
+    expect(screen.getByText("It opens in Orca as soon as it is ready.")).toBeTruthy();
+    expect(tip()).toBeTruthy();
+    // A new load asks again, with No ADE picked.
+    await load("picker");
+    expect((await screen.findByRole("radio", { checked: true })).textContent).toBe("No ADE" + "Sandboxes only, with SSH");
+
+    await load("empty");
+    expect(await screen.findByText("It opens in Orca as soon as it is ready.")).toBeTruthy();
+    expect(tip()).toBeTruthy();
+    await load("empty-no-ade");
+    expect(await screen.findByRole("heading", { name: "Create your first sandbox" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "ADE: No ADE. Switch ADE" })).toBeTruthy();
+    expect(screen.queryByText(/It opens in/)).toBeNull();
+
+    // The sample list, with the tip again after it was dismissed.
+    await load("tip");
+    await screen.findByText("dev-workspace");
+    await userEvent.click(within(tip()!).getByRole("button", { name: "Got it" }));
+    await load("tip");
+    await screen.findByText("dev-workspace");
+    expect(tip()).toBeTruthy();
+  } finally {
+    window.history.replaceState(null, "", "/");
+  }
 });

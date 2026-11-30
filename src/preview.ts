@@ -1,14 +1,47 @@
 import fixture from "./fixtures/state.json";
+import type { Mode } from "./ades";
+import { modeKey, tipKey } from "./mode";
 import type { AdeId, AdeView, AppState, NextStepView, SandboxView } from "./types";
+
+const query = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+
+/**
+ * `?firstRun=` shows a first-run screen, again at each refresh: `picker` (a new user, asked
+ * where they code), `empty` (no sandboxes yet, in Orca, with the tip), `empty-no-ade` (the
+ * same in No ADE) or `tip` (the sample list with the tip). A new user has T3 Code and Orca on
+ * this computer, as in the design.
+ */
+const FIRST_RUN: Record<string, Mode | null> = { picker: null, empty: "orca", "empty-no-ade": "instabox" };
+const firstRun = query?.get("firstRun") ?? null;
+const newUser = firstRun !== null && firstRun in FIRST_RUN;
+const login = newUser ? "preview-new-user" : "preview";
+if (firstRun !== null) {
+  try {
+    localStorage.removeItem(tipKey(login));
+    const pick = FIRST_RUN[firstRun];
+    if (pick) localStorage.setItem(modeKey(login), pick);
+    else if (newUser) localStorage.removeItem(modeKey(login));
+  } catch {
+    // Storage is off: the app asks and tips anyway.
+  }
+}
+
+/** Every ADE a Mac can have. The shared fixture has no Paradev, Paseo or Herdr. */
+const ADES = [
+  ...fixture.ades,
+  { id: "paradev", name: "Paradev", shortName: "Paradev", version: "2.0.11", downloadUrl: "https://github.com/paradevai/paradev/releases/latest" },
+  { id: "paseo", name: "Paseo", shortName: "Paseo", version: "0.17.4", downloadUrl: "https://github.com/getpaseo/paseo/releases/latest" },
+  { id: "herdr", name: "Herdr", shortName: "Herdr", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse" },
+] as AdeView[];
 
 // In-memory sample data only. This module never calls the native or cloud APIs.
 let state: AppState = {
   ...(structuredClone(fixture) as AppState),
-  login: "preview",
+  login,
   progress: null,
   oldApp: null,
   // `?guide=t3-switch` shows the T3 switch guide for dev-workspace.
-  t3Switch: typeof window !== "undefined" && new URLSearchParams(window.location.search).get("guide") === "t3-switch"
+  t3Switch: query?.get("guide") === "t3-switch"
     ? { ...fixture.t3Switch, id: fixture.sandboxes[0].id, name: "dev-workspace" }
     : null,
   nextSteps: [],
@@ -16,14 +49,8 @@ let state: AppState = {
   // Like a dev build: Settings shows the version and says updates are only for released builds.
   update: { current: fixture.update.current, enabled: false, step: "idle", version: null, percent: null, error: null },
   startAtLogin: false,
-  // Every ADE a Mac can have. The shared fixture has no Paradev, Paseo or Herdr.
-  ades: [
-    ...fixture.ades,
-    { id: "paradev", name: "Paradev", shortName: "Paradev", version: "2.0.11", downloadUrl: "https://github.com/paradevai/paradev/releases/latest" },
-    { id: "paseo", name: "Paseo", shortName: "Paseo", version: "0.17.4", downloadUrl: "https://github.com/getpaseo/paseo/releases/latest" },
-    { id: "herdr", name: "Herdr", shortName: "Herdr", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse" },
-  ] as AdeView[],
-  sandboxes: [
+  ades: newUser ? ADES.map((a) => (a.id === "t3" || a.id === "orca" ? a : { ...a, version: null })) : ADES,
+  sandboxes: (newUser ? [] : [
     ...fixture.sandboxes.slice(0, 3).map((s, i) => ({
       ...s,
       name: ["dev-workspace", "website", "experiment"][i],
@@ -38,7 +65,7 @@ let state: AppState = {
       ...machine,
       t3Version: machine.connected ? fixture.t3 : null,
     })),
-  ] as SandboxView[],
+  ]) as SandboxView[],
 };
 const listeners = new Set<(s: AppState) => void>();
 
