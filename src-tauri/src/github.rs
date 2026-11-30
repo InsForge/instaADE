@@ -41,14 +41,41 @@ fn status_command() -> String {
     )
 }
 
+/// Where a login keeps its files on the sandbox: `/tmp/instaade-gh.` and the ten letters and
+/// digits `mktemp` makes up (GNU's and BSD's both use only those). The sandbox prints the dir
+/// back, and cleanup kills a process group and removes the dir by it, so only a path of exactly
+/// this shape is ever used.
+const DIR_PREFIX: &str = "/tmp/instaade-gh.";
+const DIR_RANDOM: usize = 10;
+
+/// A login's temp dir, of exactly the shape `start_command` asks `mktemp` for. Nothing else
+/// reaches a command, so it holds nothing a shell reads in single quotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoginDir(String);
+
+impl LoginDir {
+    /// `/tmp/instaade-gh.` and `DIR_RANDOM` ASCII letters and digits, and nothing else: no
+    /// other parent, no `..`, no further component, no trailing slash, no space or quote.
+    fn parse(dir: &str) -> Option<LoginDir> {
+        let random = dir.strip_prefix(DIR_PREFIX)?;
+        (random.len() == DIR_RANDOM && random.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .then(|| LoginDir(dir.to_string()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Starts the login detached and prints its temp dir as the last line. `setsid -f` keeps the
 /// login alive after the exec returns, in a session and process group of its own, whose id the
 /// shell around gh writes to `$d/pid`. gh's output goes to `$d/log`, and its exit code to
 /// `$d/exit` once it ends.
 fn start_command() -> String {
+    let template = format!("{DIR_PREFIX}{}", "X".repeat(DIR_RANDOM));
     format!(
         "command -v gh >/dev/null 2>&1 || exit {NO_GH}\n\
-         d=$(mktemp -d) || exit 1\n\
+         d=$(mktemp -d {template}) || exit 1\n\
          GH_PROMPT_DISABLED=1 GH_BROWSER=true NO_COLOR=1 GH_NO_UPDATE_NOTIFIER=1 \
          setsid -f nohup sh -c 'echo $$ >\"$1/pid\"; {LOGIN} </dev/null >\"$1/log\" 2>&1; \
          echo $? >\"$1/exit\"' sh \"$d\" >/dev/null 2>&1\n\
@@ -57,21 +84,26 @@ fn start_command() -> String {
 }
 
 /// Prints gh's exit code on the first line (empty while it runs), then its output.
-fn poll_command(dir: &str) -> String {
+fn poll_command(dir: &LoginDir) -> String {
+    let dir = dir.as_str();
     format!("printf '%s\\n' \"$(cat '{dir}/exit' 2>/dev/null)\"; cat '{dir}/log' 2>/dev/null")
 }
 
 /// Best effort: when gh may still run, stops the process group this login started in (its id
 /// is in `$d/pid`), so a `gh auth login` the user runs on the sandbox stays. Then drops the
-/// temp dir. An id that is missing, not a number, 0 or 1 stops nothing.
-fn stop_command(dir: &str, running: bool) -> String {
-    let rm = format!("rm -rf '{dir}'");
-    if !running {
-        return rm;
-    }
+/// temp dir. Both happen only when the dir is a real dir of this user, not a link: the path
+/// has the right shape (`LoginDir`), but what is there is the sandbox's. An id that is missing,
+/// not a number, 0 or 1, or a `pid` that is a link, stops nothing.
+fn stop_command(dir: &LoginDir, running: bool) -> String {
+    let stop = if running {
+        "p=$(cat \"$d/pid\" 2>/dev/null); [ -L \"$d/pid\" ] && p=; \
+         case \"$p\" in ''|*[!0-9]*|0|1) ;; *) kill -s TERM -- \"-$p\" 2>/dev/null ;; esac; "
+    } else {
+        ""
+    };
     format!(
-        "p=$(cat '{dir}/pid' 2>/dev/null); \
-         case \"$p\" in ''|*[!0-9]*|0|1) ;; *) kill -s TERM -- \"-$p\" 2>/dev/null ;; esac; {rm}"
+        "d='{}'; if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ]; then {stop}rm -rf \"$d\"; fi",
+        dir.as_str()
     )
 }
 
@@ -277,17 +309,17 @@ where
     if out.exit_code == NO_GH {
         bail!("GitHub CLI is not installed on the sandbox");
     }
-    let dir = out
-        .stdout
-        .lines()
-        .last()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    // The dir goes back into commands in single quotes.
-    if out.exit_code != 0 || !is_temp_dir(&dir) {
+    if out.exit_code != 0 {
         bail!("The GitHub login did not start on the sandbox");
     }
+    // The dir goes back into commands, and cleanup kills and removes by it: any other path is
+    // never used, not even in this message, as it may hold anything.
+    let Some(dir) = LoginDir::parse(out.stdout.lines().last().unwrap_or_default()) else {
+        bail!(
+            "The GitHub login did not start in InstaADE's own folder on the sandbox, so InstaADE \
+             stopped and removed nothing there"
+        );
+    };
     let mut login = Login { dir, ended: false };
     let result = login
         .finish(client, id, show, &mut cancel, gate, timing)
@@ -296,17 +328,9 @@ where
     result
 }
 
-/// A path `mktemp -d` prints, with nothing a shell would read.
-fn is_temp_dir(dir: &str) -> bool {
-    dir.starts_with('/')
-        && dir
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
-}
-
 /// A login started on the sandbox. `ended`: gh is known to have exited.
 struct Login {
-    dir: String,
+    dir: LoginDir,
     ended: bool,
 }
 
@@ -421,6 +445,12 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+    /// A dir of the login's own shape, as a sandbox prints it.
+    const DIR: &str = "/tmp/instaade-gh.AbCdEf1234";
+
+    fn dir() -> LoginDir {
+        LoginDir::parse(DIR).unwrap()
+    }
     /// What gh 2.102.0 printed on a sandbox with no terminal and no clipboard, with another
     /// code.
     const GH_OUTPUT: &str = "\n! Failed to copy one-time code to clipboard\n  No clipboard utilities available. Please install xsel, xclip, wl-clipboard or Termux:API add-on for termux-clipboard-get/set.\n! First copy your one-time code: ABCD-1234\nOpen this URL to continue in your web browser: https://github.com/login/device\n";
@@ -499,20 +529,45 @@ mod tests {
         ));
         assert!(start.contains("GH_PROMPT_DISABLED=1 GH_BROWSER=true"));
         assert!(start.contains("setsid -f nohup"));
+        assert!(start.contains("d=$(mktemp -d /tmp/instaade-gh.XXXXXXXXXX) || exit 1\n"));
         assert!(start.trim_end().ends_with("echo \"$d\""));
-        assert_eq!(stop_command("/tmp/tmp.abc", true), STOP_RUNNING);
-        assert_eq!(stop_command("/tmp/tmp.abc", false), STOP_ENDED);
+        assert_eq!(stop_command(&dir(), true), STOP_RUNNING);
+        assert_eq!(stop_command(&dir(), false), STOP_ENDED);
         assert!(status_command().contains("gh auth status --hostname github.com"));
     }
 
+    /// Paths a changed sandbox or a bad answer could print, none of them the login's own.
+    const NOT_OURS: [&str; 16] = [
+        "",
+        "/home/dev/project",
+        "/tmp/../home/dev/project",
+        "/tmp/instaade-gh.x/../..",
+        "/tmp/instaade-gh.AbCdEf1234/extra",
+        "/tmp/instaade-gh.AbCdEf1234/",
+        "/tmp/instaade-gh.AbCdEf1234/..",
+        "/tmp/instaade-gh.AbCdEf123",
+        "/tmp/instaade-gh.AbCdEf12345",
+        "/tmp/instaade-gh.AbCd..1234",
+        "/tmp/instaade-gh.AbCdEf123\n",
+        "/tmp/instaade-gh.AbCd'f1234",
+        "/tmp/instaade-gh.AbCd\"f1234",
+        "/data/tmp/instaade-gh.AbCdEf1234",
+        "tmp/instaade-gh.AbCdEf1234",
+        "/tmp/tmp.Wwc3DOhC78",
+    ];
+
     #[test]
-    fn a_dir_with_anything_a_shell_reads_is_refused() {
-        assert!(is_temp_dir("/tmp/tmp.Wwc3DOhC78"));
-        assert!(is_temp_dir("/var/folders/_8/x-y/T/tmp.a1"));
-        assert!(!is_temp_dir("tmp/x"));
-        assert!(!is_temp_dir("/tmp/x'; rm -rf ~"));
-        assert!(!is_temp_dir("/tmp/$(id)"));
-        assert!(!is_temp_dir(""));
+    fn only_a_dir_of_the_login_s_own_shape_is_taken() {
+        assert_eq!(
+            LoginDir::parse(DIR).map(|d| d.as_str().to_string()),
+            Some(DIR.to_string())
+        );
+        // What GNU mktemp 9.7 made on a sandbox, and BSD mktemp on macOS.
+        assert!(LoginDir::parse("/tmp/instaade-gh.CzHCLpQMmE").is_some());
+        assert!(LoginDir::parse("/tmp/instaade-gh.EPMTWEUX28").is_some());
+        for path in NOT_OURS {
+            assert_eq!(LoginDir::parse(path), None, "{path:?}");
+        }
     }
 
     // ---- the real shell snippets, with stub commands first on PATH ----
@@ -631,8 +686,9 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8(out.stdout).unwrap();
-        let dir = stdout.lines().last().unwrap().trim().to_string();
-        assert!(is_temp_dir(&dir), "{dir}");
+        let dir = stdout.lines().last().unwrap().to_string();
+        // mktemp made it where the login asked, in the shape cleanup takes.
+        assert!(LoginDir::parse(&dir).is_some(), "{dir}");
         let dir = std::path::PathBuf::from(dir);
         // The login runs detached, so wait briefly for it to end.
         let mut exit = String::new();
@@ -710,7 +766,8 @@ mod tests {
         let out = stubs.run(&start_command(), home.path());
         assert!(out.status.success());
         let stdout = String::from_utf8(out.stdout).unwrap();
-        let dir = stdout.lines().last().unwrap().trim().to_string();
+        let login = LoginDir::parse(stdout.lines().last().unwrap()).unwrap();
+        let dir = login.as_str().to_string();
         let read = |p: std::path::PathBuf| {
             for _ in 0..100 {
                 let s = std::fs::read_to_string(&p).unwrap_or_default();
@@ -725,7 +782,7 @@ mod tests {
         let gh = read(home.path().join("flow-gh"));
         assert!(runs(&group) && runs(&gh));
         let out = stubs.run(
-            &format!("{}; echo stopped", stop_command(&dir, true)),
+            &format!("{}; echo stopped", stop_command(&login, true)),
             home.path(),
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout), "stopped\n");
@@ -764,10 +821,11 @@ mod tests {
         );
         let stub = stubs.0.path().join("kill");
         let asked = |pid: &str| {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = login_dir();
             std::fs::write(dir.path().join("pid"), pid).unwrap();
-            let cmd = stop_command(&dir.path().display().to_string(), true)
-                .replace("kill -s", &format!("'{}' -s", stub.display()));
+            let login = LoginDir::parse(&dir.path().display().to_string()).unwrap();
+            let cmd =
+                stop_command(&login, true).replace("kill -s", &format!("'{}' -s", stub.display()));
             let _ = std::fs::remove_file(&log);
             stubs.run(&cmd, home.path());
             assert!(!dir.path().exists());
@@ -777,6 +835,60 @@ mod tests {
         for pid in ["", "abc", "12 34", "0", "1", "-5"] {
             assert_eq!(asked(pid), "", "{pid:?}");
         }
+    }
+
+    /// A real dir of the login's shape in /tmp, which the test removes when it is done.
+    #[cfg(unix)]
+    fn login_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("instaade-gh.")
+            .rand_bytes(DIR_RANDOM)
+            .tempdir_in("/tmp")
+            .unwrap()
+    }
+
+    /// The name is right but what is there is a link to somewhere else: the stop reads no
+    /// `pid` there, kills nothing and removes nothing. A `pid` that is a link counts for
+    /// nothing either.
+    #[cfg(unix)]
+    #[test]
+    fn the_stop_command_leaves_a_link_and_what_it_points_to() {
+        let home = tempfile::tempdir().unwrap();
+        let stubs = Stubs::new();
+        let log = home.path().join("kill");
+        stubs.write(
+            "kill",
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+        );
+        let with_stub = |cmd: String| {
+            cmd.replace(
+                "kill -s",
+                &format!("'{}' -s", stubs.0.path().join("kill").display()),
+            )
+        };
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("pid"), "4242").unwrap();
+        std::fs::write(elsewhere.path().join("keep"), "data").unwrap();
+        // A link of the login's name, in place of its dir.
+        let slot = login_dir();
+        let link = slot.path().to_path_buf();
+        std::fs::remove_dir(&link).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        let login = LoginDir::parse(&link.display().to_string()).unwrap();
+        stubs.run(&with_stub(stop_command(&login, true)), home.path());
+        assert!(elsewhere.path().join("keep").exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the link stays");
+        assert!(!log.exists(), "nothing was killed");
+        std::fs::remove_file(&link).unwrap();
+
+        // A real dir whose pid is a link to another one.
+        let real = login_dir();
+        std::os::unix::fs::symlink(elsewhere.path().join("pid"), real.path().join("pid")).unwrap();
+        let login = LoginDir::parse(&real.path().display().to_string()).unwrap();
+        stubs.run(&with_stub(stop_command(&login, true)), home.path());
+        assert!(!log.exists(), "nothing was killed");
+        assert!(!real.path().exists());
+        assert!(elsewhere.path().join("pid").exists());
     }
 
     // ---- the identity: git config only where it is not set ----
@@ -969,6 +1081,8 @@ mod tests {
         exit_code: i32,
         identity_exit: i32,
         show_fails: bool,
+        /// The dir `start_command` prints as its last line.
+        start_dir: &'static str,
     }
 
     impl Default for Setup {
@@ -980,6 +1094,7 @@ mod tests {
                 exit_code: 0,
                 identity_exit: 0,
                 show_fails: false,
+                start_dir: DIR,
             }
         }
     }
@@ -992,7 +1107,7 @@ mod tests {
             let cmd = body["cmd"].as_str().unwrap().to_string();
             let tag = if cmd == start_command() {
                 "start".to_string()
-            } else if cmd == poll_command("/tmp/tmp.abc") {
+            } else if cmd == poll_command(&dir()) {
                 "poll".to_string()
             } else if cmd == IDENTITY_COMMAND {
                 "identity".to_string()
@@ -1001,7 +1116,11 @@ mod tests {
             };
             log.lock().unwrap().push(tag.clone());
             match tag.as_str() {
-                "start" => exec_out("noise\n/tmp/tmp.abc\n", "", setup.start_exit),
+                "start" => exec_out(
+                    &format!("noise\n{}\n", setup.start_dir),
+                    "",
+                    setup.start_exit,
+                ),
                 "poll" => {
                     let n = polls.fetch_add(1, Ordering::SeqCst) + 1;
                     let shown = n >= setup.code_after;
@@ -1082,8 +1201,32 @@ mod tests {
     }
 
     const SHOW: &str = "SHOW ABCD-1234 https://github.com/login/device";
-    const STOP_RUNNING: &str = "p=$(cat '/tmp/tmp.abc/pid' 2>/dev/null); case \"$p\" in ''|*[!0-9]*|0|1) ;; *) kill -s TERM -- \"-$p\" 2>/dev/null ;; esac; rm -rf '/tmp/tmp.abc'";
-    const STOP_ENDED: &str = "rm -rf '/tmp/tmp.abc'";
+    const STOP_RUNNING: &str = "d='/tmp/instaade-gh.AbCdEf1234'; if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ]; then p=$(cat \"$d/pid\" 2>/dev/null); [ -L \"$d/pid\" ] && p=; case \"$p\" in ''|*[!0-9]*|0|1) ;; *) kill -s TERM -- \"-$p\" 2>/dev/null ;; esac; rm -rf \"$d\"; fi";
+    const STOP_ENDED: &str = "d='/tmp/instaade-gh.AbCdEf1234'; if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ]; then rm -rf \"$d\"; fi";
+
+    /// A path a changed sandbox or a bad answer prints in place of the login's dir: the login
+    /// goes on without InstaADE, which runs nothing on that path, kills nothing and removes
+    /// nothing, and says so without the path.
+    #[tokio::test]
+    async fn a_dir_that_is_not_the_login_s_own_is_never_polled_stopped_or_removed() {
+        for path in NOT_OURS {
+            let ran = flow(
+                Setup {
+                    start_dir: path,
+                    ..Default::default()
+                },
+                &crate::gate::Open,
+                false,
+            )
+            .await;
+            assert_eq!(ran.log, ["start"], "{path:?}");
+            let err = ran.result.unwrap_err().to_string();
+            assert!(err.contains("InstaADE's own folder"), "{path:?}: {err}");
+            if !path.is_empty() {
+                assert!(!err.contains(path), "{path:?}: {err}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn signs_in_shows_the_code_then_sets_git_up() {

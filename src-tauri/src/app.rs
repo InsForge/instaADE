@@ -3459,6 +3459,10 @@ impl Core {
         let show =
             move |d: github::Device| async move { core.show_github_code(account, &sid, d).await };
         let r = github::sign_in(&client, id, show, rx, &gate).await;
+        if let Err(e) = &r {
+            // Its text holds no path or token from the sandbox.
+            self.log(format!("GitHub on sandbox {id}: sign-in failed: {e:#}"));
+        }
         {
             let mut flows = self.flows();
             if flows.get(id).is_some_and(|(a, _)| *a == account) {
@@ -10729,7 +10733,7 @@ mod tests {
                         let out = if code == 0 { "octocat\n" } else { "" };
                         (out.to_string(), code)
                     } else if cmd.contains("mktemp -d") {
-                        ("/tmp/tmp.gh\n".to_string(), 0)
+                        ("/tmp/instaade-gh.AbCdEf1234\n".to_string(), 0)
                     } else if cmd.starts_with("printf") {
                         let exit = if en.load(SeqCst) { "0" } else { "" };
                         (format!("{exit}\n{GH_LOG}"), 0)
