@@ -1569,31 +1569,48 @@ pre.banner-text {
   outline: 2px solid var(--muted);
   outline-offset: 2px;
 }
-/* The one-time tip under the switcher, drawn like its menu. */
+/* The switcher and its one-time tip. */
+.ade-switch {
+  position: relative;
+  display: flex;
+}
+/* The tip, drawn like the switcher's menu: left of the switcher, at its height, and no taller
+   than the bar. So it never covers New sandbox, under the switcher. */
 .ade-tip {
   position: absolute;
-  top: 46px;
-  right: 8px;
+  top: 50%;
+  right: calc(100% + 10px);
   z-index: 6;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 8px 8px 12px;
+  gap: 10px;
+  padding: 5px 6px 5px 10px;
   background: var(--menu);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   font-size: 12px;
+  line-height: 15px;
+  white-space: nowrap;
+  transform: translateY(-50%);
+  pointer-events: auto;
+}
+/* Two lines, so the tip fits left of the switcher. */
+.ade-tip > .strong {
+  width: 90px;
+  white-space: normal;
+  text-wrap: balance;
 }
 .ade-tip-arrow {
   position: absolute;
-  top: -6px;
-  right: 34px;
+  top: 50%;
+  right: -6px;
   width: 10px;
   height: 10px;
+  margin-top: -5px;
   background: var(--menu);
   border-top: 1px solid rgba(255, 255, 255, 0.12);
-  border-left: 1px solid rgba(255, 255, 255, 0.12);
+  border-right: 1px solid rgba(255, 255, 255, 0.12);
   transform: rotate(45deg);
 }
 /* The free plan's limits under a sandbox's details. */

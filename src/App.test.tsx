@@ -1941,12 +1941,16 @@ test("on Windows the picker says this PC", async () => {
   }
 });
 
-test("the tip shows once under the switcher, and Got it ends it for good", async () => {
+test("the tip shows once next to the switcher, and Got it ends it for good", async () => {
   show({}, [{}]);
   await screen.findByText("dev-1");
   expect(tip()?.textContent).toBe("Switch ADE, or use No ADE" + "Got it");
-  // Out of the bar, so it does not drag the window.
-  expect(tip()?.closest("header")).toBeNull();
+  // Beside the switcher in the bar, never under it, where New sandbox is. Its text does not
+  // drag the window.
+  expect(tip()?.parentElement).toBe(switcher().parentElement);
+  expect(tip()?.closest("header")?.getAttribute("data-tauri-drag-region")).toBe("deep");
+  expect(tip()?.getAttribute("data-tauri-drag-region")).toBe("false");
+  expect(tip()?.closest(".list-head")).toBeNull();
   await userEvent.click(within(tip()!).getByRole("button", { name: "Got it" }));
   expect(tip()).toBeNull();
   expect(localStorage.getItem(tipKey("alex"))).toBe("seen");

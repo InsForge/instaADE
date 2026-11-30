@@ -5,7 +5,7 @@ import type { AppState } from "./types";
 /** Where the mode a user picked is kept on this computer, per instabox login. */
 export const modeKey = (login: string) => `instabox.ade.${login}`;
 
-/** Where it is kept that a user saw the tip under the ADE switcher, per instabox login. */
+/** Where it is kept that a user saw the tip next to the ADE switcher, per instabox login. */
 export const tipKey = (login: string) => `instabox.adeTip.${login}`;
 
 const MODES: Mode[] = ["instabox", "t3", "cmux", "orca", "paradev", "paseo", "herdr"];
@@ -72,7 +72,7 @@ export function useMode(state: AppState | null) {
   return { mode, ask: login !== null && saved === null && inferred === null, choose };
 }
 
-/** The one-time tip under the ADE switcher: shown until `login` dismisses it on this computer. */
+/** The one-time tip next to the ADE switcher: shown until `login` dismisses it on this computer. */
 export function useTip(login: string | null) {
   const [seen, setSeen] = useState<Record<string, true>>({});
   const shown = login !== null && !seen[login] && read(tipKey(login)) === null;
