@@ -377,11 +377,12 @@ pub struct Data {
     /// step's screen since. The ADE's app takes the focus right after, and the step must stay in
     /// sight while the user follows it.
     pub steps_holding: HashSet<(String, Ade)>,
-    /// An Open in an ADE holds the popover open when it loses focus, whether or not a next
-    /// step waits: the ADE's app takes the focus, and the popover stays what the user looks
-    /// at. It holds, on any screen of the popover, until the user clicks the menu bar icon or
-    /// presses Escape (`release_popover`). An Open that fails holds nothing.
-    pub open_holding: bool,
+    /// The Opens in an ADE that hold the popover open when it loses focus, by their number
+    /// (`Core::open_in_ade`), whether or not a next step waits: the ADE's app takes the focus,
+    /// and the popover stays what the user looks at. They hold, on any screen of the popover,
+    /// until the user clicks the menu bar icon or presses Escape (`release_popover`). An Open
+    /// that fails takes out only its own number, so an Open that worked meanwhile still holds.
+    pub open_holds: HashSet<u64>,
     /// The number of the watch that follows each next step (`Core::watch_host`). A new watch
     /// of the same step gets a new number, and an older one stops at its next look.
     pub step_watches: HashMap<(String, Ade), u64>,
@@ -1046,6 +1047,8 @@ pub struct Core {
     watch_grace: Duration,
     /// Numbers the watches, so each is told apart from those before it.
     watches: std::sync::atomic::AtomicU64,
+    /// Numbers the Opens in an ADE, so each holds the popover as its own (`open_in_ade`).
+    opens: std::sync::atomic::AtomicU64,
     /// The clipboard for secrets, which clears them a minute later; a test puts its own in
     /// place.
     clipboard: Arc<SecretClipboard>,
@@ -1210,6 +1213,7 @@ impl Core {
             watch_for: WATCH_FOR,
             watch_grace: WATCH_GRACE,
             watches: std::sync::atomic::AtomicU64::new(0),
+            opens: std::sync::atomic::AtomicU64::new(0),
             clipboard: Arc::new(SecretClipboard::system()),
             emit,
             home,
@@ -2237,16 +2241,22 @@ impl Core {
     }
 
     /// Open in the ADE's app (`open_in_ade_now`), from the popover or the tray menu. The ADE's
-    /// app takes the focus, so the Open holds the popover (`Data::open_holding`), whether or
+    /// app takes the focus, so the Open holds the popover (`Data::open_holds`), whether or
     /// not a next step waits, until the user clicks the menu bar icon or presses Escape. The
     /// hold only keeps the popover: it never shows it or takes the focus. An Open that fails
-    /// opens nothing and holds nothing.
+    /// opens nothing and holds nothing. Opens can run side by side (the popover and the tray
+    /// menu), so each holds under its own number, and a failed one ends only its own hold.
     pub async fn open_in_ade(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
         let account = self.account();
-        self.update_in(account, |i| i.data.open_holding = true);
+        let number = self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.update_in(account, |i| {
+            i.data.open_holds.insert(number);
+        });
         let r = self.open_in_ade_now(id, asked).await;
         if r.is_err() {
-            self.update_in(account, |i| i.data.open_holding = false);
+            self.update_in(account, |i| {
+                i.data.open_holds.remove(&number);
+            });
         }
         r
     }
@@ -3009,7 +3019,7 @@ impl Core {
             i.state.next_steps.iter().any(|s| s.is(id, *ade))
                 && i.state.sandboxes.iter().any(|m| &m.id == id)
         };
-        i.data.open_holding
+        !i.data.open_holds.is_empty()
             || i.data.steps_holding.iter().any(shows)
             || i.data
                 .github_holding
@@ -3023,7 +3033,7 @@ impl Core {
         let mut i = self.lock();
         i.data.steps_holding.clear();
         i.data.github_holding.clear();
-        i.data.open_holding = false;
+        i.data.open_holds.clear();
     }
 
     /// The popover's screen changed and shows `shown` of the next steps and GitHub offers: one
@@ -3866,7 +3876,7 @@ mod tests {
             open_probes: HashMap::new(),
             steps_done: HashSet::new(),
             steps_holding: HashSet::new(),
-            open_holding: false,
+            open_holds: HashSet::new(),
             step_watches: HashMap::new(),
             github: HashMap::new(),
             github_later: HashSet::new(),
@@ -10117,6 +10127,52 @@ mod tests {
         assert_eq!(shows(&count), 0);
         core.release_popover();
         assert!(!core.holds_popover());
+    }
+
+    /// When the Open on its way reaches its result, and before it ends, runs another Open of
+    /// `m1` in `ade` to its end, and checks that it `works` or fails.
+    fn open_meanwhile(core: &Arc<Core>, ade: Ade, works: bool) {
+        at_step(core, "settle", move |c| {
+            let (c, runtime) = (c.clone(), tokio::runtime::Handle::current());
+            let r =
+                tokio::task::block_in_place(|| runtime.block_on(c.open_in_ade("m1", Some(ade))));
+            assert_eq!(r.is_ok(), works, "{} Open: {r:?}", ade.name());
+        });
+    }
+
+    /// Opens run side by side, such as one from the popover and one from the tray menu. An
+    /// Open that fails ends its own hold only, never the hold of an Open that worked while it
+    /// was on its way, in either order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_open_leaves_the_hold_of_an_open_that_worked_meanwhile() {
+        let (_server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3,cmux"}))
+                .await;
+        let CmuxCore {
+            core, opened, _dir, ..
+        } = cmux_core(&base, Arc::new(MemorySshStore::default()), CmuxHere::Real);
+        core.update(|i| {
+            i.state.set_desktop(Ade::Cmux, Some("0.64.25".into()));
+            // Set, so the Open never looks on the real computer. The test has no Orca app.
+            i.state.set_desktop(Ade::Orca, Some("1.0.0".into()));
+        });
+        core.refresh(false).await;
+        // Open A in Orca holds the popover and is on its way. Open B in cmux starts, opens cmux
+        // and ends. Then A fails.
+        open_meanwhile(&core, Ade::Cmux, true);
+        let a = core.open_in_ade("m1", Some(Ade::Orca)).await;
+        assert_eq!(
+            a.unwrap_err().message,
+            "Orca is not installed. Install it first."
+        );
+        assert_eq!(opened.lock().unwrap().len(), 1, "B opened cmux");
+        assert!(core.holds_popover(), "B's hold stays after A failed");
+        core.release_popover();
+        // The other order: A in cmux is on its way, B in Orca fails, then A works.
+        open_meanwhile(&core, Ade::Orca, false);
+        core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        assert_eq!(opened.lock().unwrap().len(), 2, "A opened cmux");
+        assert!(core.holds_popover(), "A's hold stays after B failed");
     }
 
     /// Shows the workspace `id` in the list, as a workspace switch does.
