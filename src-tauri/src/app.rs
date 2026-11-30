@@ -117,6 +117,15 @@ fn host_session(ade: Ade, app: &Path, host_id: &str, name: &str) -> HostSession 
     }
 }
 
+/// The version of `ade`'s app at `app`, read off the async runtime. None when it cannot be read.
+async fn local_version(ade: Ade, app: &Path) -> Option<String> {
+    let app = app.to_path_buf();
+    tokio::task::spawn_blocking(move || ade.local_version(&app).ok())
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Test only: called with the name of a step a flow reached.
 #[cfg(test)]
 type Hook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -2741,8 +2750,14 @@ impl Core {
     ///   needs (`StepKind::GitIdentity`)
     /// - with the error when listing or making the session failed
     ///
-    /// The session's link opens only in `app`, as every link of the ADE. `connect`: as for
-    /// `open_host`.
+    /// The CLI can run for a minute or more, so the app is found and checked again after it,
+    /// right before any link opens (`checked_app`). With no app, or one that fails the check,
+    /// nothing opens and no step shows. The session's link comes from the CLI of `app`, so it
+    /// opens only in that same bundle, at the same version. When another bundle or version is
+    /// the app now, it does not open, and the error asks the user to open the sandbox again:
+    /// the session is on the host by then, so that Open finds it at once, with the new app's
+    /// CLI. A link the CLI did not make (the new-workspace page) opens in the app that passed.
+    /// `connect`: as for `open_host`.
     async fn open_running_host(
         self: &Arc<Self>,
         ade: Ade,
@@ -2753,12 +2768,16 @@ impl Core {
         connect: bool,
     ) -> Res<()> {
         let name = self.sandbox_name(account, id).await?;
+        let version = local_version(ade, app).await;
         let sessions = self.sessions.clone();
         let (cli_app, host_id) = (app.to_path_buf(), host.host_id.clone());
         // The CLI reaches the host through the app's relay: seconds, off the async runtime.
         let session = tokio::task::spawn_blocking(move || sessions(ade, &cli_app, &host_id, &name))
             .await
             .unwrap_or_else(|_| HostSession::Failed("The CLI run stopped".into()));
+        let checked = self.checked_app(ade).await?;
+        let same = checked == app && local_version(ade, &checked).await == version;
+        let app = checked.as_path();
         let step = |kind| NextStepView {
             sandbox_id: id.to_string(),
             ade,
@@ -2768,6 +2787,17 @@ impl Core {
             kind: Some(kind),
         };
         match session {
+            HostSession::Ready { created, .. } if !same => {
+                self.log(format!(
+                    "{}: the app changed while its CLI looked for the session of sandbox {id} \
+                     (made now: {created}), so its link does not open",
+                    ade.name()
+                ));
+                Err(ErrorView::other(format!(
+                    "{name} changed while InstaADE opened the sandbox's session. Click Open in {name} again.",
+                    name = ade.name()
+                )))
+            }
             HostSession::Ready { link, created } => {
                 if created {
                     self.log(format!("{}: made the session of sandbox {id}", ade.name()));
@@ -7689,6 +7719,114 @@ mod tests {
             *opened.lock().unwrap(),
             [format!("{PARADEV_LINK} in {}", app.display())]
         );
+    }
+
+    /// How the Paradev app changes while its CLI looks for the session.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum AppChange {
+        /// The bundle fails the check now.
+        Fails,
+        /// Another bundle is the newest real one now.
+        Moves,
+        /// The same bundle has another version now.
+        Updates,
+    }
+
+    /// The app is found and checked again after the session call, right before a link opens.
+    /// A link from the CLI of a bundle that no longer passes, or that is no longer the one the
+    /// app opens in, never opens. A link the CLI did not make opens in the app that passes now.
+    #[tokio::test]
+    async fn a_session_link_opens_only_in_the_app_whose_cli_made_it_checked_again() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let id = ade::paradev::BUNDLE_ID;
+        for (change, answer) in [
+            (AppChange::Fails, ready(true)),
+            (AppChange::Moves, ready(false)),
+            (AppChange::Updates, ready(true)),
+            (AppChange::Fails, HostSession::NoGitIdentity),
+            (AppChange::Moves, HostSession::NoGitIdentity),
+        ] {
+            let (_server, base) = paradev_marked().await;
+            let dir = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let first =
+                ade::paradev::test_bundle_named(dir.path(), "Paradev.app", id, "2.0.12", false);
+            let second =
+                ade::paradev::test_bundle_named(other.path(), "Paradev.app", id, "2.0.13", false);
+            let found = Arc::new(Mutex::new(first.clone()));
+            let passes = Arc::new(AtomicBool::new(true));
+            let (core, opened) = recording_core(
+                base.clone(),
+                Arc::new(MemoryKeyStore::default()),
+                Arc::new(MemorySshStore::default()),
+                PathBuf::from("/nonexistent"),
+            );
+            let (f, p) = (found.clone(), passes.clone());
+            let core = core.with_apps(
+                Arc::new(move |ade| (ade == Ade::Paradev).then(|| f.lock().unwrap().clone())),
+                Arc::new(move |ade, path| {
+                    ade == Ade::Paradev
+                        && p.load(SeqCst)
+                        && ade::paradev::verify_with(path, |_| true)
+                }),
+            );
+            let (f, p, cli_app, folder, says) = (
+                found.clone(),
+                passes.clone(),
+                first.clone(),
+                dir.path().to_path_buf(),
+                answer.clone(),
+            );
+            let sessions: HostSessions = Arc::new(move |_, app, _, _| {
+                assert_eq!(app, cli_app, "the CLI of the app checked before");
+                match change {
+                    AppChange::Fails => p.store(false, SeqCst),
+                    AppChange::Moves => *f.lock().unwrap() = second.clone(),
+                    AppChange::Updates => {
+                        ade::paradev::test_bundle_named(
+                            &folder,
+                            "Paradev.app",
+                            id,
+                            "2.0.13",
+                            false,
+                        );
+                    }
+                }
+                says.clone()
+            });
+            let core = Arc::new(core.with_sessions(sessions));
+            sign_in_as(&core, &base, 7);
+            core.refresh(false).await;
+            let r = core.open_in_ade("m1", Some(Ade::Paradev)).await;
+            let opened = opened.lock().unwrap().clone();
+            let steps = core.state().next_steps;
+            match (change, &answer) {
+                (AppChange::Fails, _) => {
+                    assert_eq!(
+                        r.unwrap_err().message,
+                        "Could not verify the Paradev app. Install it again from its official download."
+                    );
+                    assert!(opened.is_empty(), "{change:?}: {opened:?}");
+                    assert_eq!(steps, [], "{change:?}");
+                }
+                (_, HostSession::Ready { .. }) => {
+                    assert_eq!(
+                        r.unwrap_err().message,
+                        "Paradev changed while InstaADE opened the sandbox's session. Click Open in Paradev again.",
+                        "{change:?}"
+                    );
+                    assert!(opened.is_empty(), "{change:?}: {opened:?}");
+                    assert_eq!(steps, [], "{change:?}");
+                }
+                _ => {
+                    // The new-workspace page is no link of the CLI: it opens in the new app.
+                    assert_eq!(r, Ok(()));
+                    let new = found.lock().unwrap().clone();
+                    assert_eq!(opened, [format!("{PARADEV_LINK} in {}", new.display())]);
+                    assert_eq!(steps, [paradev_step_of(StepKind::GitIdentity)]);
+                }
+            }
+        }
     }
 
     #[tokio::test]

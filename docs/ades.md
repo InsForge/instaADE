@@ -8,14 +8,14 @@ Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which t
 
 ## Next steps
 
-For Orca, Paseo and a first Paradev setup that Paradev's CLI does not do, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
+For Orca, Paseo and a first Paradev setup that Paradev's CLI does not do, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. Once Paradev's host runs, its [session](#the-sandboxs-session) has a step too: bring your repo, or first give git a name and email. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
 
 - The step stays through other actions and screens, and when the popover hides. It goes when you click **Done**, when the sandbox is deleted, and when you sign out or the account changes. InstaADE does not keep it when it quits.
 - While a new step of **Install**, **Reconnect** or a new sandbox waits, the popover stays open when the ADE takes the focus, on top of the ADE's window, so you can read the steps while you follow them. When you went on working in another window and the popover hid before the step came, the step shows it again, on top, without taking the focus from what you type in. A step that comes while the popover is on a screen without it, such as Settings, or for a sandbox of another workspace than the one shown, does neither, and a hold ends for good once its sandbox leaves the list.
 - **Escape** or the InstaADE icon hides the popover, and the step stays on the sandbox. While another app has the focus, click into the popover first, then press Escape. **Done**, or going to a screen without the step, such as Settings, lets the popover hide on blur again. **Open** never shows the popover or keeps it open.
-- After **Done**, **Open in Orca** and **Open in Paseo** on that sandbox show the step no more until InstaADE quits. **Install** and **Reconnect** show it again. Paradev's step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up.
+- After **Done**, **Open in Orca**, **Open in Paseo** and **Open in Paradev** on that sandbox show the step no more until InstaADE quits. **Install** and **Reconnect** show it again. Paradev's set-up step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up. Its git step comes back on every **Open in Paradev** while the session cannot be made, and turns into the repo step once it can.
 - **Open** in the tray menu shows the popover when it leaves a step.
-- For Orca on macOS, InstaADE follows you through the steps: see [Following the steps in Orca](#following-the-steps-in-orca). Paseo and Paradev cannot be asked: Paseo's step waits for **Done**, and Paradev's goes once its host runs.
+- For Orca on macOS, InstaADE follows you through the steps: see [Following the steps in Orca](#following-the-steps-in-orca). Paseo and Paradev cannot be asked: Paseo's step waits for **Done**, Paradev's set-up step goes once its host runs, and its session steps wait for **Done** or the next **Open in Paradev**.
 - The copy buttons copy text that holds no token. Paradev's SSH address holds one, so its step has no copy button: **Install Paradev** copies the address again.
 
 ## SSH tokens
@@ -157,7 +157,7 @@ A new host has no project, and Paradev's new-workspace page asks for one before 
 
 1. `superset workspaces list --host <host id> --json` lists the host's workspaces. It only reads, and is asked again for up to 30 seconds while a host that just woke reconnects. The sandbox's session is the newest one named after the sandbox.
 2. Without one, `superset workspaces create --host <host id> --session --name <sandbox name> --json` makes it.
-3. InstaADE opens the link the CLI gives, `superset://v2-workspace/<id>`, in the checked Paradev app by its path. `superset workspaces open` would hand it to whichever app macOS picks for `superset://`.
+3. InstaADE checks the Paradev app again, since the CLI can take a minute or more. It opens the link the CLI gives, `superset://v2-workspace/<id>`, by its path, only in the same app and version whose CLI made it. When another copy or version of Paradev is the one to use now, nothing opens, and the error asks you to click **Open in Paradev** again, which finds the session at once. `superset workspaces open` would hand the link to whichever app macOS picks for `superset://`.
 
 The sandbox then shows **Bring your repo to Paradev**: **Sign in to GitHub** on this sandbox (left out once [GitHub](#github-sign-in) is signed in there), then **Add project** → **Clone from URL** in Paradev. After **Done**, **Open in Paradev** shows it no more until InstaADE quits. **Install** and **Reconnect** show it again.
 
