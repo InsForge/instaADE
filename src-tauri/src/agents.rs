@@ -168,31 +168,40 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent) -> bool {
 /// in a terminal there does not ask for a login again after a sign-in. It merges
 /// `"hasCompletedOnboarding": true` into `~/.claude.json` and keeps every other key. It makes
 /// the file when there is none, and writes nothing when the flag is already set. It leaves a
-/// file as it is (exit 1, the reason on one line of stderr) when it is not a JSON object that
-/// Claude Code reads as written: not UTF-8, or with a number a double does not hold exactly
-/// (`NaN`, `1e400`, an integer past 2^53). It writes a new file next to the old one and
-/// renames it over, with the old one's mode. A link is followed to its end, also to a target
-/// that does not exist yet, so a link stays a link. python3 runs it, else node, and both give
-/// the same result, but for the order of keys that look like integers, which node, like
-/// Claude Code, puts first.
+/// file as it is (exit 1, the reason on one line of stderr) when it is not a JSON object in
+/// UTF-8, or when a number in it would come back with another value: a double holds it only
+/// rounded (`0.1234567890123456789`, `9007199254740993`, `5e-400`) or not at all (`1e400`). Only
+/// the spelling of a number may change (`1e-7` to `1e-07`, `100.0` to `100`). It writes a new
+/// file next to the old one and renames it over, with the old one's mode. A link is followed to
+/// its end, also to a target that does not exist yet, so a link stays a link. python3 runs it,
+/// else node, and both give the same values, but for the order of keys that look like
+/// integers, which node, like Claude Code, puts first.
 const ONBOARDING_COMMAND: &str = r#"if command -v python3 >/dev/null 2>&1; then
 python3 - <<'__ONBOARDING_EOF__'
 import json, math, os, stat, sys, tempfile
+from decimal import Decimal
 path = os.path.realpath(os.path.expanduser("~/.claude.json"))
-def exact(parse):
+class Changed(ValueError):
+    pass
+# Every number must keep its value through a double, as node and Claude Code read it.
+def kept(parse):
     def check(text):
         value = float(text)
-        if not math.isfinite(value) or value.is_integer() and abs(value) > 2**53 - 1:
-            raise ValueError(text)
+        if not math.isfinite(value) or Decimal(text) != Decimal(repr(value)):
+            raise Changed(text)
         return parse(text)
     return check
+def refuse(text):
+    raise ValueError(text)
 try:
     with open(path, encoding="utf-8") as f:
-        config = json.load(f, parse_int=exact(int), parse_float=exact(float),
-                           parse_constant=exact(float))
+        config = json.load(f, parse_int=kept(int), parse_float=kept(float),
+                           parse_constant=refuse)
     mode = stat.S_IMODE(os.stat(path).st_mode)
 except FileNotFoundError:
     config, mode = {}, 0o600
+except Changed as e:
+    sys.exit(f"{path}: the number {e} would change: left as it is")
 except ValueError:
     config = None
 except OSError as e:
@@ -240,18 +249,32 @@ try {
   if (e.code !== "ENOENT") leave(`: ${e.message}`);
 }
 if (bytes !== null) {
+  let text = "";
   try {
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    const exact = (n) => Number.isFinite(n) && (Number.isSafeInteger(n) || !Number.isInteger(n));
-    config = JSON.parse(text, (key, value) => {
-      if (typeof value === "number" && !exact(value)) throw new Error(key);
-      return value;
-    });
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    config = JSON.parse(text);
   } catch (e) {
     config = null;
   }
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     leave(" is not a JSON object");
+  }
+  // A number is written back as String(Number(text)): it must have the value it has in the
+  // file. The value of a decimal: its sign, its digits without zeros at either end, and the
+  // exponent of the last digit.
+  const value = (s) => {
+    const [, sign, whole, frac = "", exp = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(s);
+    const lead = (whole + frac).replace(/^0+/, "");
+    const digits = lead.replace(/0+$/, "");
+    if (digits === "") return "0";
+    return `${sign}${digits}e${Number(exp) - frac.length + lead.length - digits.length}`;
+  };
+  for (const [token] of text.matchAll(/"(?:[^"\\]|\\[\s\S])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token[0] === '"') continue;
+    const n = Number(token);
+    if (!Number.isFinite(n) || value(token) !== value(String(n))) {
+      leave(`: the number ${token} would change`);
+    }
   }
   if (config.hasCompletedOnboarding === true) process.exit(0);
   mode = fs.statSync(file).mode & 0o7777;
@@ -1039,8 +1062,7 @@ mod tests {
         );
     }
 
-    /// Files Claude Code would not read as written: not JSON, not an object, not UTF-8, or with
-    /// a number a double does not hold exactly.
+    /// Files that are not a JSON object in UTF-8, as Claude Code reads it.
     #[cfg(unix)]
     #[test]
     fn the_mark_leaves_a_file_that_is_not_a_json_object_as_it_is() {
@@ -1053,9 +1075,7 @@ mod tests {
             b"\xef\xbb\xbf{\"a\": 1}",
             b"{\"a\": \"\xff\"}",
             b"{\"a\": NaN}",
-            b"{\"a\": 1e400}",
-            b"{\"a\": 9007199254740993}",
-            b"{\"a\": 1e300}",
+            b"{\"a\": -Infinity}",
         ];
         for tool in ["python3", "node"] {
             for bad in bad {
@@ -1069,6 +1089,83 @@ mod tests {
                 let case = format!("{tool} {:?}", String::from_utf8_lossy(bad));
                 assert_left(&out, "is not a JSON object", &case);
                 assert_eq!(std::fs::read(&file).unwrap(), *bad, "{case}");
+            }
+        }
+    }
+
+    /// Every number keeps its value, and only its spelling may change. A number a double holds
+    /// only rounded, or not at all, leaves the file as it is, on both paths.
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_keeps_the_value_of_every_number_or_leaves_the_file_as_it_is() {
+        // In the file, then as python3 and as node write it back.
+        let kept = [
+            ("0.1", "0.1", "0.1"),
+            ("-1.5", "-1.5", "-1.5"),
+            ("-12", "-12", "-12"),
+            ("1E5", "100000.0", "100000"),
+            ("2.5e+3", "2500.0", "2500"),
+            ("-2.5E-3", "-0.0025", "-0.0025"),
+            ("1e-7", "1e-07", "1e-7"),
+            ("-0", "0", "0"),
+            ("-0.0", "-0.0", "0"),
+            (
+                "0.30000000000000004",
+                "0.30000000000000004",
+                "0.30000000000000004",
+            ),
+            ("5e-324", "5e-324", "5e-324"),
+            (
+                "1.7976931348623157e308",
+                "1.7976931348623157e+308",
+                "1.7976931348623157e+308",
+            ),
+            ("100.0", "100.0", "100"),
+            ("1700000000000.0", "1700000000000.0", "1700000000000"),
+            ("9007199254740992", "9007199254740992", "9007199254740992"),
+            ("1e300", "1e+300", "1e+300"),
+        ];
+        let changed = [
+            "0.1234567890123456789",
+            "-0.1234567890123456789",
+            "1.00000000000000000001",
+            "9007199254740993",
+            "12345678901234567890",
+            "5e-400",
+            "1e400",
+            "-1e400",
+        ];
+        for (at, tool) in ["python3", "node"].into_iter().enumerate() {
+            if which::which(tool).is_err() {
+                eprintln!("{tool} not found: skipped");
+                continue;
+            }
+            for number in changed {
+                let home = tempfile::tempdir().unwrap();
+                let file = home.path().join(".claude.json");
+                // Also inside an array, after a string that holds a number.
+                let text = format!(r#"{{"s": "0.1 \" 2", "x": [1, {{"y": {number}}}]}}"#);
+                std::fs::write(&file, &text).unwrap();
+                let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
+                let case = format!("{tool} {number}");
+                assert_left(&out, &format!("the number {number} would change"), &case);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{case}");
+            }
+            for (number, python, node) in kept {
+                let home = tempfile::tempdir().unwrap();
+                let file = home.path().join(".claude.json");
+                std::fs::write(&file, format!(r#"{{"s": "{number}", "x": {number}}}"#)).unwrap();
+                let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
+                assert!(out.status.success(), "{tool} {number}: {out:?}");
+                let written = [python, node][at];
+                assert_eq!(
+                    std::fs::read_to_string(&file).unwrap(),
+                    format!(
+                        "{{\n  \"s\": \"{number}\",\n  \"x\": {written},\n  \
+                         \"hasCompletedOnboarding\": true\n}}"
+                    ),
+                    "{tool} {number}"
+                );
             }
         }
     }
