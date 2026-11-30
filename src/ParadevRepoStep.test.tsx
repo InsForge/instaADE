@@ -258,6 +258,50 @@ test("picker: an address InstaADE does not clone says so in red and offers nothi
   expect(invoke).not.toHaveBeenCalledWith("open_repo", expect.anything());
 });
 
+test("picker: any repo reference it refuses is red, never a neutral no-match, and a plain word still searches", async () => {
+  await openPicker();
+  await screen.findByRole("listbox");
+  const box = screen.getByRole("searchbox", { name: "Search your repos" });
+  const refusal = "InstaADE clones only GitHub repos. Paste https://github.com/owner/repo, or type owner/repo.";
+  for (const text of [
+    // Something after the repo, a space in it, another host.
+    "octocat/Hello-World/tree/main",
+    "owner/re po",
+    "https://gitlab.com/o/r",
+    // Half typed, or one part missing or too many.
+    "InsForge/",
+    "/instaADE",
+    "a/b/c",
+    "octocat/Hello-World/ x",
+    // A name GitHub would not have.
+    "-x/repo",
+    "owner/..",
+    // Addresses without a slash.
+    "ext::sh -c touch%",
+    "user@host",
+    "github.com",
+    "Hello-World.git",
+    "C:\\repo",
+  ]) {
+    await userEvent.clear(box);
+    await userEvent.type(box, text);
+    expect(screen.getByRole("alert").textContent, text).toBe(refusal);
+    expect(screen.queryByRole("option"), text).toBeNull();
+    expect(screen.queryByText(/^No repo matches/), text).toBeNull();
+    expect((box as HTMLInputElement).value).toBe(text);
+  }
+  // A word without a slash is a search: it filters, or matches nothing, with no red line.
+  await userEvent.clear(box);
+  await userEvent.type(box, "insta");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(within(screen.getByRole("listbox")).getAllByRole("option").map((r) => r.textContent)).toEqual(["InsForge/instaADEUpdated 5 hours ago"]);
+  await userEvent.clear(box);
+  await userEvent.type(box, "httpie");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("No repo matches httpie.")).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith("open_repo", expect.anything());
+});
+
 test("picker: a list that fails says why in red, and a pasted URL still works", async () => {
   const message = "GitHub is not signed in on name-f. Go back and click Sign in to GitHub.";
   await openPicker({ kind: "other", message });

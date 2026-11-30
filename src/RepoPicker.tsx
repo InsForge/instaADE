@@ -29,9 +29,11 @@ export function parseRepo(text: string): string | null {
   return ok ? `${owner}/${name}` : null;
 }
 
-/** Text that is an address of some kind, not words to search for: it has `:` or `@`, starts with
- * a host, or ends with `.git`. */
-const isAddress = (t: string) => /[:@\\]/.test(t) || /^(www\.)?github\.com\//i.test(t) || /\.git\/?$/i.test(t);
+/** Text that names a repo, not words to search for: it has a `/`, `:`, `@` or `\`, starts with a
+ * host, or ends with `.git`. When `parseRepo` refuses it, the picker says so in red. A word with
+ * none of these, such as `insta` or `httpie`, is a search. */
+export const isRepoShaped = (t: string) =>
+  /[/:@\\]/.test(t) || /^(www\.)?github\.com\b/i.test(t) || /\.git$/i.test(t);
 
 /** "Updated 2 hours ago" and the like, from GitHub's time; empty when it cannot be read. */
 export function updatedLabel(iso: string, now = Date.now()): string {
@@ -69,8 +71,8 @@ function Row({ title, line, tag, onPick }: { title: string; line: string; tag: s
  * Picks the GitHub repo to bring to sandbox `id` in Paradev: the repos gh on the sandbox lists,
  * the newest first, asked for once when the picker opens. The search box filters them, and takes
  * a repo's URL or `owner/name` that the list does not have. A click picks the repo at once
- * (`onPick`, with `owner/name`). An address InstaADE does not clone, and a list that fails, show
- * in red, and the box keeps what the user typed.
+ * (`onPick`, with `owner/name`). A repo reference InstaADE does not take (`isRepoShaped`, refused
+ * by `parseRepo`), and a list that fails, show in red, and the box keeps what the user typed.
  */
 export default function RepoPicker({ state, id, onPick }: { state: AppState; id: string; onPick: (repo: string) => void }) {
   const [repos, setRepos] = useState<GitHubRepo[] | null>(null);
@@ -96,14 +98,16 @@ export default function RepoPicker({ state, id, onPick }: { state: AppState; id:
   const login = g?.status === "signedIn" ? g.login : null;
   const text = query.trim();
   const pasted = parseRepo(text);
-  const listed = repos ?? [];
+  // A repo reference InstaADE does not take: red, and no row clones anything.
+  const refused = !pasted && isRepoShaped(text);
+  const listed = refused ? [] : (repos ?? []);
   const matches = pasted
     ? listed.filter((r) => r.fullName.toLowerCase() === pasted.toLowerCase())
     : listed.filter((r) => r.fullName.toLowerCase().includes(text.toLowerCase()));
   // A repo the list does not have, also while it loads: one row that clones it by its name.
   const extra = pasted && !matches.length ? pasted : null;
-  const badAddress = !pasted && !!text && isAddress(text);
-  const none = repos !== null && !!text && !matches.length && !extra && !badAddress;
+  // Only a plain search can match nothing: every other text has a row or a red line.
+  const none = repos !== null && !!text && !matches.length && !extra && !refused;
 
   return (
     <div className="scroll">
@@ -119,7 +123,7 @@ export default function RepoPicker({ state, id, onPick }: { state: AppState; id:
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        {badAddress && (
+        {refused && (
           <p className="small red" role="alert">
             InstaADE clones only GitHub repos. Paste https://github.com/owner/repo, or type owner/repo.
           </p>
