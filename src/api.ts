@@ -1,6 +1,6 @@
 import { invoke as nativeInvoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AdeId, AppState, ErrorView } from "./types";
+import type { AdeId, AppState, ErrorView, GitHubRepo } from "./types";
 
 /** `bun run dev` in a browser: sample data from preview.ts, never the native app. */
 export const isBrowserPreview = import.meta.env.DEV && !isTauri();
@@ -66,6 +66,13 @@ export const githubOpenPage = (id: string) => invoke<void>("github_open_page", {
 export const githubDone = (id: string) => invoke<void>("github_done", { id });
 /** Later: the block offers the sign-in on the sandbox no more, also after a restart. */
 export const githubLater = (id: string) => invoke<void>("github_later", { id });
+/** The user's GitHub repos on the sandbox, newest first: wakes it and asks gh there once. */
+export const githubRepos = (id: string) => invoke<GitHubRepo[]>("github_repos", { id });
+/** Clones the repo on the sandbox with Paradev's CLI, or finds it there, and opens it in Paradev.
+ * The sandbox's repo step in state.nextSteps shows how it goes. */
+export const openRepo = (id: string, repo: string) => invoke<void>("open_repo", { id, repo });
+/** Cancel on the clone: kills Paradev's CLI. The host may finish a clone it started. */
+export const cancelRepo = (id: string) => invoke<void>("cancel_repo", { id });
 export const sshCommand = (id: string) => invoke<string>("ssh_command", { id });
 export const openSsh = (id: string) => invoke<void>("open_ssh", { id });
 export const addMcp = (client: McpClient) => invoke<void>("add_mcp", { client });

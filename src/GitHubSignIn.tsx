@@ -11,12 +11,21 @@ const STEP_2 = "In the browser, paste the code and click Authorize";
 /** What the app knows of GitHub on sandbox `id`, if anything. */
 export const githubOf = (state: AppState, id: string) => state.github.find((g) => g.sandboxId === id);
 
-/** The block shows an offer while gh is known to be signed out on a running sandbox and the user
- * did not click Later; a sign-in while it runs; and the account it ended with, until Done. */
-function blockShows(g: GithubView | undefined, s: SandboxView): g is GithubView {
+/** Paradev's repo step on sandbox `id` offers the GitHub sign-in itself, as its first step, while
+ * no repo it chose clones or is ready (`ParadevRepoStep`). */
+export function repoStepSignsIn(state: AppState, id: string): boolean {
+  return state.nextSteps.some(
+    (n) => n.sandboxId === id && n.ade === "paradev" && n.kind === "addRepo" && n.repo?.status !== "cloning" && n.repo?.status !== "ready",
+  );
+}
+
+/** The block shows an offer while gh is known to be signed out on a running sandbox, the user
+ * did not click Later and Paradev's repo step does not offer it; a sign-in while it runs; and
+ * the account it ended with, until Done. */
+function blockShows(state: AppState, g: GithubView | undefined, s: SandboxView): g is GithubView {
   switch (g?.status) {
     case "signedOut":
-      return s.state === "running" && !g.later;
+      return s.state === "running" && !g.later && !repoStepSignsIn(state, s.id);
     case "starting":
     case "stopping":
     case "signing":
@@ -178,7 +187,7 @@ function SignedIn({ g, name, run }: { g: GithubView; name: string; run: Run }) {
 export function GitHubStep({ state, id, run }: { state: AppState; id: string; run: Run }) {
   const s = state.sandboxes.find((x) => x.id === id);
   const g = githubOf(state, id);
-  if (!s || !blockShows(g, s)) return null;
+  if (!s || !blockShows(state, g, s)) return null;
   if (g.status === "signing") return <Signing key={g.code} g={g} name={s.name} run={run} />;
   if (g.status === "signedIn") return <SignedIn g={g} name={s.name} run={run} />;
   return <Offer g={g} name={s.name} run={run} />;

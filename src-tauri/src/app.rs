@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,9 @@ use serde::Serialize;
 use tokio::sync::watch;
 use url::Url;
 
-use crate::ade::{self, Ade, HostAdded, HostSeen, HostSession, Open, SshLogin};
+use crate::ade::{
+    self, Ade, HostAdded, HostSeen, HostSession, Open, Project, ProjectAsk, SshLogin,
+};
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
 use crate::auth::{self, Provider, Session};
@@ -26,6 +29,7 @@ use crate::gate::{Gate, guarded};
 use crate::github::{self, CommitsAs};
 use crate::mcp::{self, KeyStore, McpClient};
 use crate::old_app::OldAppView;
+use crate::repos::{self, Folder, RepoName, RepoView};
 use crate::sandbox::connect::{Connected, NewSandbox, Source, Step};
 use crate::sandbox::sync::{Decision, SyncOutcome};
 use crate::sandbox::view::{
@@ -77,6 +81,10 @@ pub type HostAdder = Arc<dyn Fn(Ade, &Path, &SshLogin<'_>, &dyn Fn()) -> HostAdd
 /// Has an ADE's app at a path find or make the sandbox's session on the host with an id, by
 /// the sandbox's name (`ade::Host::session`).
 pub type HostSessions = Arc<dyn Fn(Ade, &Path, &str, &str) -> HostSession + Send + Sync>;
+/// Has an ADE's app at a path find or add a GitHub repo as a project on the host with an id,
+/// and kill its CLI once the flag is set (`ade::Projects::run`).
+pub type HostProjects =
+    Arc<dyn Fn(Ade, &Path, &str, &RepoName, ProjectAsk, &AtomicBool) -> Project + Send + Sync>;
 
 /// How often a watch asks the ADE's app about a next step's host. The call stays on this
 /// computer and takes about 0.2 seconds.
@@ -114,6 +122,24 @@ fn host_session(ade: Ade, app: &Path, host_id: &str, name: &str) -> HostSession 
             ..
         }) => session(app, host_id, name),
         _ => HostSession::NotTried("its app has no sessions"),
+    }
+}
+
+/// Has the ADE's own app find or add a repo on the host, for a host ADE with projects (Paradev).
+fn host_project(
+    ade: Ade,
+    app: &Path,
+    host_id: &str,
+    repo: &RepoName,
+    ask: ProjectAsk,
+    stop: &AtomicBool,
+) -> Project {
+    match ade.open() {
+        Open::Host(ade::Host {
+            projects: Some(projects),
+            ..
+        }) => (projects.run)(app, host_id, repo, ask, stop),
+        _ => Project::NotTried("its app has no projects"),
     }
 }
 
@@ -229,6 +255,33 @@ pub struct NextStepView {
     /// Which step of a host ADE (Paradev) once its host runs. None: the ADE's first step, such
     /// as setting the host up.
     pub kind: Option<StepKind>,
+    /// `StepKind::AddRepo`: the repo the user chose in InstaADE and how its clone goes
+    /// (`Core::open_repo`). None: none chosen yet, or the user cancelled.
+    pub repo: Option<RepoStepView>,
+}
+
+/// The repo the user chose for a host ADE's repo step, and where its clone on the sandbox is
+/// (`NextStepView::repo`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoStepView {
+    /// `owner/name` on GitHub.
+    pub full_name: String,
+    pub status: RepoStatus,
+    /// Failed: why, for the step to show.
+    pub error: Option<ErrorView>,
+}
+
+/// Where the clone of a repo the user chose is (`RepoStepView`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RepoStatus {
+    /// The app's CLI finds, clones or imports the repo on the host.
+    Cloning,
+    /// The repo is a project on the host, and the app opened it. The step stays until Done.
+    Ready,
+    /// It did not get there: the user chooses again.
+    Failed,
 }
 
 /// A host ADE's step once its host runs (`NextStepView::kind`).
@@ -437,6 +490,10 @@ pub struct Data {
     /// connect does (`steps_holding`): a sign-in offer that came with a connect or create, or
     /// a sign-in the user started, while it waits.
     pub github_holding: HashSet<String>,
+    /// The repo the user chose on each sandbox's repo step (`Core::open_repo`), and how its
+    /// clone goes. An Open drops and shows the step again, so it is kept here, until Done or
+    /// Later on the step. Kept while the app runs, for the signed-in account.
+    pub repos: HashMap<String, RepoStepView>,
 }
 
 impl Data {
@@ -1092,6 +1149,9 @@ pub struct Core {
     /// Opens the sandbox's session in a host ADE's app (`open_running_host`); a test puts its
     /// own in place.
     sessions: HostSessions,
+    /// Finds or adds a repo as a project in a host ADE's app (`open_repo`); a test puts its own
+    /// in place.
+    projects: HostProjects,
     /// Numbers the watches, so each is told apart from those before it.
     watches: std::sync::atomic::AtomicU64,
     /// The clipboard for secrets, which clears them a minute later; a test puts its own in
@@ -1132,6 +1192,11 @@ pub struct Core {
     /// The GitHub sign-ins that run, by sandbox, with their account and the sender that
     /// cancels them (`github_cancel`).
     github_flows: Mutex<HashMap<String, (u64, watch::Sender<bool>)>>,
+    /// The repo flows that run, by sandbox (`open_repo`), with their number and the flag that
+    /// kills their CLI (`cancel_repo`).
+    repo_flows: Mutex<HashMap<String, (u64, Arc<AtomicBool>)>>,
+    /// Numbers the repo flows, so each is told apart from those before it.
+    repo_flow_count: std::sync::atomic::AtomicU64,
     /// Test only: the probe installs and Claude Code marks Opens started, so a test can wait
     /// for them.
     #[cfg(test)]
@@ -1282,6 +1347,7 @@ impl Core {
             watch_grace: WATCH_GRACE,
             adder: Arc::new(add_host),
             sessions: Arc::new(host_session),
+            projects: Arc::new(host_project),
             watches: std::sync::atomic::AtomicU64::new(0),
             clipboard: Arc::new(SecretClipboard::system()),
             emit,
@@ -1298,6 +1364,8 @@ impl Core {
             popover_shown: OnceLock::new(),
             settings: OnceLock::new(),
             github_flows: Mutex::new(HashMap::new()),
+            repo_flows: Mutex::new(HashMap::new()),
+            repo_flow_count: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             probe_tasks: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1324,6 +1392,14 @@ impl Core {
         self.seer = Arc::new(|_, _, _| HostSeen::CannotSay);
         self.adder = Arc::new(|_, _, _, _| HostAdded::NotTried("a test app has no CLI"));
         self.sessions = Arc::new(|_, _, _, _| HostSession::NotTried("a test app has no CLI"));
+        self.projects = Arc::new(|_, _, _, _, _, _| Project::NotTried("a test app has no CLI"));
+        self
+    }
+
+    /// Test only: finds and adds repos with `projects` instead of the ADE's app.
+    #[cfg(test)]
+    fn with_projects(mut self, projects: HostProjects) -> Core {
+        self.projects = projects;
         self
     }
 
@@ -2650,6 +2726,7 @@ impl Core {
                     address,
                     seen: None,
                     kind: None,
+                    repo: None,
                 };
                 let shown = connect || !done;
                 if shown {
@@ -2806,6 +2883,7 @@ impl Core {
             address: None,
             seen: None,
             kind: None,
+            repo: None,
         };
         self.show_next_step(account, step, true)?;
         let opened = self.open_with(account, h.setup_link, Some(&app));
@@ -2873,6 +2951,7 @@ impl Core {
             address: None,
             seen: None,
             kind: Some(kind),
+            repo: None,
         };
         match session {
             HostSession::Ready { created, .. } if same != Some(true) => {
@@ -3206,16 +3285,22 @@ impl Core {
             .update_in(account, |i| {
                 let key = (step.sandbox_id.clone(), step.ade);
                 i.data.steps_done.remove(&key);
+                let old = i.state.next_steps.iter().find(|s| s.is(&key.0, key.1));
                 // What the app said of the host stays until a new watch says otherwise, so the
                 // ticks do not blink off on every Open.
-                let seen = i
-                    .state
-                    .next_steps
-                    .iter()
-                    .find(|s| s.is(&key.0, key.1))
-                    .and_then(|s| s.seen);
+                let seen = old.and_then(|s| s.seen);
+                // The repo the user chose comes back with the repo step: its clone may run, and
+                // a step whose repo is ready stays so until Done. A failure is not shown again.
+                let repo = i
+                    .data
+                    .repos
+                    .get(&key.0)
+                    .filter(|r| {
+                        step.kind == Some(StepKind::AddRepo) && r.status != RepoStatus::Failed
+                    })
+                    .cloned();
                 i.state.next_steps.retain(|s| !s.is(&key.0, key.1));
-                i.state.next_steps.push(NextStepView { seen, ..step });
+                i.state.next_steps.push(NextStepView { seen, repo, ..step });
                 // As for a step that came before the user went to another screen or workspace:
                 // only one the screen shows holds the popover. A plain Open ends an earlier hold.
                 let hold = connect && i.steps_shown.show(&key.0) && i.in_view(&key.0);
@@ -3250,6 +3335,7 @@ impl Core {
                 i.state.next_steps.retain(|s| !s.is(id, ade));
                 i.data.steps_holding.remove(&(id.to_string(), ade));
                 i.data.steps_done.insert((id.to_string(), ade));
+                i.data.repos.remove(id);
             }
         });
     }
@@ -4076,6 +4162,313 @@ impl Core {
         });
     }
 
+    // ---- a GitHub repo for a host ADE (Paradev's repo step) ----
+
+    /// The user's GitHub repos, for the repo picker of sandbox `id`: wakes it, then asks
+    /// GitHub's CLI there once (`repos::list`). What that says of GitHub there goes in
+    /// `state.github`, as a check does (`check_github`). An error when gh is missing or not
+    /// signed in, or the list fails. Never on a timer.
+    pub async fn github_repos(self: &Arc<Self>, id: &str) -> Res<Vec<RepoView>> {
+        let (client, account) = self.signed_in()?;
+        let name = self.sandbox_name(account, id).await?;
+        let name = if name.is_empty() {
+            id.to_string()
+        } else {
+            name
+        };
+        sandbox::ensure_running(&client, id)
+            .await
+            .map_err(ErrorView::from)?;
+        let listed = repos::list(&client, id).await.map_err(|e| {
+            ErrorView::other(format!("Could not list your repos on GitHub: {e:#}."))
+        })?;
+        let known = match &listed {
+            repos::Listed::Missing => Github::Missing,
+            repos::Listed::SignedOut => Github::SignedOut,
+            repos::Listed::Repos { login, .. } => Github::SignedIn {
+                login: login.clone(),
+                just: None,
+            },
+        };
+        self.update_in(account, |i| {
+            if i.data.github.get(id).is_some_and(Github::signing) {
+                return;
+            }
+            let next = match (known, i.data.github.remove(id)) {
+                // The block of a sign-in just now stays until Done.
+                (Github::SignedIn { login, .. }, Some(Github::SignedIn { just, .. })) => {
+                    Github::SignedIn { login, just }
+                }
+                (g, _) => g,
+            };
+            i.data.github.insert(id.to_string(), next);
+            i.github_views();
+        });
+        match listed {
+            repos::Listed::Missing => Err(ErrorView::other(format!(
+                "GitHub CLI is not installed on {name}. Paste the URL of a public repo instead."
+            ))),
+            repos::Listed::SignedOut => Err(ErrorView::other(format!(
+                "GitHub is not signed in on {name}. Go back and click Sign in to GitHub."
+            ))),
+            repos::Listed::Repos { repos, .. } => Ok(repos),
+        }
+    }
+
+    fn repo_flows(&self) -> MutexGuard<'_, HashMap<String, (u64, Arc<AtomicBool>)>> {
+        self.repo_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Brings GitHub repo `repo` (`owner/name`, or its `https://github.com/` URL, checked by
+    /// `RepoName::parse`) to sandbox `id` as a project of its host ADE (Paradev), and opens the
+    /// app on it (`bring_repo`). It needs the sandbox's repo step (`StepKind::AddRepo`), whose
+    /// `repo` says how it goes: cloning, then ready until Done, or failed with why. One flow per
+    /// sandbox runs at a time: another click while one runs does nothing. Cancel
+    /// (`cancel_repo`) kills the app's CLI, and the flow ends with nothing more. A failure
+    /// goes on the step, and comes back as the error only when the step is gone.
+    pub async fn open_repo(self: &Arc<Self>, id: &str, repo: &str) -> Res<()> {
+        let ade = Ade::Paradev;
+        let Some(repo) = RepoName::parse(repo) else {
+            return Err(ErrorView::other(
+                "InstaADE clones only a GitHub repo: owner/repo or https://github.com/owner/repo.",
+            ));
+        };
+        let (client, account, has_step) = self.signed_in_with(|i| {
+            i.state
+                .next_steps
+                .iter()
+                .any(|s| s.is(id, ade) && s.kind == Some(StepKind::AddRepo))
+        })?;
+        if !has_step {
+            return Err(ErrorView::other(format!(
+                "Click Open in {} on the sandbox first.",
+                ade.name()
+            )));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let number = self.repo_flow_count.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut flows = self.repo_flows();
+            if flows
+                .get(id)
+                .is_some_and(|(_, s)| !s.load(Ordering::SeqCst))
+            {
+                return Ok(());
+            }
+            flows.insert(id.to_string(), (number, stop.clone()));
+        }
+        let cloning = RepoStepView {
+            full_name: repo.full_name(),
+            status: RepoStatus::Cloning,
+            error: None,
+        };
+        self.set_repo(account, id, ade, cloning);
+        let r = self
+            .bring_repo(ade, id, &client, account, &repo, &stop)
+            .await;
+        {
+            let mut flows = self.repo_flows();
+            if flows.get(id).is_some_and(|(n, _)| *n == number) {
+                flows.remove(id);
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            // Cancel put the step back to the choice already.
+            self.log(format!(
+                "{}: the clone of {repo} on sandbox {id} was cancelled",
+                ade.name()
+            ));
+            return Ok(());
+        }
+        let (status, error) = match &r {
+            Ok(()) => (RepoStatus::Ready, None),
+            Err(e) => {
+                self.log(format!(
+                    "{}: could not bring {repo} to sandbox {id}: {}",
+                    ade.name(),
+                    e.message
+                ));
+                (RepoStatus::Failed, Some(e.clone()))
+            }
+        };
+        let shown = self.set_repo(
+            account,
+            id,
+            ade,
+            RepoStepView {
+                full_name: repo.full_name(),
+                status,
+                error,
+            },
+        );
+        if shown { Ok(()) } else { r }
+    }
+
+    /// Puts `repo` on the repo step of sandbox `id` in `ade`, for a flow of `account`, and
+    /// keeps it for the step's next showing (`Data::repos`). False when the account changed or
+    /// the step is gone.
+    fn set_repo(&self, account: u64, id: &str, ade: Ade, repo: RepoStepView) -> bool {
+        self.update_in(account, |i| {
+            i.data.repos.insert(id.to_string(), repo.clone());
+            let step = i
+                .state
+                .next_steps
+                .iter_mut()
+                .find(|s| s.is(id, ade) && s.kind == Some(StepKind::AddRepo));
+            step.map(|s| s.repo = Some(repo)).is_some()
+        })
+        .unwrap_or(false)
+    }
+
+    /// The steps of `open_repo`:
+    /// 1. The app is found and checked before the sandbox is touched, then the sandbox wakes,
+    ///    and one exec reads its host id (`connect::host_link`).
+    /// 2. The app's CLI looks for the host's project of the repo (`ProjectAsk::Find`). When
+    ///    there is one, nothing clones.
+    /// 3. Else one exec looks at the repo's folder on the sandbox (`repos::folder`). Nothing
+    ///    there: the CLI clones the repo there. The repo's own clone: the CLI makes it a
+    ///    project. Anything else: an error that names the folder, and nothing clones.
+    /// 4. The CLI ran for seconds or minutes, so the app is found and checked again. The link
+    ///    is made from the project id the CLI gave, so, as for the session link
+    ///    (`open_running_host`), it opens only in the same bundle at a version read before and
+    ///    after the CLI and found equal, and only for an id in the form the CLI gives
+    ///    (`ade::Projects::link`). Nothing opens once the user cancelled.
+    async fn bring_repo(
+        self: &Arc<Self>,
+        ade: Ade,
+        id: &str,
+        client: &Client,
+        account: u64,
+        repo: &RepoName,
+        stop: &Arc<AtomicBool>,
+    ) -> Res<()> {
+        let Open::Host(ade::Host {
+            projects: Some(projects),
+            ..
+        }) = ade.open()
+        else {
+            return Err(ErrorView::other(format!("{} has no projects", ade.name())));
+        };
+        let app = self.checked_app(ade).await?;
+        let name = self.sandbox_name(account, id).await?;
+        let name = if name.is_empty() {
+            id.to_string()
+        } else {
+            name
+        };
+        sandbox::ensure_running(client, id)
+            .await
+            .map_err(ErrorView::from)?;
+        let host = connect::host_link(client, ade, id)
+            .await
+            .map_err(ErrorView::from)?;
+        let version = local_version(ade, &app).await;
+        // The CLI reaches the host through the app's relay, and a clone can take minutes: off
+        // the async runtime.
+        let cli = |ask: ProjectAsk| {
+            let run = self.projects.clone();
+            let (app, host_id) = (app.clone(), host.host_id.clone());
+            let (repo, stop) = (repo.clone(), stop.clone());
+            async move {
+                tokio::task::spawn_blocking(move || run(ade, &app, &host_id, &repo, ask, &stop))
+                    .await
+                    .unwrap_or_else(|_| Project::Failed("The CLI run stopped".into()))
+            }
+        };
+        let failed = |p: Project| match p {
+            Project::NotTried(why) => {
+                ErrorView::other(format!("Could not add {repo} in {}: {why}.", ade.name()))
+            }
+            Project::Failed(why) => {
+                ErrorView::other(format!("{}'s CLI could not add {repo}: {why}.", ade.name()))
+            }
+            _ => ErrorView::other(format!("{}'s CLI made no project of {repo}.", ade.name())),
+        };
+        let project = match cli(ProjectAsk::Find).await {
+            Project::Ready(project) => project,
+            Project::Missing if !stop.load(Ordering::SeqCst) => {
+                let folder = repos::folder(client, id, repo).await.map_err(|e| {
+                    ErrorView::other(format!(
+                        "Could not look at {} on {name}: {e:#}.",
+                        repo.folder()
+                    ))
+                })?;
+                let ask = match folder {
+                    Folder::Absent => ProjectAsk::Clone,
+                    Folder::Same => ProjectAsk::Import,
+                    Folder::Other => {
+                        return Err(ErrorView::other(format!(
+                            "{} on {name} is not a clone of {repo}, so InstaADE cloned nothing. Move or rename it, then choose the repo again.",
+                            repo.folder()
+                        )));
+                    }
+                };
+                if stop.load(Ordering::SeqCst) {
+                    return Err(ErrorView::other("Cancelled"));
+                }
+                match cli(ask).await {
+                    Project::Ready(project) => project,
+                    other => return Err(failed(other)),
+                }
+            }
+            other => return Err(failed(other)),
+        };
+        let checked = self.checked_app(ade).await?;
+        let after = local_version(ade, &checked).await;
+        let same = if checked != app {
+            Some(false)
+        } else {
+            match (version, after) {
+                (Some(before), Some(now)) => Some(before == now),
+                _ => None,
+            }
+        };
+        match same {
+            Some(true) => {}
+            None => return Err(not_verified(ade)),
+            Some(false) => {
+                return Err(ErrorView::other(format!(
+                    "{n} changed while InstaADE added {repo}. Click Choose a repo and pick it again to open it in {n}.",
+                    n = ade.name()
+                )));
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Err(ErrorView::other("Cancelled"));
+        }
+        let link = (projects.link)(&host.host_id, &project).ok_or_else(|| {
+            ErrorView::other(format!(
+                "{}'s CLI gave a project id InstaADE does not know.",
+                ade.name()
+            ))
+        })?;
+        self.open_with(account, &link, Some(&checked))
+    }
+
+    /// Cancel on the clone of a repo on sandbox `id`: kills the app's CLI, and the step offers
+    /// the choice again at once. The host may still finish a clone the CLI started.
+    pub fn cancel_repo(&self, id: &str) {
+        if let Some((_, stop)) = self.repo_flows().get(id) {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let cloning = |r: &RepoStepView| r.status == RepoStatus::Cloning;
+        self.update(|i| {
+            if i.data.repos.get(id).is_some_and(cloning) {
+                i.data.repos.remove(id);
+            }
+            for s in i
+                .state
+                .next_steps
+                .iter_mut()
+                .filter(|s| s.sandbox_id == id && s.repo.as_ref().is_some_and(cloning))
+            {
+                s.repo = None;
+            }
+        });
+    }
+
     /// The SSH login command to show and copy, with the sandbox's ordinary token: the user
     /// runs it, and it wakes the sandbox. The details view shows a failure next to the SSH row,
     /// so this leaves `state.error` alone.
@@ -4272,6 +4665,7 @@ mod tests {
             github: HashMap::new(),
             github_later: HashSet::new(),
             github_holding: HashSet::new(),
+            repos: HashMap::new(),
         }
     }
 
@@ -4328,6 +4722,7 @@ mod tests {
                 address: Some("ssh://instabox-name-a".into()),
                 seen: None,
                 kind: None,
+                repo: None,
             },
             NextStepView {
                 sandbox_id: "f".into(),
@@ -4336,6 +4731,7 @@ mod tests {
                 address: None,
                 seen: None,
                 kind: None,
+                repo: None,
             },
         ];
         // GitHub on b and d, which this workspace's list does not show, so the UI tests that
@@ -7348,6 +7744,7 @@ mod tests {
             address: None,
             seen: None,
             kind: None,
+            repo: None,
         }
     }
 
@@ -7417,6 +7814,18 @@ mod tests {
         adder: Option<HostAdder>,
         sessions: Option<HostSessions>,
     ) -> ParadevCore {
+        paradev_core_all(base, here, adder, sessions, None)
+    }
+
+    /// `paradev_core_full`, whose Paradev app finds and adds repos with `projects` when there
+    /// is one.
+    fn paradev_core_all(
+        base: &Url,
+        here: CmuxHere,
+        adder: Option<HostAdder>,
+        sessions: Option<HostSessions>,
+        projects: Option<HostProjects>,
+    ) -> ParadevCore {
         let dir = tempfile::tempdir().unwrap();
         let id = if here == CmuxHere::OtherId {
             "com.superset.desktop.canary"
@@ -7453,6 +7862,9 @@ mod tests {
         }
         if let Some(sessions) = sessions {
             core = core.with_sessions(sessions);
+        }
+        if let Some(projects) = projects {
+            core = core.with_projects(projects);
         }
         let core = Arc::new(core);
         sign_in_as(&core, base, 7);
@@ -8262,6 +8674,499 @@ mod tests {
         assert!(core.logs.lock().unwrap().iter().any(
             |l| l == "Paradev: Paradev's CLI is not signed in, so its new-workspace page opens"
         ));
+    }
+
+    // ---- a GitHub repo for Paradev's repo step ----
+
+    const REPO_PROJECT: &str = "f2755cf1-1654-4a5b-928c-4d55cc93b399";
+    /// The link to the stand-in's project, on the host of `paradev_server`'s sandbox.
+    const REPO_LINK: &str = "superset://new-workspace?host=977b9d5310b351a8e85d4a4b333d5481&projectId=f2755cf1-1654-4a5b-928c-4d55cc93b399";
+
+    /// What the stand-in for Paradev's projects got: the app, the host id, the repo and the ask.
+    type ProjectCalls = Arc<Mutex<Vec<(PathBuf, String, String, ProjectAsk)>>>;
+
+    /// A stand-in for Paradev's CLI that answers each ask with `answer`, and records it.
+    fn paradev_projects(
+        answer: impl Fn(ProjectAsk, &AtomicBool) -> Project + Send + Sync + 'static,
+    ) -> (HostProjects, ProjectCalls) {
+        let calls: ProjectCalls = Arc::new(Mutex::new(Vec::new()));
+        let sink = calls.clone();
+        let projects: HostProjects = Arc::new(move |ade, app, host_id, repo, ask, stop| {
+            assert_eq!(ade, Ade::Paradev);
+            sink.lock().unwrap().push((
+                app.to_path_buf(),
+                host_id.to_string(),
+                repo.full_name(),
+                ask,
+            ));
+            answer(ask, stop)
+        });
+        (projects, calls)
+    }
+
+    /// `paradev_marked`'s sandbox, whose exec answers the folder check with `folder`, the
+    /// lines the check prints.
+    async fn repo_server(folder: &str) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = paradev_marked().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("folder=absent"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": folder, "stderr": "", "exitCode": 0}),
+                ),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        (server, base)
+    }
+
+    /// The folder checks sandbox `m1` got.
+    async fn folder_checks(server: &wiremock::MockServer) -> usize {
+        received(server)
+            .await
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains("folder=absent"))
+            .count()
+    }
+
+    /// A signed-in core whose sandbox `m1` shows Paradev's repo step, and whose Paradev app
+    /// finds and adds repos with `projects`.
+    async fn repo_core(base: &Url, projects: HostProjects) -> ParadevCore {
+        let p = paradev_core_all(base, CmuxHere::Real, None, None, Some(projects));
+        p.core.refresh(false).await;
+        p.core
+            .update(|i| i.state.next_steps.push(paradev_step_of(StepKind::AddRepo)));
+        p
+    }
+
+    /// The repo step of `m1` with `octocat/Hello-World` at `status`.
+    fn repo_step(status: RepoStatus, error: Option<&str>) -> NextStepView {
+        NextStepView {
+            repo: Some(RepoStepView {
+                full_name: "octocat/Hello-World".into(),
+                status,
+                error: error.map(ErrorView::other),
+            }),
+            ..paradev_step_of(StepKind::AddRepo)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repo_the_host_has_as_a_project_opens_without_a_clone() {
+        let (server, base) = repo_server("folder=absent\n").await;
+        let (projects, calls) = paradev_projects(|ask, _| match ask {
+            ProjectAsk::Find => Project::Ready(REPO_PROJECT.into()),
+            _ => panic!("nothing clones"),
+        });
+        let ParadevCore {
+            core,
+            opened,
+            app,
+            _dir,
+            ..
+        } = repo_core(&base, projects).await;
+        // The pasted URL, in its plain form.
+        let r = core
+            .open_repo("m1", "https://github.com/octocat/Hello-World.git")
+            .await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(
+                app.clone(),
+                PARADEV_HOST_ID.to_string(),
+                "octocat/Hello-World".to_string(),
+                ProjectAsk::Find
+            )]
+        );
+        assert_eq!(folder_checks(&server).await, 0);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [format!("{REPO_LINK} in {}", app.display())]
+        );
+        assert_eq!(
+            core.state().next_steps,
+            [repo_step(RepoStatus::Ready, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repo_not_on_the_host_clones_into_its_folder_or_is_imported_from_it() {
+        let same = "folder=git\norigin=https://github.com/octocat/Hello-World.git\n";
+        for (folder, want) in [
+            ("folder=absent\n", ProjectAsk::Clone),
+            (same, ProjectAsk::Import),
+        ] {
+            let (server, base) = repo_server(folder).await;
+            let (projects, calls) = paradev_projects(|ask, _| match ask {
+                ProjectAsk::Find => Project::Missing,
+                _ => Project::Ready(REPO_PROJECT.into()),
+            });
+            let ParadevCore {
+                core,
+                opened,
+                app,
+                _dir,
+                ..
+            } = repo_core(&base, projects).await;
+            assert_eq!(core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
+            let asks: Vec<ProjectAsk> = calls.lock().unwrap().iter().map(|c| c.3).collect();
+            assert_eq!(asks, [ProjectAsk::Find, want], "{folder}");
+            assert_eq!(folder_checks(&server).await, 1);
+            assert_eq!(
+                *opened.lock().unwrap(),
+                [format!("{REPO_LINK} in {}", app.display())]
+            );
+            assert_eq!(
+                core.state().next_steps,
+                [repo_step(RepoStatus::Ready, None)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_of_something_else_clones_nothing_and_says_which() {
+        for folder in [
+            "folder=other\n",
+            "folder=git\norigin=https://github.com/octocat/Other.git\n",
+        ] {
+            let (_server, base) = repo_server(folder).await;
+            let (projects, calls) = paradev_projects(|ask, _| match ask {
+                ProjectAsk::Find => Project::Missing,
+                _ => panic!("nothing clones"),
+            });
+            let ParadevCore {
+                core, opened, _dir, ..
+            } = repo_core(&base, projects).await;
+            assert_eq!(core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            assert!(opened.lock().unwrap().is_empty());
+            assert_eq!(
+                core.state().next_steps,
+                [repo_step(
+                    RepoStatus::Failed,
+                    Some(
+                        "/data/home/Hello-World on dev 1 is not a clone of octocat/Hello-World, so InstaADE cloned nothing. Move or rename it, then choose the repo again."
+                    )
+                )],
+                "{folder}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_untried_clone_shows_why_on_the_step_and_opens_nothing() {
+        for (answer, want) in [
+            (
+                Project::Failed("It did not finish within 10 minutes".into()),
+                "Paradev's CLI could not add octocat/Hello-World: It did not finish within 10 minutes.",
+            ),
+            (
+                Project::NotTried("Paradev's CLI is not signed in"),
+                "Could not add octocat/Hello-World in Paradev: Paradev's CLI is not signed in.",
+            ),
+            // A project id the link would not take.
+            (
+                Project::Ready("superset://evil".into()),
+                "Paradev's CLI gave a project id InstaADE does not know.",
+            ),
+        ] {
+            let (_server, base) = repo_server("folder=absent\n").await;
+            let says = answer.clone();
+            let (projects, _) = paradev_projects(move |ask, _| match ask {
+                ProjectAsk::Find => Project::Missing,
+                _ => says.clone(),
+            });
+            let ParadevCore {
+                core, opened, _dir, ..
+            } = repo_core(&base, projects).await;
+            assert_eq!(core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
+            assert!(opened.lock().unwrap().is_empty(), "{answer:?}");
+            assert_eq!(
+                core.state().next_steps,
+                [repo_step(RepoStatus::Failed, Some(want))],
+                "{answer:?}"
+            );
+            // The step shows it: not the app's error line too.
+            assert_eq!(core.state().error, None);
+        }
+        // A list in a form InstaADE does not know clones nothing.
+        let (server, base) = repo_server("folder=absent\n").await;
+        let (projects, calls) = paradev_projects(|_, _| {
+            Project::Failed(
+                "Paradev's CLI listed the projects in a form InstaADE does not know".into(),
+            )
+        });
+        let ParadevCore {
+            core, opened, _dir, ..
+        } = repo_core(&base, projects).await;
+        assert_eq!(core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(folder_checks(&server).await, 0);
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_the_clone_and_puts_the_choice_back_at_once() {
+        let (_server, base) = repo_server("folder=absent\n").await;
+        let (projects, calls) = paradev_projects(|ask, stop| match ask {
+            ProjectAsk::Find => Project::Missing,
+            _ => {
+                // A clone that runs until it is killed.
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Project::Stopped
+            }
+        });
+        let ParadevCore {
+            core, opened, _dir, ..
+        } = repo_core(&base, projects).await;
+        let c = core.clone();
+        let flow = tokio::spawn(async move { c.open_repo("m1", "octocat/Hello-World").await });
+        let until = Instant::now() + Duration::from_secs(5);
+        while calls.lock().unwrap().len() < 2 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            core.state().next_steps,
+            [repo_step(RepoStatus::Cloning, None)]
+        );
+        // A second pick while it clones does nothing.
+        assert_eq!(core.open_repo("m1", "octocat/Other").await, Ok(()));
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        core.cancel_repo("m1");
+        assert_eq!(
+            core.state().next_steps,
+            [paradev_step_of(StepKind::AddRepo)]
+        );
+        assert_eq!(flow.await.unwrap(), Ok(()));
+        assert!(opened.lock().unwrap().is_empty());
+        assert_eq!(
+            core.state().next_steps,
+            [paradev_step_of(StepKind::AddRepo)]
+        );
+        // Another pick runs again.
+        assert!(core.repo_flows().is_empty());
+    }
+
+    /// As for the session link: the project's link comes from the CLI of the app checked
+    /// before, so it opens only in that same bundle at the same version, checked again after
+    /// the CLI.
+    #[tokio::test]
+    async fn a_project_link_opens_only_in_the_app_whose_cli_gave_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let id = ade::paradev::BUNDLE_ID;
+        for change in [AppChange::Fails, AppChange::Moves, AppChange::Updates] {
+            let (_server, base) = repo_server("folder=absent\n").await;
+            let dir = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let first =
+                ade::paradev::test_bundle_named(dir.path(), "Paradev.app", id, "2.0.12", false);
+            let second =
+                ade::paradev::test_bundle_named(other.path(), "Paradev.app", id, "2.0.13", false);
+            let found = Arc::new(Mutex::new(first.clone()));
+            let passes = Arc::new(AtomicBool::new(true));
+            let (core, opened) = recording_core(
+                base.clone(),
+                Arc::new(MemoryKeyStore::default()),
+                Arc::new(MemorySshStore::default()),
+                PathBuf::from("/nonexistent"),
+            );
+            let (f, p) = (found.clone(), passes.clone());
+            let core = core.with_apps(
+                Arc::new(move |ade| (ade == Ade::Paradev).then(|| f.lock().unwrap().clone())),
+                Arc::new(move |ade, path| {
+                    ade == Ade::Paradev
+                        && p.load(SeqCst)
+                        && ade::paradev::verify_with(path, |_| true)
+                }),
+            );
+            let (f, p, cli_app, folder) = (
+                found.clone(),
+                passes.clone(),
+                first.clone(),
+                dir.path().to_path_buf(),
+            );
+            let (projects, _) = paradev_projects(move |ask, _| {
+                if ask == ProjectAsk::Find {
+                    return Project::Missing;
+                }
+                match change {
+                    AppChange::Fails => p.store(false, SeqCst),
+                    AppChange::Moves => *f.lock().unwrap() = second.clone(),
+                    AppChange::Updates => {
+                        ade::paradev::test_bundle_named(
+                            &folder,
+                            "Paradev.app",
+                            id,
+                            "2.0.13",
+                            false,
+                        );
+                    }
+                }
+                Project::Ready(REPO_PROJECT.into())
+            });
+            let cli: HostProjects = Arc::new(move |ade, app, host, repo, ask, stop| {
+                assert_eq!(app, cli_app, "the CLI of the app checked before");
+                projects(ade, app, host, repo, ask, stop)
+            });
+            let core = Arc::new(core.with_projects(cli));
+            sign_in_as(&core, &base, 7);
+            core.refresh(false).await;
+            core.update(|i| i.state.next_steps.push(paradev_step_of(StepKind::AddRepo)));
+            assert_eq!(core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
+            assert!(opened.lock().unwrap().is_empty(), "{change:?}");
+            let want = match change {
+                AppChange::Fails => {
+                    "Could not verify the Paradev app. Install it again from its official download."
+                }
+                _ => {
+                    "Paradev changed while InstaADE added octocat/Hello-World. Click Choose a repo and pick it again to open it in Paradev."
+                }
+            };
+            assert_eq!(
+                core.state().next_steps,
+                [repo_step(RepoStatus::Failed, Some(want))],
+                "{change:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repo_needs_the_repo_step_and_a_github_repo() {
+        let (server, base) = repo_server("folder=absent\n").await;
+        let (projects, calls) = paradev_projects(|_, _| Project::Ready(REPO_PROJECT.into()));
+        let ParadevCore {
+            core, opened, _dir, ..
+        } = repo_core(&base, projects).await;
+        for text in [
+            "git@github.com:octocat/Hello-World.git",
+            "ext::sh -c touch% /tmp/pwned",
+            "https://gitlab.com/octocat/Hello-World",
+            "octocat/Hello-World/../x",
+            "file:///data/home/x",
+        ] {
+            assert_eq!(
+                core.open_repo("m1", text).await.unwrap_err().message,
+                "InstaADE clones only a GitHub repo: owner/repo or https://github.com/owner/repo.",
+                "{text}"
+            );
+        }
+        // Without the repo step, nothing runs.
+        core.dismiss_next_step("m1", Ade::Paradev);
+        assert_eq!(
+            core.open_repo("m1", "octocat/Hello-World")
+                .await
+                .unwrap_err()
+                .message,
+            "Click Open in Paradev on the sandbox first."
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(opened.lock().unwrap().is_empty());
+        assert_eq!(folder_checks(&server).await, 0);
+    }
+
+    /// The repo the user chose stays on the repo step when an Open in Paradev shows it again,
+    /// so a step whose repo is ready stays green until Done.
+    #[tokio::test]
+    async fn a_ready_repo_stays_on_its_step_through_an_open_until_done() {
+        let (_server, base) = repo_server("folder=absent\n").await;
+        let (sessions, _) = paradev_sessions(ready(false));
+        let (projects, _) = paradev_projects(|_, _| Project::Ready(REPO_PROJECT.into()));
+        let p = paradev_core_all(&base, CmuxHere::Real, None, Some(sessions), Some(projects));
+        p.core.refresh(false).await;
+        assert_eq!(p.core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        assert_eq!(
+            p.core.state().next_steps,
+            [paradev_step_of(StepKind::AddRepo)]
+        );
+        assert_eq!(p.core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
+        assert_eq!(p.core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        assert_eq!(
+            p.core.state().next_steps,
+            [repo_step(RepoStatus::Ready, None)]
+        );
+        p.core.dismiss_next_step("m1", Ade::Paradev);
+        assert_eq!(p.core.state().next_steps, []);
+    }
+
+    /// `paradev_marked`'s sandbox, whose exec answers the repo list with `stdout` and `code`.
+    async fn list_server(stdout: &str, code: i32) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = paradev_marked().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("user/repos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"stdout": stdout, "stderr": "HTTP 401: Bad credentials", "exitCode": code}),
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        (server, base)
+    }
+
+    #[tokio::test]
+    async fn the_repo_list_comes_from_gh_on_the_sandbox_and_says_who_is_signed_in() {
+        let out = "login=octocat\n[{\"full_name\":\"octocat/Hello-World\",\"private\":true,\"fork\":false,\"updated_at\":\"2026-11-30T22:47:30Z\"}]\n";
+        let (_server, base) = list_server(out, 0).await;
+        let p = paradev_core(&base, CmuxHere::Real);
+        p.core.refresh(false).await;
+        let repos = p.core.github_repos("m1").await.unwrap();
+        assert_eq!(
+            repos,
+            [RepoView {
+                full_name: "octocat/Hello-World".into(),
+                private: true,
+                fork: false,
+                updated_at: "2026-11-30T22:47:30Z".into(),
+            }]
+        );
+        let g = p.core.state().github;
+        assert_eq!(
+            (g[0].status, g[0].login.as_deref()),
+            (GithubStatus::SignedIn, Some("octocat"))
+        );
+        for (code, want, status) in [
+            (
+                github::SIGNED_OUT,
+                "GitHub is not signed in on dev 1. Go back and click Sign in to GitHub.",
+                GithubStatus::SignedOut,
+            ),
+            (
+                github::NO_GH,
+                "GitHub CLI is not installed on dev 1. Paste the URL of a public repo instead.",
+                GithubStatus::Missing,
+            ),
+            (
+                1,
+                "Could not list your repos on GitHub: HTTP 401: Bad credentials.",
+                GithubStatus::SignedIn,
+            ),
+        ] {
+            let (_server, base) = list_server("", code).await;
+            let p = paradev_core(&base, CmuxHere::Real);
+            p.core.refresh(false).await;
+            p.core.update(|i| {
+                i.data.github.insert(
+                    "m1".into(),
+                    Github::SignedIn {
+                        login: Some("octocat".into()),
+                        just: None,
+                    },
+                );
+                i.github_views();
+            });
+            let e = p.core.github_repos("m1").await.unwrap_err();
+            assert_eq!(e.message, want);
+            assert_eq!(p.core.state().github[0].status, status, "{code}");
+        }
     }
 
     /// The GitHub checks that ran on sandbox `m1`.
@@ -9624,6 +10529,7 @@ mod tests {
             address: address.map(str::to_string),
             seen: None,
             kind: None,
+            repo: None,
         }
     }
 

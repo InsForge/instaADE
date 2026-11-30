@@ -25,9 +25,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const orca: NextStepView = { sandboxId: "e", ade: "orca", alias: "instabox-dev-1", address: null, seen: null, kind: null };
-const paseo: NextStepView = { sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1", seen: null, kind: null };
-const paradev: NextStepView = { sandboxId: "f", ade: "paradev", alias: null, address: null, seen: null, kind: null };
+const orca: NextStepView = { sandboxId: "e", ade: "orca", alias: "instabox-dev-1", address: null, seen: null, kind: null, repo: null };
+const paseo: NextStepView = { sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1", seen: null, kind: null, repo: null };
+const paradev: NextStepView = { sandboxId: "f", ade: "paradev", alias: null, address: null, seen: null, kind: null, repo: null };
 
 function show(nextSteps: NextStepView[]) {
   const state: AppState = { ...(structuredClone(fixture) as AppState), progress: null, oldApp: null, error: null, update: null, t3Switch: null, nextSteps };
@@ -77,17 +77,9 @@ test("next steps: Paradev's names the button on this screen and copies nothing, 
   for (const ade of ["t3", "cmux", "herdr"] as const) expect(stepText({ ...paradev, ade })).toBeNull();
 });
 
-test("next steps: once Paradev's session opens, the step says how to bring a repo, and names GitHub only when it is not signed in", () => {
-  const repo = { ...paradev, kind: "addRepo" as const };
-  const clone = "In Paradev, click Add project → Clone from URL and pick it";
-  const steps = (github: GitHubHint) => stepText(repo, "Connect", github)!.steps;
-  expect(stepText(repo)!.title).toBe("Bring your repo to Paradev");
-  expect(steps("signedIn")).toEqual([clone]);
-  expect(steps("below")).toEqual(["Click Sign in to GitHub below", clone]);
-  expect(steps("details")).toEqual(["In this sandbox's details, click Sign in under GitHub", clone]);
-  // No GitHub CLI on the sandbox: InstaADE cannot sign it in.
-  expect(steps("missing")).toEqual([clone]);
-  expect(stepText(repo)!.copy).toBeNull();
+test("next steps: Paradev's repo step has no plain text: its own block brings the repo", () => {
+  // ParadevRepoStep.test.tsx covers that block.
+  expect(stepText({ ...paradev, kind: "addRepo" })).toBeNull();
 });
 
 test("next steps: when Paradev cannot make the session, the step points at the GitHub sign-in, which sets git's name and email", () => {
@@ -127,17 +119,6 @@ test("next steps: where GitHub is signed in follows what the app last checked", 
   const paused = base.sandboxes.map((s) => (s.id === "f" ? { ...s, state: "paused" as const } : s));
   expect(hint([github("signedOut")], paused)).toBe("details");
   for (const status of ["starting", "stopping", "signing"] as const) expect(hint([github(status, true)])).toBe("below");
-});
-
-test("next steps: Paradev's repo step on a row drops the GitHub step once GitHub is signed in", async () => {
-  const state = show([{ ...paradev, kind: "addRepo" }]);
-  await screen.findByText("name-f");
-  const step = () => within(rowOf("name-f")).getByRole("region", { name: "Bring your repo to Paradev" });
-  expect(within(step()).getByText("In this sandbox's details, click Sign in under GitHub")).toBeTruthy();
-  const signedIn: GithubView = { sandboxId: "f", status: "signedIn", login: "octocat", code: null, url: null, copied: false, commitsAs: null, later: false };
-  act(() => emit({ ...state, github: [signedIn] }));
-  expect(within(step()).queryByText(/Sign in/)).toBeNull();
-  expect(within(step()).getByText("In Paradev, click Add project → Clone from URL and pick it")).toBeTruthy();
 });
 
 test("next steps: each shows on its own row, in plain short sentences", async () => {

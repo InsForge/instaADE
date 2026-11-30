@@ -66,6 +66,7 @@ Every **Open in** wakes the sandbox first.
   - First time: in Orca, open **Settings** → **SSH Hosts**, connect the host InstaADE names, and open `/data/home`. Not listed? Click **Sync ~/.ssh/config** (**Import** in older Orca). Removed it in Orca before? **…** → **Restore removed hosts**. On macOS, InstaADE ticks the steps as Orca reports them.
 - **[Paradev](docs/ades.md#paradev-macos)** · macOS, not the Canary build
   - **Install Paradev** has Paradev's CLI set the sandbox up as a host, then opens a session on it in Paradev. This needs the CLI signed in once: run `paradev auth login` in a Paradev terminal.
+  - Then **Choose a repo** on the sandbox: InstaADE clones the repo you pick on the sandbox and opens it in Paradev.
   - Without that, **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings. Click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
 - **[Paseo](docs/ades.md#paseo)** · macOS, Windows
   - Installs the Paseo daemon on the sandbox, adds it as an SSH host and starts Paseo. On macOS it copies the address; on Windows, click **Copy** on the sandbox's next step in InstaADE.

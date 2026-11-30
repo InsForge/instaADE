@@ -13,6 +13,7 @@ pub mod login;
 pub mod mcp;
 pub mod old_app;
 pub mod process;
+pub mod repos;
 pub mod sandbox;
 pub mod settings;
 pub mod ssh;
@@ -293,6 +294,9 @@ pub fn run() {
             commands::github_open_page,
             commands::github_done,
             commands::github_later,
+            commands::github_repos,
+            commands::open_repo,
+            commands::cancel_repo,
             commands::ssh_command,
             commands::open_ssh,
             commands::add_mcp,

@@ -10,10 +10,12 @@ pub mod paseo;
 pub mod t3;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::repos::RepoName;
 use crate::ssh::Kind;
 
 /// Every ADE the app knows, in the order the app lists them.
@@ -150,6 +152,46 @@ pub struct Host {
     pub add: Option<AddHost>,
     /// None: the app has no sessions.
     pub session: Option<OpenSession>,
+    /// None: the app's CLI cannot add a repo to the host as a project.
+    pub projects: Option<Projects>,
+}
+
+/// What a host ADE's CLI can do with a GitHub repo on the host (Paradev's projects).
+#[derive(Debug, Clone, Copy)]
+pub struct Projects {
+    /// Runs the CLI in the desktop app at the path, for the repo on the host with the id. It
+    /// blocks for up to minutes, and kills the CLI once the flag is set.
+    pub run: fn(&Path, &str, &RepoName, ProjectAsk, &AtomicBool) -> Project,
+    /// The link that opens the app on the project with the id, on the host with the id. None
+    /// for an id not in the form the CLI gives.
+    pub link: fn(&str, &str) -> Option<String>,
+}
+
+/// What InstaADE asks a host ADE's CLI to do with a repo (`Projects::run`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectAsk {
+    /// Find the host's project of the repo. It only reads.
+    Find,
+    /// Clone the repo into its folder on the sandbox (`RepoName::folder`) as a new project.
+    Clone,
+    /// The repo is in its folder on the sandbox already: make that folder a project.
+    Import,
+}
+
+/// What a host ADE's CLI did with a repo (`Projects::run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Project {
+    /// It did not try, for the reason given: no CLI, one without projects, or one that is not
+    /// signed in. Nothing reached the host.
+    NotTried(&'static str),
+    /// `ProjectAsk::Find`: the host has no project of the repo.
+    Missing,
+    /// The project's id, checked to be in the form the CLI gives.
+    Ready(String),
+    /// It failed or ran past its limit. Why, in a form that holds no secret.
+    Failed(String),
+    /// The user cancelled, and the CLI was killed. The host may finish what it started.
+    Stopped,
 }
 
 /// Has the CLI in the desktop app at the path add the sandbox as a host over the SSH login,

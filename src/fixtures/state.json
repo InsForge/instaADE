@@ -162,7 +162,8 @@
       "alias": "instabox-name-a",
       "address": "ssh://instabox-name-a",
       "seen": null,
-      "kind": null
+      "kind": null,
+      "repo": null
     },
     {
       "sandboxId": "f",
@@ -170,7 +171,8 @@
       "alias": null,
       "address": null,
       "seen": null,
-      "kind": null
+      "kind": null,
+      "repo": null
     }
   ],
   "github": [

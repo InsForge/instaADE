@@ -138,14 +138,14 @@ export async function invokePreview(command: string, args: Record<string, unknow
       if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
       // Paradev sets the host up itself, so the app hands the setup over and marks nothing yet.
       if (ade === "paradev") {
-        showStep({ sandboxId: sandbox.id, ade, alias: null, address: null, seen: null, kind: null });
+        showStep({ sandboxId: sandbox.id, ade, alias: null, address: null, seen: null, kind: null, repo: null });
         break;
       }
       patchSandbox({ ades: [...new Set<AdeId>([...sandbox.ades, ade])],
         ...(ade === "t3" ? { connected: true, t3Version: state.t3 } : {}) });
       const alias = `instabox-${sandbox.name}`;
-      if (ade === "orca") showStep({ sandboxId: sandbox.id, ade, alias, address: null, seen: null, kind: null });
-      if (ade === "paseo") showStep({ sandboxId: sandbox.id, ade, alias, address: `ssh://${alias}`, seen: null, kind: null });
+      if (ade === "orca") showStep({ sandboxId: sandbox.id, ade, alias, address: null, seen: null, kind: null, repo: null });
+      if (ade === "paseo") showStep({ sandboxId: sandbox.id, ade, alias, address: `ssh://${alias}`, seen: null, kind: null, repo: null });
       break;
     }
     case "reinstall_t3": patchSandbox({ updatePending: false, t3Version: state.t3 }); break;

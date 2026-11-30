@@ -129,6 +129,32 @@ export interface NextStepView {
   /** Paradev's step once its host runs: addRepo once the sandbox's session opened, gitIdentity
    * when the session needs git's name and email. null: the ADE's first step. */
   kind: "addRepo" | "gitIdentity" | null;
+  /** addRepo: the repo the user chose in InstaADE and how its clone goes. null: none chosen
+   * yet, or the user cancelled. */
+  repo: RepoStepView | null;
+}
+
+/**
+ * The repo the user chose on Paradev's repo step (Rust: `app::RepoStepView`). cloning:
+ * Paradev's CLI finds, clones or imports it on the host. ready: Paradev opened it; the step
+ * stays until Done. failed: the user chooses again.
+ */
+export interface RepoStepView {
+  /** owner/name on GitHub. */
+  fullName: string;
+  status: "cloning" | "ready" | "failed";
+  /** failed: why. */
+  error: ErrorView | null;
+}
+
+/** A repo the user can open, as GitHub's CLI on the sandbox lists it (Rust: `repos::RepoView`). */
+export interface GitHubRepo {
+  /** owner/name. */
+  fullName: string;
+  private: boolean;
+  fork: boolean;
+  /** When GitHub last saw it change, such as 2026-11-30T22:47:30Z. */
+  updatedAt: string;
 }
 
 /**

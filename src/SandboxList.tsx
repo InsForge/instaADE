@@ -60,6 +60,8 @@ export interface ListActions {
   /** Sets the ADE up on the sandbox, then opens it. */
   onConnect: (id: string, ade: AdeId) => void;
   onDetails: (id: string) => void;
+  /** Opens the repo picker of Paradev's repo step on the sandbox. */
+  onChooseRepo: (id: string) => void;
   onMenu: (id: string, anchor: HTMLElement) => void;
   onAgentStatus: OnAgentStatus;
 }
@@ -73,7 +75,7 @@ interface RowProps extends ListActions {
   menuOpen: boolean;
 }
 
-function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onMenu, onAgentStatus }: RowProps) {
+function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onChooseRepo, onMenu, onAgentStatus }: RowProps) {
   const line = rowLine(s, state, agents, mode);
   const busy = BUSY.includes(s.state);
   const adeNeedsUpdate = s.updatePending || s.desktopBehind;
@@ -144,7 +146,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onMe
         ) : null}
       </div>
       {line?.kind === "progress" && <Progress state={state} run={run} mode={mode} onConnect={onConnect} />}
-      <NextSteps state={state} id={s.id} run={run} connect={line?.kind === "install" ? line.ade : undefined} />
+      <NextSteps state={state} id={s.id} run={run} connect={line?.kind === "install" ? line.ade : undefined} onChooseRepo={onChooseRepo} />
       <GitHubStep state={state} id={s.id} run={run} />
       {line?.kind === "agent" && (
         <Line tone="amber" text={`${line.label} needs a sign-in`}>
