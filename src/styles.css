@@ -1778,3 +1778,46 @@ ul.group {
 .next-step p {
   margin: 0;
 }
+/* A step InstaADE follows: each marker is a tick, the dot of the step the user is on, or a number */
+.next-step .dialog-steps.followed {
+  padding-left: 0;
+  list-style: none;
+}
+.dialog-steps.followed li {
+  display: flex;
+  gap: 4px;
+}
+.dialog-steps.followed li.done,
+.dialog-steps.followed li.later {
+  color: var(--muted);
+}
+.next-step-marker {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 1.45em;
+  color: var(--muted);
+}
+.dialog-steps.followed li.done .next-step-marker {
+  color: var(--green);
+}
+.next-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  animation: next-step-pulse 1.6s ease-in-out infinite;
+}
+@keyframes next-step-pulse {
+  50% {
+    opacity: 0.3;
+    transform: scale(0.75);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .next-step-dot {
+    animation: none;
+  }
+}

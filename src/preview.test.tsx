@@ -97,7 +97,7 @@ test("preview Install Paradev hands the setup over and leaves the sandbox's mark
   const state = await getState();
   expect(state.sandboxes.find((s) => s.id === before.id)!.ades).toEqual(["t3", "cmux"]);
   // What to do in Paradev waits on the sandbox, and only there: no earlier test left a step.
-  expect(state.nextSteps).toEqual([{ sandboxId: before.id, ade: "paradev", alias: null, address: null }]);
+  expect(state.nextSteps).toEqual([{ sandboxId: before.id, ade: "paradev", alias: null, address: null, seen: null }]);
   // Deleting the sandbox takes it along.
   await deleteSandbox(before.id);
   expect((await getState()).nextSteps).toEqual([]);

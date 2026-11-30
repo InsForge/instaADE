@@ -15,6 +15,7 @@ For Orca, Paseo and a first Paradev setup, opening the ADE does not finish the j
 - **Escape** or the InstaADE icon hides the popover, and the step stays on the sandbox. While another app has the focus, click into the popover first, then press Escape. **Done**, or going to a screen without the step, such as Settings, lets the popover hide on blur again. **Open** never shows the popover or keeps it open.
 - After **Done**, **Open in Orca** and **Open in Paseo** on that sandbox show the step no more until InstaADE quits. **Install** and **Reconnect** show it again. Paradev's step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up.
 - **Open** in the tray menu shows the popover when it leaves a step.
+- For Orca on macOS, InstaADE follows you through the steps: see [Following the steps in Orca](#following-the-steps-in-orca). Paseo and Paradev cannot be asked: Paseo's step waits for **Done**, and Paradev's goes once its host runs.
 - The copy buttons copy text that holds no token. Paradev's SSH address holds one, so its step has no copy button: **Install Paradev** copies the address again.
 
 ## SSH tokens
@@ -84,6 +85,16 @@ Host instabox-dev-1
 - Deleting the sandbox in InstaADE removes its host. A full refresh removes the host of any sandbox no longer in your sandbox list, and signing out removes them all. InstaADE changes only the blocks it marked. Orca keeps a host it imported until you remove it in Orca.
 - On macOS, InstaADE starts only the real Orca app in `/Applications` or `~/Applications`. Its bundle identifier must be `com.stablyai.orca`, and `codesign` must find it signed with the Developer ID of team `6CX3WHS9HZ`. InstaADE checks this when it looks for Orca, again before it wakes, creates or marks a sandbox for Orca, and again after the wake, right before it makes or loads the token.
 - On Windows, InstaADE starts `Orca.exe` where the installer puts it (`%LOCALAPPDATA%\Programs\Orca` or `%ProgramFiles%\Orca`). It starts it only when the file's version resource names the product Orca and holds a version, read from the file each time. There is no signature check on Windows yet.
+
+### Following the steps in Orca
+
+While Orca's next step shows, InstaADE asks Orca what it knows of the host: `orca host list --json`, with the CLI inside the Orca app (`Orca.app/Contents/Resources/bin/orca`), in a bare environment. The call only reads, stays on your computer and never reaches the sandbox, so it does not keep the sandbox awake. **Install** and **Open** never wait for it.
+
+- Each watch first checks the Orca app again, as before a token, and asks only the app that passed. It asks every 3 seconds while the popover shows, and not while it is hidden, since nobody sees the ticks then. When the same step shows again, such as after **Open in Orca**, its ticks stay until Orca answers.
+- A pulsing dot marks the step you are on. Once Orca lists the host, steps 1 and 2 get a tick. Once Orca has an SSH connection to it, step 3 gets one, and InstaADE asks no more. That connection is all Orca's answer says: Orca then sets up or starts its own server on the sandbox, so step 4 waits until Orca's window shows the host as connected. The button stays **Done**.
+- InstaADE decides by what the call does, never by Orca's version. When the app has no CLI, the call fails or takes more than 5 seconds, Orca does not know the command, or the host's own row has no `connected`, true or false, the step shows plain numbered steps and InstaADE asks no more. Rows of other hosts do not count. An Orca that does not answer yet, because it starts or you quit it, is asked again for a minute. On Windows, InstaADE does not ask Orca yet.
+- A watch ends after 10 minutes of the popover showing, and when the step goes or the account changes. Each time the step shows again, a new watch follows it, so a step that turned plain is followed again: **Open in Orca** shows it again until you click **Done**, and **Reconnect** always does.
+- Orca's CLI cannot add or connect an SSH host, or add a project on one: Orca's app owns its SSH connections. So InstaADE cannot do these steps for you.
 
 ### Orca's activity probe
 

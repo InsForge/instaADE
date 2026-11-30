@@ -124,6 +124,8 @@ export interface NextStepView {
   alias: string | null;
   /** What the user adds the host by in the app (Paseo's ssh://<alias>). It holds no token. */
   address: string | null;
+  /** What the ADE's app last said about the host while InstaADE follows the step (Orca). null: not followed. */
+  seen: "notListed" | "listed" | "connected" | null;
 }
 
 /** step: connecting | creating | waking | installing | pairing | done */

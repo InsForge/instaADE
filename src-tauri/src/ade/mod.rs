@@ -99,6 +99,11 @@ pub struct Link {
 /// (`app::NextStepView`, worded in `src/NextSteps.tsx`).
 #[derive(Debug, Clone, Copy)]
 pub struct SshHost {
+    /// Asks the desktop app at the path what it knows of the host with the alias, when the
+    /// app can be asked (Orca's CLI), so InstaADE can follow the user through the next step.
+    /// It blocks for a moment and never touches the sandbox. None: the app cannot be asked
+    /// (Paseo).
+    pub watch: Option<fn(&Path, &str) -> HostSeen>,
     /// The address the user adds the host by in the app, from its alias (Paseo: `ssh://<alias>`).
     /// It holds no token, and the app copies it. None: the desktop app imports the host itself
     /// (Orca).
@@ -107,6 +112,23 @@ pub struct SshHost {
     /// what InstaADE adds next to the part the desktop app brings (Orca's activity probe), given
     /// the desktop version. It runs at Install, before the mark. None: nothing to set up.
     pub setup: Option<fn(&str) -> String>,
+}
+
+/// What an ADE's desktop app says about a host InstaADE wrote (`SshHost::watch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostSeen {
+    /// The app cannot be asked: no CLI here, it does not know the command, fails it, takes too
+    /// long, or answers in a form InstaADE does not know.
+    CannotSay,
+    /// The app does not answer yet: it does not run, or it still starts.
+    NotRunning,
+    /// The app runs and does not list the host.
+    NotListed,
+    /// The app lists the host and has no SSH connection to it.
+    Listed,
+    /// The app has an SSH connection to the host. It may still set up its own server there.
+    Connected,
 }
 
 /// An ADE that runs the sandbox as one of its hosts (Paradev). The desktop app sets the host
@@ -767,6 +789,8 @@ mod tests {
         let Open::SshHost(h) = o.open() else {
             panic!("Orca opens through an SSH host")
         };
+        // Orca's app can say what it knows of the host.
+        assert!(h.watch.is_some());
         assert_eq!(
             h.setup.map(|s| s("1.4.279")),
             Some(o.setup_script("1.4.279"))
@@ -844,6 +868,7 @@ mod tests {
         let Open::SshHost(h) = p.open() else {
             panic!("Paseo opens through an SSH host")
         };
+        assert!(h.watch.is_none(), "Paseo cannot be asked about a host");
         assert_eq!(
             h.address.map(|a| a("instabox-x")).as_deref(),
             Some("ssh://instabox-x")

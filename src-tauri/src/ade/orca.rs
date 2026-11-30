@@ -4,7 +4,8 @@
 //! Orca has no link or command that adds an SSH host, but it imports the `Host` blocks of
 //! `~/.ssh/config`. So InstaADE writes the sandbox as a host there (`ssh_config`), starts Orca,
 //! and the user connects the host under Orca's Settings, SSH Hosts, after Sync ~/.ssh/config
-//! when Orca was already running.
+//! when Orca was already running. Orca's CLI says whether Orca lists the host and has an SSH
+//! connection to it (`host_seen`), so InstaADE can follow the user through that.
 //! On this computer: find the real Orca app and read its version. On macOS that is its bundle
 //! identifier, its signature and its `Info.plist`; on Windows the installed `Orca.exe` and the
 //! version in its file header.
@@ -15,7 +16,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::ade::{ACTIVITY_DIR, OpenProbe, Platform, Probe, SshHost};
+use crate::ade::{ACTIVITY_DIR, HostSeen, OpenProbe, Platform, Probe, SshHost};
 use crate::process::{command, run_bounded};
 
 pub const ID: &str = "orca";
@@ -27,9 +28,94 @@ pub const DOWNLOAD_URL: &str = "https://github.com/stablyai/orca/releases/latest
 pub const URL_SCHEME: &str = "";
 
 pub const SSH_HOST: SshHost = SshHost {
+    watch: Some(host_seen),
     address: None,
     setup: Some(setup_script),
 };
+
+// ---- this computer: what Orca says about a host ----
+
+/// Orca's own CLI inside its app bundle. It asks the running Orca and answers in about 0.2
+/// seconds.
+const CLI_IN_BUNDLE: &str = "Contents/Resources/bin/orca";
+/// A CLI call that takes longer counts as no answer.
+const CLI_TIMEOUT: Duration = Duration::from_secs(5);
+/// The error code of a CLI that cannot reach Orca: it does not run, or it starts.
+const NOT_RUNNING: &str = "runtime_unavailable";
+
+/// What the Orca app at `app`, which `verify` accepted, says about the SSH host `alias`: `orca
+/// host list --json` of the CLI in that bundle. It only reads. It runs with a bare
+/// environment, so nothing of an Orca session InstaADE was started from reaches it. macOS
+/// only: where the Windows app keeps its CLI was not checked. A bundle without the CLI, a CLI
+/// that cannot start or runs past `CLI_TIMEOUT`, and an answer `parse_host_list` does not
+/// know give `CannotSay`, whatever Orca's version.
+pub fn host_seen(app: &Path, alias: &str) -> HostSeen {
+    if !cfg!(target_os = "macos") {
+        return HostSeen::CannotSay;
+    }
+    host_seen_with(&app.join(CLI_IN_BUNDLE), alias, CLI_TIMEOUT)
+}
+
+/// `host_seen` with the CLI at `cli` and its time limit.
+pub fn host_seen_with(cli: &Path, alias: &str, timeout: Duration) -> HostSeen {
+    if !cli.is_file() {
+        return HostSeen::CannotSay;
+    }
+    let mut cmd = command(cli);
+    cmd.args(["host", "list", "--json"]).env_clear();
+    if let Some(home) = dirs::home_dir() {
+        cmd.env("HOME", home);
+    }
+    cmd.env("PATH", "/usr/bin:/bin");
+    match run_bounded(cmd, timeout) {
+        // The CLI prints its answer, an error too, as JSON, and exits with 1 on an error.
+        Ok((Some(code), out, err)) => {
+            let out = if out.iter().all(u8::is_ascii_whitespace) {
+                err
+            } else {
+                out
+            };
+            parse_host_list(&String::from_utf8_lossy(&out), code == 0, alias)
+        }
+        _ => HostSeen::CannotSay,
+    }
+}
+
+/// Reads what `orca host list --json` printed, and whether it exited with 0 (`succeeded`). The
+/// form InstaADE relies on, as Orca 1.4.282 prints it: `ok` is true and `result.hosts` is a
+/// list, whose row of `kind` `ssh` and `name` `alias` has `connected`, true or false. Only
+/// that row is judged: another host's row in a form InstaADE does not know is skipped. An error
+/// with the code `NOT_RUNNING` means Orca does not answer yet. Anything else gives
+/// `CannotSay`: another error, such as an Orca that does not know the command, text that is no
+/// JSON, no list, or the host's row without a true or false `connected`.
+pub fn parse_host_list(out: &str, succeeded: bool, alias: &str) -> HostSeen {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(out) else {
+        return HostSeen::CannotSay;
+    };
+    if v["error"]["code"] == NOT_RUNNING {
+        return HostSeen::NotRunning;
+    }
+    if !succeeded || v["ok"] != true {
+        return HostSeen::CannotSay;
+    }
+    let Some(hosts) = v["result"]["hosts"].as_array() else {
+        return HostSeen::CannotSay;
+    };
+    let connected: Vec<Option<bool>> = hosts
+        .iter()
+        .filter(|h| h["kind"] == "ssh" && h["name"] == alias)
+        .map(|h| h["connected"].as_bool())
+        .collect();
+    if connected.contains(&Some(true)) {
+        HostSeen::Connected
+    } else if connected.contains(&None) {
+        HostSeen::CannotSay
+    } else if connected.is_empty() {
+        HostSeen::NotListed
+    } else {
+        HostSeen::Listed
+    }
+}
 
 // ---- the sandbox ----
 
@@ -1125,5 +1211,157 @@ mod tests {
         if !cfg!(any(target_os = "macos", windows)) {
             assert_eq!(locate(), None);
         }
+    }
+
+    /// What `orca host list --json` of Orca 1.4.282 prints, with `row` as the host's row.
+    fn host_list(row: serde_json::Value) -> String {
+        serde_json::json!({
+            "id": "local", "ok": true,
+            "result": {"hosts": [
+                {"kind": "local", "name": "this machine", "id": "local",
+                 "selector": "--host local", "platform": "darwin"},
+                {"kind": "ssh", "name": "remote-dev", "id": "ssh-1-a",
+                 "selector": "--host ssh:ssh-1-a", "connected": true},
+                row,
+                // Orca's server on a host has a row with the host's name too.
+                {"kind": "environment", "name": "instabox-dev-1", "id": "e1",
+                 "selector": "--environment instabox-dev-1"},
+            ]},
+            "_meta": {"runtimeId": "local"}
+        })
+        .to_string()
+    }
+
+    fn ssh_row(connected: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"kind": "ssh", "name": "instabox-dev-1", "id": "ssh-2-b",
+            "selector": "--host ssh:ssh-2-b", "connected": connected})
+    }
+
+    #[test]
+    fn the_host_list_says_whether_orca_lists_the_host_and_has_an_ssh_connection() {
+        let seen = |out: &str| parse_host_list(out, true, "instabox-dev-1");
+        assert_eq!(seen(&host_list(ssh_row(false.into()))), HostSeen::Listed);
+        assert_eq!(seen(&host_list(ssh_row(true.into()))), HostSeen::Connected);
+        // Another host's connection, or the row of Orca's server with the same name, says
+        // nothing about this host, and a name must match whole.
+        let other = host_list(serde_json::json!({"kind": "ssh", "name": "instabox-dev",
+            "id": "x", "connected": true}));
+        assert_eq!(seen(&other), HostSeen::NotListed);
+        // An Orca with no SSH host at all still answers.
+        let none = r#"{"ok":true,"result":{"hosts":[{"kind":"local","name":"this machine"}]}}"#;
+        assert_eq!(seen(none), HostSeen::NotListed);
+    }
+
+    #[test]
+    fn only_the_hosts_own_row_is_judged() {
+        let seen = |out: &str| parse_host_list(out, true, "instabox-dev-1");
+        // Rows of other hosts in a form InstaADE does not know are skipped.
+        for odd in [
+            serde_json::json!({"kind": "ssh", "label": "no name", "connected": false}),
+            serde_json::json!({"kind": "ssh", "name": "remote-2", "connected": "yes"}),
+            serde_json::json!({"kind": "ssh", "name": "remote-3"}),
+        ] {
+            let mut v: serde_json::Value =
+                serde_json::from_str(&host_list(ssh_row(false.into()))).unwrap();
+            v["result"]["hosts"].as_array_mut().unwrap().push(odd);
+            assert_eq!(seen(&v.to_string()), HostSeen::Listed);
+        }
+        // The host's own row without a true or false `connected` cannot be judged.
+        assert_eq!(
+            seen(&host_list(ssh_row("connected".into()))),
+            HostSeen::CannotSay
+        );
+        assert_eq!(
+            seen(&host_list(ssh_row(serde_json::Value::Null))),
+            HostSeen::CannotSay
+        );
+        let bare = host_list(serde_json::json!({"kind": "ssh", "name": "instabox-dev-1"}));
+        assert_eq!(seen(&bare), HostSeen::CannotSay);
+    }
+
+    #[test]
+    fn an_orca_that_does_not_run_yet_may_answer_later() {
+        // What the CLI prints when it cannot reach Orca, with exit code 1.
+        let down = r#"{"id":"local","ok":false,"error":{"code":"runtime_unavailable",
+            "message":"Orca is not running: the process that last served this profile has exited."},
+            "_meta":{"runtimeId":null}}"#;
+        assert_eq!(
+            parse_host_list(down, false, "instabox-dev-1"),
+            HostSeen::NotRunning
+        );
+    }
+
+    #[test]
+    fn an_answer_in_another_form_means_orca_cannot_be_asked() {
+        let cannot = |out: &str, succeeded: bool| {
+            assert_eq!(
+                parse_host_list(out, succeeded, "instabox-dev-1"),
+                HostSeen::CannotSay,
+                "{out}"
+            );
+        };
+        // An Orca that does not know the command, as 1.4.281 says it.
+        cannot(
+            r#"{"id":"local","ok":false,"error":{"code":"invalid_argument",
+                "message":"Unknown command: host list"},"_meta":{"runtimeId":null}}"#,
+            false,
+        );
+        // A good answer from a call that failed, and a failed answer from one that did not.
+        cannot(&host_list(ssh_row(true.into())), false);
+        cannot(r#"{"ok":false,"result":{"hosts":[]}}"#, true);
+        // No JSON, no list, or a list that is none.
+        for out in ["", "Usage: orca <command>", "{}", r#"{"ok":true}"#] {
+            cannot(out, true);
+        }
+        cannot(r#"{"ok":true,"result":{"hosts":{"ssh":[]}}}"#, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_that_is_missing_fails_or_hangs_means_orca_cannot_be_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = |name: &str, script: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let ask = |cli: &Path| host_seen_with(cli, "instabox-dev-1", Duration::from_secs(5));
+        // A bundle without the CLI.
+        assert_eq!(ask(&dir.path().join("none")), HostSeen::CannotSay);
+        assert_eq!(host_seen(dir.path(), "instabox-dev-1"), HostSeen::CannotSay);
+        // A CLI that answers: it gets `host list --json` and a bare environment, so a
+        // session's hand-off variable does not reach it.
+        let good = host_list(ssh_row(true.into()));
+        let answers = cli(
+            "answers",
+            &format!(
+                "[ \"$*\" = 'host list --json' ] && [ -z \"$ORCA_CLI_COMMAND\" ] && cat <<'EOF'\n{good}\nEOF"
+            ),
+        );
+        assert_eq!(ask(&answers), HostSeen::Connected);
+        // The same answer with a failing exit code, an exit with nothing said, and a file that
+        // cannot run.
+        let fails = cli("fails", &format!("cat <<'EOF'\n{good}\nEOF\nexit 2"));
+        assert_eq!(ask(&fails), HostSeen::CannotSay);
+        assert_eq!(ask(&cli("silent", "exit 1")), HostSeen::CannotSay);
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "not a program").unwrap();
+        assert_eq!(ask(&plain), HostSeen::CannotSay);
+        // The error of a CLI that cannot reach Orca may go to stderr.
+        let down = cli(
+            "down",
+            "echo '{\"ok\":false,\"error\":{\"code\":\"runtime_unavailable\"}}' >&2\nexit 1",
+        );
+        assert_eq!(ask(&down), HostSeen::NotRunning);
+        // A CLI that hangs is cut off at its limit.
+        let hangs = cli("hangs", "sleep 30");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            host_seen_with(&hangs, "instabox-dev-1", Duration::from_millis(200)),
+            HostSeen::CannotSay
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

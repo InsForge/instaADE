@@ -192,6 +192,14 @@ pub fn run() {
                     let _ = h.run_on_main_thread(move || tray::reveal_popover(&shown));
                 })
             });
+            core.set_popover_shown({
+                let h = handle.clone();
+                Arc::new(move || {
+                    h.get_webview_window(tray::MAIN_WINDOW)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false)
+                })
+            });
             app.manage(core.clone());
             let updates = Arc::new(Updater::new(
                 handle.package_info().version.clone(),
