@@ -15,7 +15,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use url::Url;
 
-use crate::ade::{self, Ade, HostAdded, HostSeen, Open, SshLogin};
+use crate::ade::{self, Ade, HostAdded, HostSeen, HostSession, Open, SshLogin};
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
 use crate::auth::{self, Provider, Session};
@@ -72,6 +72,9 @@ pub type Verifier = Arc<dyn Fn(Ade, &Path) -> bool + Send + Sync>;
 pub type HostSeer = Arc<dyn Fn(Ade, &Path, &str) -> HostSeen + Send + Sync>;
 /// Has an ADE's app at a path add the sandbox as a host over an SSH login (`ade::Host::add`).
 pub type HostAdder = Arc<dyn Fn(Ade, &Path, &SshLogin<'_>, &dyn Fn()) -> HostAdded + Send + Sync>;
+/// Has an ADE's app at a path find or make the sandbox's session on the host with an id, by
+/// the sandbox's name (`ade::Host::session`).
+pub type HostSessions = Arc<dyn Fn(Ade, &Path, &str, &str) -> HostSession + Send + Sync>;
 
 /// How often a watch asks the ADE's app about a next step's host. The call stays on this
 /// computer and takes about 0.2 seconds.
@@ -98,6 +101,17 @@ fn add_host(ade: Ade, app: &Path, login: &SshLogin<'_>, started: &dyn Fn()) -> H
     match ade.open() {
         Open::Host(ade::Host { add: Some(add), .. }) => add(app, login, started),
         _ => HostAdded::NotTried("its app cannot add a host"),
+    }
+}
+
+/// Has the ADE's own app open the sandbox's session, for a host ADE with sessions (Paradev).
+fn host_session(ade: Ade, app: &Path, host_id: &str, name: &str) -> HostSession {
+    match ade.open() {
+        Open::Host(ade::Host {
+            session: Some(session),
+            ..
+        }) => session(app, host_id, name),
+        _ => HostSession::NotTried("its app has no sessions"),
     }
 }
 
@@ -201,6 +215,19 @@ pub struct NextStepView {
     /// which the UI does not know. None: the step is not followed, since the app cannot be
     /// asked, does not answer, or the watch ended.
     pub seen: Option<HostSeen>,
+    /// Which step of a host ADE (Paradev) once its host runs. None: the ADE's first step, such
+    /// as setting the host up.
+    pub kind: Option<StepKind>,
+}
+
+/// A host ADE's step once its host runs (`NextStepView::kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepKind {
+    /// The sandbox's session opened: bring a repo into the app.
+    AddRepo,
+    /// The session could not be made: git on the sandbox has no name or email.
+    GitIdentity,
 }
 
 impl NextStepView {
@@ -891,6 +918,9 @@ pub struct Core {
     /// Has a host ADE's app add the sandbox as a host (`open_host`); a test puts its own in
     /// place.
     adder: HostAdder,
+    /// Opens the sandbox's session in a host ADE's app (`open_running_host`); a test puts its
+    /// own in place.
+    sessions: HostSessions,
     /// Numbers the watches, so each is told apart from those before it.
     watches: std::sync::atomic::AtomicU64,
     /// The clipboard for secrets, which clears them a minute later; a test puts its own in
@@ -993,8 +1023,8 @@ fn unknown_ade() -> ErrorView {
 enum AddedHost {
     /// The app did not try: the user sets the host up in the app.
     NotTried,
-    /// The host runs and the sandbox is marked: the link to the host's page in the app.
-    Runs(String),
+    /// The host runs and the sandbox is marked.
+    Runs(connect::RunningHost),
     /// The app tried and the host does not run: the error, shown next to the user's set-up.
     Failed(ErrorView),
 }
@@ -1060,6 +1090,7 @@ impl Core {
             watch_for: WATCH_FOR,
             watch_grace: WATCH_GRACE,
             adder: Arc::new(add_host),
+            sessions: Arc::new(host_session),
             watches: std::sync::atomic::AtomicU64::new(0),
             clipboard: Arc::new(SecretClipboard::system()),
             emit,
@@ -1098,6 +1129,14 @@ impl Core {
         // A test's app cannot be asked about a host, and has no CLI to add one.
         self.seer = Arc::new(|_, _, _| HostSeen::CannotSay);
         self.adder = Arc::new(|_, _, _, _| HostAdded::NotTried("a test app has no CLI"));
+        self.sessions = Arc::new(|_, _, _, _| HostSession::NotTried("a test app has no CLI"));
+        self
+    }
+
+    /// Test only: opens sessions with `sessions` instead of the ADE's app.
+    #[cfg(test)]
+    fn with_sessions(mut self, sessions: HostSessions) -> Core {
+        self.sessions = sessions;
         self
     }
 
@@ -2131,10 +2170,10 @@ impl Core {
                 sandbox::ensure_running(&client, id)
                     .await
                     .map_err(ErrorView::from)?;
-                let link = connect::host_link(&client, ade, id)
+                let host = connect::host_link(&client, ade, id)
                     .await
                     .map_err(ErrorView::from)?;
-                return self.open_host(ade, id, Some(&link), account).await;
+                return self.open_host(ade, id, Some(host), account, false).await;
             }
             let Open::Pair(_) = ade.open() else {
                 return self.open_link(ade, id, account, false).await;
@@ -2359,6 +2398,7 @@ impl Core {
                     alias: Some(alias),
                     address,
                     seen: None,
+                    kind: None,
                 };
                 let shown = connect || !done;
                 if shown {
@@ -2435,20 +2475,25 @@ impl Core {
     }
 
     /// Opens a host ADE (Paradev) for running sandbox `id`, only in the ADE's own app, checked
-    /// again right before. With the sandbox's `link` (its host runs), it opens the sandbox in
-    /// the app. Without one, the app's CLI adds the host when it can (`add_host`), with the
-    /// sandbox's ordinary SSH token (`ade_token`), and the app opens on the host's own page.
-    /// Else the user sets the host up in the app: the SSH address, with that token, goes on the
-    /// clipboard, the app opens its host setup, and what to do there goes on the sandbox as its
-    /// next step. Once the host runs, that step is done. When the CLI tried and the host does
-    /// not run, the user gets the same set-up and the error says why. With no app, or one that
-    /// fails the check, no token is made, nothing is copied and nothing opens.
+    /// again right before. With the sandbox's `host` (its host runs), it opens the sandbox in
+    /// the app (`open_running_host`). Without one, the app's CLI adds the host when it can
+    /// (`add_host`), with the sandbox's ordinary SSH token (`ade_token`), and the sandbox then
+    /// opens the same way. Else the user sets the host up in the app: the SSH address, with
+    /// that token, goes on the clipboard, the app opens its host setup, and what to do there
+    /// goes on the sandbox as its next step. Once the host runs, that step is done. When the
+    /// CLI tried and the host does not run, the user gets the same set-up and the error says
+    /// why. With no app, or one that fails the check, no token is made, nothing is copied and
+    /// nothing opens.
+    ///
+    /// `connect`: the open ends an Install, a Reconnect or a create. Its next step holds the
+    /// popover, and shows again after the user clicked Done on it. A plain Open does neither.
     async fn open_host(
         self: &Arc<Self>,
         ade: Ade,
         id: &str,
-        link: Option<&str>,
+        host: Option<connect::RunningHost>,
         account: u64,
+        connect: bool,
     ) -> Res<()> {
         let Open::Host(h) = ade.open() else {
             return Err(ErrorView::other(format!(
@@ -2456,14 +2501,16 @@ impl Core {
                 ade.name()
             )));
         };
-        if link.is_some() {
+        if host.is_some() {
             // The host runs: the set-up the step asked for is done, whether or not the app
             // passes its check or opens now.
             self.drop_next_step(account, id, ade);
         }
         let app = self.checked_app(ade).await?;
-        if let Some(link) = link {
-            return self.open_with(account, link, Some(&app));
+        if let Some(host) = host {
+            return self
+                .open_running_host(ade, id, &app, &host, account, connect)
+                .await;
         }
         let client = self
             .read_in(account, |i| i.client.clone())
@@ -2473,10 +2520,12 @@ impl Core {
         let (app, failed) = match self.add_host(ade, &client, id, &app, &t, account).await? {
             AddedHost::NotTried => (app, None),
             // The CLI ran for minutes: the app is checked again before its links open.
-            AddedHost::Runs(link) => {
+            AddedHost::Runs(host) => {
                 let app = self.checked_app(ade).await?;
                 self.drop_next_step(account, id, ade);
-                return self.open_with(account, &link, Some(&app));
+                return self
+                    .open_running_host(ade, id, &app, &host, account, true)
+                    .await;
             }
             AddedHost::Failed(e) => (self.checked_app(ade).await?, Some(e)),
         };
@@ -2504,6 +2553,7 @@ impl Core {
             alias: None,
             address: None,
             seen: None,
+            kind: None,
         };
         self.show_next_step(account, step, true)?;
         let opened = self.open_with(account, h.setup_link, Some(&app));
@@ -2514,11 +2564,121 @@ impl Core {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Opens running sandbox `id` in the host ADE's app at `app`, which was just checked. When
+    /// the app's CLI can (`ade::Host::session`), it opens the sandbox's own session on the
+    /// host, found or made now, with a next step that says how to bring a repo there
+    /// (`StepKind::AddRepo`). A new host has no project, and the app's new-workspace page asks
+    /// for one before anything else. Else it opens `host.link`, that page with the host picked:
+    /// - with nothing more when the CLI cannot be asked (none, or not signed in)
+    /// - with a next step when git on the sandbox has no name or email, which a new session
+    ///   needs (`StepKind::GitIdentity`)
+    /// - with the error when listing or making the session failed
+    ///
+    /// The session's link opens only in `app`, as every link of the ADE. `connect`: as for
+    /// `open_host`.
+    async fn open_running_host(
+        self: &Arc<Self>,
+        ade: Ade,
+        id: &str,
+        app: &Path,
+        host: &connect::RunningHost,
+        account: u64,
+        connect: bool,
+    ) -> Res<()> {
+        let name = self.sandbox_name(account, id).await?;
+        let sessions = self.sessions.clone();
+        let (cli_app, host_id) = (app.to_path_buf(), host.host_id.clone());
+        // The CLI reaches the host through the app's relay: seconds, off the async runtime.
+        let session = tokio::task::spawn_blocking(move || sessions(ade, &cli_app, &host_id, &name))
+            .await
+            .unwrap_or_else(|_| HostSession::Failed("The CLI run stopped".into()));
+        let step = |kind| NextStepView {
+            sandbox_id: id.to_string(),
+            ade,
+            alias: None,
+            address: None,
+            seen: None,
+            kind: Some(kind),
+        };
+        match session {
+            HostSession::Ready { link, created } => {
+                if created {
+                    self.log(format!("{}: made the session of sandbox {id}", ade.name()));
+                }
+                let done = self
+                    .read_in(account, |i| {
+                        i.data.steps_done.contains(&(id.to_string(), ade))
+                    })
+                    .ok_or_else(account_changed)?;
+                let shown = connect || !done;
+                if shown {
+                    self.show_next_step(account, step(StepKind::AddRepo), connect)?;
+                }
+                let opened = self.open_with(account, &link, Some(app));
+                if opened.is_err() && shown {
+                    self.drop_next_step(account, id, ade);
+                }
+                opened
+            }
+            HostSession::NoGitIdentity => {
+                self.log(format!(
+                    "{}: no session for sandbox {id}: git has no name or email there",
+                    ade.name()
+                ));
+                self.show_next_step(account, step(StepKind::GitIdentity), connect)?;
+                let opened = self.open_with(account, &host.link, Some(app));
+                if opened.is_err() {
+                    self.drop_next_step(account, id, ade);
+                }
+                opened
+            }
+            HostSession::NotTried(why) => {
+                self.log(format!(
+                    "{}: {why}, so its new-workspace page opens",
+                    ade.name()
+                ));
+                self.open_with(account, &host.link, Some(app))
+            }
+            HostSession::Failed(why) => {
+                self.log(format!(
+                    "{}: could not open the session of sandbox {id}: {why}",
+                    ade.name()
+                ));
+                self.open_with(account, &host.link, Some(app))?;
+                Err(ErrorView::other(format!(
+                    "{}'s CLI could not open the sandbox's session: {why}.",
+                    ade.name()
+                )))
+            }
+        }
+    }
+
+    /// The name of sandbox `id`: from the list, else from the API, since a sandbox made just
+    /// now is not in the list yet. Empty when neither says.
+    async fn sandbox_name(&self, account: u64, id: &str) -> Res<String> {
+        let (listed, client) = self
+            .read_in(account, |i| {
+                let name = i
+                    .data
+                    .machines
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.name.clone());
+                (name, i.client.clone())
+            })
+            .ok_or_else(account_changed)?;
+        Ok(match (listed, client) {
+            (Some(name), _) => name,
+            (None, Some(client)) => client.machine(id).await.map(|m| m.name).unwrap_or_default(),
+            (None, None) => String::new(),
+        })
+    }
+
     /// Has the host ADE's app add running sandbox `id` as a host over the SSH login `t`
     /// (`ade::Host::add`), named as the sandbox, off the async runtime: it can take minutes.
     /// The progress moves to installing once the app reaches the sandbox. Whatever the app's
     /// CLI says, the sandbox says whether the host runs (`connect::mark_added_host`): only
-    /// then is it marked, and the link to the host's page comes back.
+    /// then is it marked.
     async fn add_host(
         self: &Arc<Self>,
         ade: Ade,
@@ -2528,20 +2688,7 @@ impl Core {
         t: &crate::api::SshToken,
         account: u64,
     ) -> Res<AddedHost> {
-        let listed = self
-            .read_in(account, |i| {
-                i.data
-                    .machines
-                    .iter()
-                    .find(|m| m.id == id)
-                    .map(|m| m.name.clone())
-            })
-            .ok_or_else(account_changed)?;
-        // A sandbox made just now is not in the list yet.
-        let name = match listed {
-            Some(name) => name,
-            None => client.machine(id).await.map(|m| m.name).unwrap_or_default(),
-        };
+        let name = self.sandbox_name(account, id).await?;
         let core = self.clone();
         let adder = self.adder.clone();
         let (app, t) = (app.to_path_buf(), t.clone());
@@ -2581,7 +2728,7 @@ impl Core {
             ))
         };
         Ok(match connect::mark_added_host(client, ade, id).await {
-            Ok(Some(link)) => AddedHost::Runs(link),
+            Ok(Some(host)) => AddedHost::Runs(host),
             Ok(None) => AddedHost::Failed(not_added(
                 why.as_deref()
                     .unwrap_or("The host does not run on the sandbox"),
@@ -3092,7 +3239,12 @@ impl Core {
                 });
                 let opened = match &c.link {
                     _ if matches!(ade.open(), Open::Host(_)) => {
-                        self.open_host(ade, &c.machine_id, c.link.as_deref(), account)
+                        let host = c
+                            .link
+                            .clone()
+                            .zip(c.host_id.clone())
+                            .map(|(link, host_id)| connect::RunningHost { link, host_id });
+                        self.open_host(ade, &c.machine_id, host, account, true)
                             .await
                     }
                     _ if matches!(ade.open(), Open::Terminal(_)) => {
@@ -3549,6 +3701,7 @@ mod tests {
                 alias: Some("instabox-name-a".into()),
                 address: Some("ssh://instabox-name-a".into()),
                 seen: None,
+                kind: None,
             },
             NextStepView {
                 sandbox_id: "f".into(),
@@ -3556,6 +3709,7 @@ mod tests {
                 alias: None,
                 address: None,
                 seen: None,
+                kind: None,
             },
         ];
         s.progress = Some(ProgressView {
@@ -3847,6 +4001,7 @@ mod tests {
             link: Some("t3code://pair?pairingUrl=x".into()),
             version: Some(version.into()),
             update_pending: false,
+            host_id: None,
         }
     }
 
@@ -3861,6 +4016,7 @@ mod tests {
         });
         let c = Connected {
             update_pending: true,
+            host_id: None,
             ..connected_result("t", "0.1.9")
         };
         core.finish_connect(Ade::T3, Ok(c), "0.1.11", core.account())
@@ -6517,6 +6673,7 @@ mod tests {
             alias: None,
             address: None,
             seen: None,
+            kind: None,
         }
     }
 
@@ -6576,6 +6733,16 @@ mod tests {
     /// `paradev_core`, whose Paradev app adds hosts with `adder` when there is one. Else its
     /// app has no CLI, as `with_apps` gives.
     fn paradev_core_with(base: &Url, here: CmuxHere, adder: Option<HostAdder>) -> ParadevCore {
+        paradev_core_full(base, here, adder, None)
+    }
+
+    /// `paradev_core_with`, whose Paradev app opens sessions with `sessions` when there is one.
+    fn paradev_core_full(
+        base: &Url,
+        here: CmuxHere,
+        adder: Option<HostAdder>,
+        sessions: Option<HostSessions>,
+    ) -> ParadevCore {
         let dir = tempfile::tempdir().unwrap();
         let id = if here == CmuxHere::OtherId {
             "com.superset.desktop.canary"
@@ -6609,6 +6776,9 @@ mod tests {
             ));
         if let Some(adder) = adder {
             core = core.with_adder(adder);
+        }
+        if let Some(sessions) = sessions {
+            core = core.with_sessions(sessions);
         }
         let core = Arc::new(core);
         sign_in_as(&core, base, 7);
@@ -6777,17 +6947,55 @@ mod tests {
         (adder, calls, core)
     }
 
+    /// What the stand-in for Paradev's sessions got: the app, the host id and the sandbox's
+    /// name.
+    type SessionCalls = Arc<Mutex<Vec<(PathBuf, String, String)>>>;
+
+    /// A stand-in for Paradev's CLI that answers every session call with `answer`.
+    fn paradev_sessions(answer: HostSession) -> (HostSessions, SessionCalls) {
+        let calls: SessionCalls = Arc::new(Mutex::new(Vec::new()));
+        let sink = calls.clone();
+        let sessions: HostSessions = Arc::new(move |ade, app, host_id, name| {
+            assert_eq!(ade, Ade::Paradev);
+            sink.lock()
+                .unwrap()
+                .push((app.to_path_buf(), host_id.to_string(), name.to_string()));
+            answer.clone()
+        });
+        (sessions, calls)
+    }
+
+    /// The link to the session the stand-in opens.
+    const SESSION_LINK: &str = "superset://v2-workspace/7d0c5a2e-1b3f-4c6d-9e8a-2f4b6c8d0e1a";
+    const PARADEV_HOST_ID: &str = "977b9d5310b351a8e85d4a4b333d5481";
+
+    /// Paradev's step `kind` on sandbox `m1`.
+    fn paradev_step_of(kind: StepKind) -> NextStepView {
+        NextStepView {
+            kind: Some(kind),
+            ..paradev_step()
+        }
+    }
+
+    fn ready(created: bool) -> HostSession {
+        HostSession::Ready {
+            link: SESSION_LINK.into(),
+            created,
+        }
+    }
+
     #[tokio::test]
-    async fn installing_paradev_has_its_cli_add_the_host_and_opens_the_host_page() {
+    async fn installing_paradev_has_its_cli_add_the_host_and_opens_its_session() {
         let (server, base) = paradev_server_then("inactive", "active").await;
         let (adder, calls, of) = paradev_adder(HostAdded::Added);
+        let (sessions, asked) = paradev_sessions(ready(true));
         let ParadevCore {
             core,
             opened,
             copied,
             app,
             _dir,
-        } = paradev_core_with(&base, CmuxHere::Real, Some(adder));
+        } = paradev_core_full(&base, CmuxHere::Real, Some(adder), Some(sessions));
         of.set(Arc::downgrade(&core)).unwrap();
         core.refresh(false).await;
         let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
@@ -6802,16 +7010,23 @@ mod tests {
                 Some("installing".to_string())
             )]
         );
-        // Nothing to paste and no step: Paradev opens on the new host's page.
+        // The sandbox's session on the new host, by the sandbox's name, opens in the checked
+        // app, with the step that brings a repo there. Nothing to paste.
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(
+                app.clone(),
+                PARADEV_HOST_ID.to_string(),
+                "dev 1".to_string()
+            )]
+        );
         assert!(copied.lock().unwrap().is_empty());
         let s = core.state();
-        assert_eq!(s.next_steps, []);
+        assert_eq!(s.next_steps, [paradev_step_of(StepKind::AddRepo)]);
+        assert!(core.holds_popover(), "an Install's step holds the popover");
         assert_eq!(
             *opened.lock().unwrap(),
-            [format!(
-                "superset://settings/hosts/977b9d5310b351a8e85d4a4b333d5481 in {}",
-                app.display()
-            )]
+            [format!("{SESSION_LINK} in {}", app.display())]
         );
         // The host was checked before and after, and only then marked.
         let r = requests(&server).await;
@@ -6825,7 +7040,8 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
         assert_eq!(body["metadata"]["instabox-ades"], "t3,paradev");
         assert_eq!((s.progress, s.error), (None, None));
-        // An older step of the sandbox goes once the host runs.
+        // An older set-up step of the sandbox goes once the host runs. Without a session,
+        // the new-workspace page opens, with no step.
         let (_server, base) = paradev_server_then("inactive", "active").await;
         let (adder, _, _) = paradev_adder(HostAdded::Added);
         let p = paradev_core_with(&base, CmuxHere::Real, Some(adder));
@@ -6836,6 +7052,163 @@ mod tests {
             Ok(())
         );
         assert_eq!(p.core.state().next_steps, []);
+        assert_eq!(
+            *p.opened.lock().unwrap(),
+            [format!("{PARADEV_LINK} in {}", p.app.display())]
+        );
+    }
+
+    /// An `open_in_paradev` server: the sandbox is marked with Paradev and its host runs.
+    async fn paradev_marked() -> (wiremock::MockServer, Url) {
+        let md = serde_json::json!({"instabox-bridge": "paradev", "instabox-ades": "paradev"});
+        paradev_server(md, "active").await
+    }
+
+    #[tokio::test]
+    async fn open_in_paradev_opens_the_sandbox_session_with_its_repo_step_until_done() {
+        let (server, base) = paradev_marked().await;
+        let (sessions, asked) = paradev_sessions(ready(false));
+        let ParadevCore {
+            core,
+            opened,
+            copied,
+            app,
+            _dir,
+        } = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        core.refresh(false).await;
+        assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(
+                app.clone(),
+                PARADEV_HOST_ID.to_string(),
+                "dev 1".to_string()
+            )]
+        );
+        let s = core.state();
+        assert_eq!(s.next_steps, [paradev_step_of(StepKind::AddRepo)]);
+        assert_eq!(s.error, None);
+        assert!(!core.holds_popover(), "a plain Open holds nothing");
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [format!("{SESSION_LINK} in {}", app.display())]
+        );
+        assert!(copied.lock().unwrap().is_empty());
+        let r = requests(&server).await;
+        assert!(!r.iter().any(|x| x.ends_with("/ssh-tokens")), "{r:?}");
+        // Done: the next Open opens the session without the step. Reconnect shows it again.
+        core.dismiss_next_step("m1", Ade::Paradev);
+        assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        assert_eq!(core.state().next_steps, []);
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert_eq!(core.connect_sandbox("m1", Some(Ade::Paradev)).await, Ok(()));
+        assert_eq!(
+            core.state().next_steps,
+            [paradev_step_of(StepKind::AddRepo)]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_git_identity_paradev_opens_its_new_workspace_page_and_says_what_to_do() {
+        let (_server, base) = paradev_marked().await;
+        let (sessions, _) = paradev_sessions(HostSession::NoGitIdentity);
+        let ParadevCore {
+            core,
+            opened,
+            copied: _,
+            app,
+            _dir,
+        } = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        core.refresh(false).await;
+        assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        let s = core.state();
+        assert_eq!(s.next_steps, [paradev_step_of(StepKind::GitIdentity)]);
+        assert_eq!(s.error, None);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [format!("{PARADEV_LINK} in {}", app.display())]
+        );
+        // The session still cannot be made: the step shows again on the next Open, Done or not.
+        core.dismiss_next_step("m1", Ade::Paradev);
+        assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        assert_eq!(
+            core.state().next_steps,
+            [paradev_step_of(StepKind::GitIdentity)]
+        );
+        assert!(!core.holds_popover(), "a plain Open holds nothing");
+        // A Reconnect's step holds the popover.
+        let (_server, base) = paradev_marked().await;
+        let (sessions, _) = paradev_sessions(HostSession::NoGitIdentity);
+        let p = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        p.core.refresh(false).await;
+        assert_eq!(
+            p.core.connect_sandbox("m1", Some(Ade::Paradev)).await,
+            Ok(())
+        );
+        assert_eq!(
+            p.core.state().next_steps,
+            [paradev_step_of(StepKind::GitIdentity)]
+        );
+        assert!(
+            p.core.holds_popover(),
+            "a Reconnect's step holds the popover"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_opens_the_new_workspace_page_with_the_error() {
+        let (_server, base) = paradev_marked().await;
+        let (sessions, _) =
+            paradev_sessions(HostSession::Failed("The host refused the session".into()));
+        let ParadevCore {
+            core,
+            opened,
+            copied: _,
+            app,
+            _dir,
+        } = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        core.refresh(false).await;
+        let e = core
+            .open_in_ade("m1", Some(Ade::Paradev))
+            .await
+            .unwrap_err();
+        let want =
+            "Paradev's CLI could not open the sandbox's session: The host refused the session.";
+        assert_eq!(e.message, want);
+        let s = core.state();
+        assert_eq!(s.error.map(|e| e.message).as_deref(), Some(want));
+        assert_eq!(s.next_steps, []);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [format!("{PARADEV_LINK} in {}", app.display())]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_signed_in_cli_open_in_paradev_opens_the_new_workspace_page_as_before() {
+        let (_server, base) = paradev_marked().await;
+        let (sessions, asked) =
+            paradev_sessions(HostSession::NotTried("Paradev's CLI is not signed in"));
+        let ParadevCore {
+            core,
+            opened,
+            copied,
+            app,
+            _dir,
+        } = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        core.refresh(false).await;
+        assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        let s = core.state();
+        assert_eq!((s.next_steps, s.error), (vec![], None));
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [format!("{PARADEV_LINK} in {}", app.display())]
+        );
+        assert!(copied.lock().unwrap().is_empty());
+        assert!(core.logs.lock().unwrap().iter().any(
+            |l| l == "Paradev: Paradev's CLI is not signed in, so its new-workspace page opens"
+        ));
     }
 
     #[tokio::test]
@@ -6957,10 +7330,7 @@ mod tests {
         assert!(copied.lock().unwrap().is_empty());
         assert_eq!(
             *opened.lock().unwrap(),
-            [format!(
-                "superset://settings/hosts/977b9d5310b351a8e85d4a4b333d5481 in {}",
-                app.display()
-            )]
+            [format!("{PARADEV_LINK} in {}", app.display())]
         );
         let s = core.state();
         assert_eq!((s.next_steps, s.error), (vec![], None));
@@ -8144,6 +8514,7 @@ mod tests {
             alias: Some("instabox-dev-1".to_string()),
             address: address.map(str::to_string),
             seen: None,
+            kind: None,
         }
     }
 

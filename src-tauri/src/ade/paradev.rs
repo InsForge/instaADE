@@ -13,7 +13,7 @@ use ring::hmac;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::ade::{Host, HostAdded, HostState, Platform, Probe, SshLogin};
+use crate::ade::{Host, HostAdded, HostSession, HostState, Platform, Probe, SshLogin};
 use crate::process::{RunError, command, run_bounded};
 
 pub const ID: &str = "paradev";
@@ -193,8 +193,9 @@ pub const HOST: Host = Host {
     setup_link: SETUP_LINK,
     ssh_address,
     link: workspace_link,
+    host_id,
     add: Some(add_host),
-    added_link: host_link,
+    session: Some(open_session),
 };
 
 /// Reads `HOST_SCRIPT`'s output. The host runs only when systemd says `active`. A machine id
@@ -228,15 +229,11 @@ pub fn host_id(machine_id: &str) -> String {
 }
 
 /// The link that opens Paradev's new-workspace page with the sandbox's host picked. Its page
-/// reads the `host` search parameter and prefers it to the host used last.
+/// reads the `host` search parameter and prefers it to the host used last. On a host with no
+/// project, the page asks to set one up first, so InstaADE opens the sandbox's session when it
+/// can (`open_session`).
 pub fn workspace_link(machine_id: &str) -> String {
     format!("{URL_SCHEME}://new-workspace?host={}", host_id(machine_id))
-}
-
-/// The link that opens the host's own page in Paradev's settings: its name, whether it is
-/// online, its version. Paradev's Set up a host over SSH goes there when it is done.
-pub fn host_link(machine_id: &str) -> String {
-    format!("{URL_SCHEME}://settings/hosts/{}", host_id(machine_id))
 }
 
 /// Percent-encodes everything but the unreserved characters. ssh decodes the user and host of
@@ -285,12 +282,20 @@ pub struct CliTimes {
     /// `hosts add`: it installs Paradev's CLI on the sandbox, signs it in, starts the host
     /// service and waits up to 2 minutes for the host to come online.
     pub add: Duration,
+    /// The calls that reach the host through Paradev's relay: the list of its workspaces, with
+    /// its tries, and the session it makes.
+    pub host: Duration,
+    /// How long to wait before the list is asked again. A host that was asleep reconnects to
+    /// the relay a moment after the sandbox wakes.
+    pub retry: Duration,
 }
 
 pub const CLI_TIMES: CliTimes = CliTimes {
     check: Duration::from_secs(15),
     ssh: Duration::from_secs(30),
     add: Duration::from_secs(300),
+    host: Duration::from_secs(30),
+    retry: Duration::from_secs(2),
 };
 
 /// Has the CLI of the Paradev app at `app`, which `verify` accepted, add the sandbox as a host
@@ -453,6 +458,189 @@ fn redact(text: &str, secrets: &[&str]) -> String {
     out
 }
 
+// ---- this computer: the sandbox's session on its host ----
+
+/// Finds the sandbox's session on its Paradev host, or makes it (`Host::session`). macOS only,
+/// as `add_host`. See `open_session_with`.
+pub fn open_session(app: &Path, host_id: &str, name: &str) -> HostSession {
+    if !cfg!(target_os = "macos") {
+        return HostSession::NotTried("Paradev's CLI is used on macOS only");
+    }
+    open_session_with(&app.join(CLI_IN_BUNDLE), host_id, name, CLI_TIMES)
+}
+
+/// The sandbox's session on the Paradev host `host_id`, with the CLI at `cli`. A session is a
+/// workspace with no project: a folder Paradev makes on the host. A new host has no project,
+/// and Paradev's new-workspace page asks for one first, so a session is where the user can
+/// work at once. A sandbox has one session, named after the sandbox (`name`):
+/// 1. `workspaces create --help` must name `--session`, and `auth whoami --json` must succeed.
+///    Else it does not try.
+/// 2. `workspaces list --host <id> --json` lists the host's workspaces. It only reads, so it is
+///    asked again until `CliTimes::host` passes: a host that was asleep reconnects a moment
+///    after the sandbox wakes. The newest session named `name` is the sandbox's.
+/// 3. Without one, `workspaces create --host <id> --session --name <name> --json` makes it. The
+///    host commits once in the new folder, which fails without git's name and email on the
+///    sandbox (`HostSession::NoGitIdentity`).
+///
+/// The link is the one the CLI prints for the session, `superset://v2-workspace/<id>`, so it is
+/// the form the app the CLI came with takes. Each run gets the bare environment of `add_host`.
+pub fn open_session_with(cli: &Path, host_id: &str, name: &str, times: CliTimes) -> HostSession {
+    let name = name.trim();
+    if !cli.is_file() {
+        return HostSession::NotTried("the Paradev app has no CLI");
+    }
+    if name.is_empty() {
+        return HostSession::NotTried("the sandbox has no name");
+    }
+    if host_id.is_empty() || !host_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return HostSession::NotTried("the host id is not plain");
+    }
+    let run = |args: &[&str], timeout: Duration| {
+        let mut cmd = command(cli);
+        cmd.args(args);
+        bare(&mut cmd);
+        run_bounded(cmd, timeout)
+    };
+    let sessions = matches!(
+        run(&["workspaces", "create", "--help"], times.check),
+        Ok((Some(0), out, _)) if String::from_utf8_lossy(&out).contains("--session")
+    );
+    if !sessions {
+        return HostSession::NotTried("Paradev's CLI has no sessions");
+    }
+    if !succeeds(cli, &["auth", "whoami", "--json"], times.check) {
+        return HostSession::NotTried("Paradev's CLI is not signed in");
+    }
+    let list = ["workspaces", "list", "--host", host_id, "--json"];
+    let start = std::time::Instant::now();
+    let listed = loop {
+        let left = times.host.saturating_sub(start.elapsed());
+        match run(&list, left.max(Duration::from_secs(1))) {
+            Ok((Some(0), out, _)) => break Ok(out),
+            r if start.elapsed() + times.retry >= times.host => break Err(r),
+            _ => std::thread::sleep(times.retry),
+        }
+    };
+    let out = match listed {
+        Ok(out) => out,
+        Err(Ok((_, out, err))) => {
+            return HostSession::Failed(format!(
+                "Could not list the host's workspaces: {}",
+                last_words(&err, &out, &[])
+            ));
+        }
+        Err(Err(_)) => {
+            return HostSession::Failed("Could not list the host's workspaces".into());
+        }
+    };
+    match find_session(&String::from_utf8_lossy(&out), name) {
+        Ok(Some(link)) => {
+            return HostSession::Ready {
+                link,
+                created: false,
+            };
+        }
+        Ok(None) => {}
+        Err(why) => return HostSession::Failed(why.into()),
+    }
+    let create = [
+        "workspaces",
+        "create",
+        "--host",
+        host_id,
+        "--session",
+        "--name",
+        name,
+        "--json",
+    ];
+    match run(&create, times.host) {
+        Ok((Some(0), out, _)) => serde_json::from_slice::<serde_json::Value>(&out)
+            .ok()
+            .and_then(|v| session_link(&v).or_else(|| session_link(&v["workspace"])))
+            .map_or_else(
+                || HostSession::Failed("Paradev's CLI made the session but gave no link".into()),
+                |link| HostSession::Ready {
+                    link,
+                    created: true,
+                },
+            ),
+        Ok((_, out, err)) => {
+            let said = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            if lacks_git_identity(&said) {
+                HostSession::NoGitIdentity
+            } else {
+                HostSession::Failed(last_words(&err, &out, &[]))
+            }
+        }
+        Err(RunError::TimedOut) => HostSession::Failed(format!(
+            "It did not make the session within {} seconds",
+            times.host.as_secs()
+        )),
+        Err(RunError::Spawn(_)) => HostSession::Failed("Paradev's CLI did not start".into()),
+    }
+}
+
+/// Reads what `workspaces list --json` printed: the link of the newest session named `name`, or
+/// None. A session is a row whose `type` is `session`, or, from a host that does not say, one
+/// with no `projectId`. An answer that is no list is an error, so a new form never makes a
+/// second session.
+fn find_session(out: &str, name: &str) -> Result<Option<String>, &'static str> {
+    const UNKNOWN: &str = "Paradev's CLI listed the workspaces in a form InstaADE does not know";
+    let value: serde_json::Value = serde_json::from_str(out).map_err(|_| UNKNOWN)?;
+    let rows = value.as_array().ok_or(UNKNOWN)?;
+    let newest = rows
+        .iter()
+        .filter(|r| r["name"].as_str() == Some(name))
+        .filter(|r| match r["type"].as_str() {
+            Some(kind) => kind == "session",
+            None => r["projectId"].is_null(),
+        })
+        .max_by_key(|r| r["createdAt"].as_str().unwrap_or("").to_string());
+    match newest {
+        None => Ok(None),
+        Some(row) => session_link(row)
+            .map(Some)
+            .ok_or("Paradev's CLI listed the session without a link"),
+    }
+}
+
+/// The link of a workspace in the CLI's JSON: its `url` when it is a `superset://` link of
+/// plain characters, else one made from its `id` as the CLI makes it.
+fn session_link(row: &serde_json::Value) -> Option<String> {
+    let plain = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?=&%".contains(&b))
+    };
+    if let Some(url) = row["url"].as_str()
+        && url.starts_with(&format!("{URL_SCHEME}://"))
+        && plain(url)
+    {
+        return Some(url.to_string());
+    }
+    let id = row["id"].as_str()?;
+    let ok = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    ok.then(|| format!("{URL_SCHEME}://v2-workspace/{id}"))
+}
+
+/// True when what the CLI said means git on the sandbox has no name or email: the host's
+/// "Git user is not configured", or git's own words for it.
+fn lacks_git_identity(said: &str) -> bool {
+    let said = said.to_lowercase();
+    [
+        "git user is not configured",
+        "empty ident",
+        "please tell me who you are",
+        "user.email",
+        "user.name",
+    ]
+    .iter()
+    .any(|s| said.contains(s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,18 +698,12 @@ mod tests {
             link,
             "superset://new-workspace?host=977b9d5310b351a8e85d4a4b333d5481"
         );
-        let host = host_link("0123456789abcdef0123456789abcdef");
-        assert_eq!(
-            host,
-            "superset://settings/hosts/977b9d5310b351a8e85d4a4b333d5481"
-        );
-        for l in [link.as_str(), host.as_str(), SETUP_LINK] {
+        for l in [link.as_str(), SETUP_LINK] {
             assert!(l.starts_with("superset://"), "{l}");
             assert!(!l.contains("https:"), "{l}");
         }
         assert_eq!(SETUP_LINK, "superset://settings/hosts");
         assert_eq!(HOST.setup_link, SETUP_LINK);
-        assert_eq!((HOST.added_link)("0123456789abcdef0123456789abcdef"), host);
     }
 
     // ---- the CLI adds the host ----
@@ -568,6 +750,32 @@ case "$1 $2" in
 "auth whoami")
   [ -e "$d/signed-out" ] && {{ echo "Error: Not logged in" >&2; exit 1; }}
   echo '{{"userId":"u1","organizationId":"o1"}}'
+  exit 0;;
+"workspaces create")
+  if [ "$3" = --help ]; then
+    echo "Usage: paradev workspaces create [options]"
+    [ -e "$d/no-sessions" ] || echo "  --session  Create a project-less session"
+    exit 0
+  fi
+  if [ -e "$d/no-git-identity" ]; then
+    echo 'Error: Git user is not configured. Run: git config --global user.name "Your Name" && git config --global user.email "you@example.com"' >&2
+    exit 1
+  fi
+  [ -e "$d/create-fails" ] && {{ echo "Error: The host refused the session." >&2; exit 1; }}
+  echo '{{"workspace":{{"id":"7d0c5a2e-1b3f-4c6d-9e8a-2f4b6c8d0e1a","name":"dev 1","type":"session"}},"url":"superset://v2-workspace/7d0c5a2e-1b3f-4c6d-9e8a-2f4b6c8d0e1a"}}'
+  exit 0;;
+"workspaces list")
+  if [ -e "$d/list-fails" ]; then
+    rm -f "$d/list-fails-once" 2>/dev/null
+    echo "Error: Host is offline" >&2
+    exit 1
+  fi
+  if [ -e "$d/list-fails-once" ]; then
+    rm -f "$d/list-fails-once"
+    echo "Error: Host is offline" >&2
+    exit 1
+  fi
+  if [ -e "$d/list.json" ]; then cat "$d/list.json"; else echo '[]'; fi
   exit 0;;
 esac
 exit 2
@@ -624,7 +832,228 @@ fi
         check: Duration::from_secs(10),
         ssh: Duration::from_secs(10),
         add: Duration::from_secs(10),
+        host: Duration::from_secs(10),
+        retry: Duration::from_millis(50),
     };
+
+    // ---- the sandbox's session ----
+
+    #[cfg(unix)]
+    const HOST_ID: &str = "f09c1ebb86bef61c062afc3cb4dc2325";
+
+    /// A row of `workspaces list --json`, in the form Paradev 2.0.12 printed it for a host.
+    #[cfg(unix)]
+    fn row(id: &str, name: &str, kind: &str, project: Option<&str>, at: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": name, "type": kind, "projectId": project,
+            "projectName": project.map_or("session", |_| "repo"), "branch": "main",
+            "hostId": HOST_ID, "createdAt": at, "archivedAt": null,
+            "url": format!("superset://v2-workspace/{id}"),
+            "webUrl": format!("https://app.paradev.com/workspaces/{id}"),
+        })
+    }
+
+    #[cfg(unix)]
+    impl FakeCli {
+        fn list(&self, rows: serde_json::Value) {
+            std::fs::write(self.dir.path().join("list.json"), rows.to_string()).unwrap();
+        }
+
+        fn session(&self, name: &str) -> HostSession {
+            open_session_with(&self.cli, HOST_ID, name, QUICK)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sandbox_session_is_found_by_its_name_or_made() {
+        let fake = FakeCli::new();
+        let list = format!("cli [workspaces] [list] [--host] [{HOST_ID}] [--json]");
+        // The host's own sessions, a project workspace and an archived one do not count.
+        fake.list(serde_json::json!([
+            row(
+                "a1",
+                "first-prompt",
+                "session",
+                None,
+                "2026-11-30T21:04:23.996Z"
+            ),
+            row(
+                "a2",
+                "dev 1",
+                "worktree",
+                Some("p1"),
+                "2026-11-30T22:00:00.000Z"
+            ),
+        ]));
+        assert_eq!(
+            fake.session("dev 1"),
+            HostSession::Ready {
+                link: "superset://v2-workspace/7d0c5a2e-1b3f-4c6d-9e8a-2f4b6c8d0e1a".into(),
+                created: true
+            }
+        );
+        assert_eq!(
+            fake.calls(),
+            [
+                "cli [workspaces] [create] [--help]".to_string(),
+                "cli [auth] [whoami] [--json]".to_string(),
+                list.clone(),
+                format!(
+                    "cli [workspaces] [create] [--host] [{HOST_ID}] [--session] [--name] [dev 1] [--json]"
+                ),
+            ]
+        );
+        // Once it is there, it is found, the newest of the same name, and nothing is made.
+        let fake = FakeCli::new();
+        fake.list(serde_json::json!([
+            row("old", "dev 1", "session", None, "2026-11-01T10:00:00.000Z"),
+            row("new", "dev 1", "session", None, "2026-11-30T10:00:00.000Z"),
+            row(
+                "a2",
+                "dev 1",
+                "worktree",
+                Some("p1"),
+                "2026-12-01T10:00:00.000Z"
+            ),
+        ]));
+        assert_eq!(
+            fake.session(" dev 1 "),
+            HostSession::Ready {
+                link: "superset://v2-workspace/new".into(),
+                created: false
+            }
+        );
+        assert_eq!(fake.calls().last().unwrap(), &list);
+        // A host that does not say the type: a row with no project is a session.
+        let fake = FakeCli::new();
+        let mut untyped = row("u1", "dev 1", "session", None, "2026-11-30T10:00:00.000Z");
+        untyped.as_object_mut().unwrap().remove("type");
+        untyped["url"] = serde_json::Value::Null;
+        fake.list(serde_json::json!([untyped]));
+        assert_eq!(
+            fake.session("dev 1"),
+            HostSession::Ready {
+                link: "superset://v2-workspace/u1".into(),
+                created: false
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_not_tried_without_a_cli_that_can() {
+        let fake = FakeCli::new();
+        let none = fake.dir.path().join("none");
+        assert!(matches!(
+            open_session_with(&none, HOST_ID, "dev 1", QUICK),
+            HostSession::NotTried(_)
+        ));
+        assert!(matches!(
+            open_session(fake.dir.path(), HOST_ID, "dev 1"),
+            HostSession::NotTried(_)
+        ));
+        for (name, host) in [
+            ("", HOST_ID),
+            ("dev 1", ""),
+            ("dev 1", "--json"),
+            ("dev 1", "a b"),
+        ] {
+            assert!(matches!(
+                open_session_with(&fake.cli, host, name, QUICK),
+                HostSession::NotTried(_)
+            ));
+        }
+        assert!(fake.calls().is_empty());
+        fake.set("no-sessions");
+        assert_eq!(
+            fake.session("dev 1"),
+            HostSession::NotTried("Paradev's CLI has no sessions")
+        );
+        let fake = FakeCli::new();
+        fake.set("signed-out");
+        assert_eq!(
+            fake.session("dev 1"),
+            HostSession::NotTried("Paradev's CLI is not signed in")
+        );
+        assert_eq!(
+            fake.calls(),
+            [
+                "cli [workspaces] [create] [--help]",
+                "cli [auth] [whoami] [--json]"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_the_host_cannot_make_says_why() {
+        // No git name or email on the sandbox.
+        let fake = FakeCli::new();
+        fake.set("no-git-identity");
+        assert_eq!(fake.session("dev 1"), HostSession::NoGitIdentity);
+        for said in [
+            "Error: Git user is not configured. Run: git config --global user.name x",
+            "fatal: empty ident name (for <dev@box>) not allowed",
+            "*** Please tell me who you are.",
+        ] {
+            assert!(lacks_git_identity(said), "{said}");
+        }
+        assert!(!lacks_git_identity("Error: The host refused the session."));
+        // Another failure.
+        let fake = FakeCli::new();
+        fake.set("create-fails");
+        assert_eq!(
+            fake.session("dev 1"),
+            HostSession::Failed("The host refused the session".into())
+        );
+        // A list in a form InstaADE does not know makes no second session.
+        let fake = FakeCli::new();
+        std::fs::write(fake.dir.path().join("list.json"), r#"{"workspaces":[]}"#).unwrap();
+        assert!(matches!(fake.session("dev 1"), HostSession::Failed(_)));
+        assert!(!fake.calls().iter().any(|c| c.contains("[--session]")));
+        // A host that just woke is asked again, and one that stays offline fails.
+        let fake = FakeCli::new();
+        fake.set("list-fails-once");
+        assert!(matches!(
+            fake.session("dev 1"),
+            HostSession::Ready { created: true, .. }
+        ));
+        let fake = FakeCli::new();
+        fake.set("list-fails");
+        let short = CliTimes {
+            host: Duration::from_millis(400),
+            ..QUICK
+        };
+        assert_eq!(
+            open_session_with(&fake.cli, HOST_ID, "dev 1", short),
+            HostSession::Failed("Could not list the host's workspaces: Host is offline".into())
+        );
+        assert!(!fake.calls().iter().any(|c| c.contains("[--session]")));
+    }
+
+    #[test]
+    fn a_session_link_is_a_plain_superset_link() {
+        let link = |v: serde_json::Value| session_link(&v);
+        assert_eq!(
+            link(serde_json::json!({"id": "x", "url": "superset://v2-workspace/abc-1"})).as_deref(),
+            Some("superset://v2-workspace/abc-1")
+        );
+        // Another scheme, or odd characters, and the link is made from the id.
+        for url in [
+            "https://evil.test/x",
+            "superset://v2-workspace/a b",
+            "file:///etc",
+        ] {
+            assert_eq!(
+                link(serde_json::json!({"id": "abc-1", "url": url})).as_deref(),
+                Some("superset://v2-workspace/abc-1"),
+                "{url}"
+            );
+        }
+        assert_eq!(link(serde_json::json!({"id": "../x"})), None);
+        assert_eq!(link(serde_json::json!({})), None);
+    }
 
     #[cfg(unix)]
     #[test]
