@@ -168,29 +168,35 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent) -> bool {
 /// in a terminal there does not ask for a login again after a sign-in. It merges
 /// `"hasCompletedOnboarding": true` into `~/.claude.json` and keeps every other key. It makes
 /// the file when there is none, and writes nothing when the flag is already set. It leaves a
-/// file as it is (exit 1, the reason on one line of stderr) when it is not a JSON object in
-/// UTF-8, or when a number in it would come back with another value: a double holds it only
-/// rounded (`0.1234567890123456789`, `9007199254740993`, `5e-400`) or not at all (`1e400`). Only
-/// the spelling of a number may change (`1e-7` to `1e-07`, `100.0` to `100`).
+/// file as it is (exit 1, the reason on one line of stderr) when it is not a regular file with
+/// a JSON object in UTF-8, or when a number in it would come back with another value: a double
+/// holds it only rounded (`0.1234567890123456789`, `9007199254740993`, `5e-400`) or not at all
+/// (`1e400`). Only the spelling of a number may change (`1e-7` to `1e-07`, `100.0` to `100`).
 ///
 /// Claude Code saves this file holding a lock, the directory `~/.claude.json.lock` (its
 /// proper-lockfile, stale once its mtime is 10 s old), and reads the file again under it. The
 /// merge holds the same lock, so neither loses the other's change. It waits up to 2 s for the
-/// lock, removes a stale one as Claude Code does, and else leaves the file as it is. A writer
-/// that takes no lock is caught too: right before the rename the file must still have the bytes
-/// the merge read, else it reads and merges again, three times at most.
+/// lock, removes a stale one as Claude Code does, and else leaves the file as it is. Anything
+/// but a directory there is not a lock it knows, and it leaves the file as it is.
 ///
-/// It writes a new file next to the old one and renames it over, with the old one's mode. A
-/// link is followed to its end, also to a target that does not exist yet, so a link stays a
-/// link. python3 runs it, else node, and both give the same values, but for the order of keys
-/// that look like integers, which node, like Claude Code, puts first.
+/// A link is followed to its end, also to a target that does not exist yet, and the end is
+/// written, so every link stays a link. Each link's target is joined to the link's directory
+/// as written and nothing is normalized, so the kernel resolves `..` and linked directories as
+/// it would for `claude`. A chain of more than 40 links (Linux's limit), which a loop also is,
+/// changes nothing. Right before the rename, the links must still lead to the same file with
+/// the bytes the merge read, else it follows them, reads and merges again, three times at most.
+/// That catches a writer that takes no lock, and a link that appears meanwhile.
+///
+/// It writes a new file next to the end and renames it over, with the old file's mode. python3
+/// runs it, else node, and both give the same values, but for the order of keys that look like
+/// integers, which node, like Claude Code, puts first.
 const ONBOARDING_COMMAND: &str = r#"if command -v python3 >/dev/null 2>&1; then
 python3 - <<'__ONBOARDING_EOF__'
-import contextlib, json, math, os, stat, sys, tempfile, time
+import contextlib, errno, json, math, os, re, stat, sys, time
 from decimal import Decimal
-name = os.path.expanduser("~/.claude.json")
-path = os.path.realpath(name)
+name = os.path.join(os.path.expanduser("~"), ".claude.json")
 lock = name + ".lock"
+path = name
 class Changed(ValueError):
     pass
 # Every number must keep its value through a double, as node and Claude Code read it.
@@ -203,19 +209,42 @@ def kept(parse):
     return check
 def refuse(text):
     raise ValueError(text)
-def leave(why):
-    sys.exit(f"{path}{why}: left as it is")
+def leave(why, where=None):
+    sys.exit(f"{where or path}{why}: left as it is")
 def reason(e):
     return e.strerror if isinstance(e, OSError) else e
+# The end of the links from ~/.claude.json, at most 40, its directory written as reached.
+def resolve():
+    found = name
+    for hops in range(41):
+        try:
+            target = os.readlink(found)
+        except OSError as e:
+            if e.errno in (errno.EINVAL, errno.ENOENT):
+                break
+            leave(f": {reason(e)}", found)
+        if hops == 40:
+            leave(": a chain of more than 40 links", found)
+        found = os.path.join(os.path.dirname(found), target)
+    if re.search(r"(^|/)(\.\.?)?$", found):
+        leave(": not a file name", found)
+    return found
 # The bytes and the mode of the file, or None when there is none.
 def read():
     try:
-        with open(path, "rb") as f:
-            return f.read(), stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
         return None, 0o600
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a regular file")
+    with os.fdopen(fd, "rb") as f:
+        return f.read(), stat.S_IMODE(info.st_mode)
 def merge():
+    global path
     for attempt in range(3):
+        path = resolve()
         try:
             before, mode = read()
         except OSError as e:
@@ -236,12 +265,15 @@ def merge():
         config["hasCompletedOnboarding"] = True
         tmp = None
         try:
-            fd, tmp = tempfile.mkstemp(prefix=".claude.json.", dir=os.path.dirname(path))
+            new = f"{os.path.dirname(path)}/.claude.json.{os.getpid()}.{time.time_ns()}"
+            fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            tmp = new
             # A lone surrogate stays a \u escape, as node writes it.
             with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as f:
                 json.dump(config, f, indent=2, ensure_ascii=False)
             os.chmod(tmp, mode)
-            if read()[0] == before:
+            # The same file, with the same bytes, right before the rename.
+            if resolve() == path and read()[0] == before:
                 os.replace(tmp, path)
                 tmp = None
                 return
@@ -259,15 +291,19 @@ def acquire():
         except FileExistsError:
             pass
         except OSError as e:
-            leave(f": {lock}: {reason(e)}")
+            leave(f": {reason(e)}", lock)
         try:
-            if time.time() - os.stat(lock).st_mtime > 10:
-                os.rmdir(lock)
-                continue
+            info = os.lstat(lock)
         except OSError:
             continue
+        if not stat.S_ISDIR(info.st_mode):
+            leave(": not a lock directory", lock)
+        if time.time() - info.st_mtime > 10:
+            with contextlib.suppress(OSError):
+                os.rmdir(lock)
+            continue
         time.sleep(0.1)
-    leave(f": {lock} is held by another process")
+    leave(": held by another process", lock)
 acquire()
 try:
     merge()
@@ -281,33 +317,47 @@ const fs = require("fs");
 const path = require("path");
 const name = path.join(require("os").homedir(), ".claude.json");
 const lock = `${name}.lock`;
-// Like python's realpath: the links to their end, also to a target that does not exist yet.
 let file = name;
-for (let hops = 0; hops < 40; hops++) {
-  let target;
-  try { target = fs.readlinkSync(file); } catch (e) { break; }
-  file = path.resolve(fs.realpathSync(path.dirname(file)), target);
-}
-try { file = path.join(fs.realpathSync(path.dirname(file)), path.basename(file)); } catch (e) {}
 let held = false;
 process.on("exit", () => {
   if (held) try { fs.rmdirSync(lock); } catch (e) {}
 });
-const leave = (why) => {
-  console.error(`${file}${why}: left as it is`);
+const leave = (why, where = file) => {
+  console.error(`${where}${why}: left as it is`);
   process.exit(1);
+};
+const fail = (message, where) => Object.assign(new Error(message), { where });
+// The end of the links from ~/.claude.json, at most 40, its directory written as reached.
+const resolve = () => {
+  let found = name;
+  for (let hops = 0; hops <= 40; hops++) {
+    let target;
+    try {
+      target = fs.readlinkSync(found);
+    } catch (e) {
+      if (e.code === "EINVAL" || e.code === "ENOENT") break;
+      throw fail(e.message, found);
+    }
+    if (hops === 40) throw fail("a chain of more than 40 links", found);
+    const dir = path.dirname(found);
+    found = target.startsWith("/") ? target : `${dir === "/" ? "" : dir}/${target}`;
+  }
+  if (/(^|\/)(\.\.?)?$/.test(found)) throw fail("not a file name", found);
+  return found;
 };
 // The bytes and the mode of the file, or null when there is none.
 const read = () => {
   let fd;
   try {
-    fd = fs.openSync(file, "r");
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   } catch (e) {
     if (e.code === "ENOENT") return [null, 0o600];
     throw e;
   }
   try {
-    return [fs.readFileSync(fd), fs.fstatSync(fd).mode & 0o7777];
+    const info = fs.fstatSync(fd);
+    if (!info.isFile()) throw fail("not a regular file");
+    return [fs.readFileSync(fd), info.mode & 0o7777];
   } finally {
     fs.closeSync(fd);
   }
@@ -326,9 +376,10 @@ const merge = () => {
     let before;
     let mode;
     try {
+      file = resolve();
       [before, mode] = read();
     } catch (e) {
-      leave(`: ${e.message}`);
+      leave(`: ${e.message}`, e.where);
     }
     let config = {};
     if (before !== null) {
@@ -354,21 +405,31 @@ const merge = () => {
       if (config.hasCompletedOnboarding === true) return;
     }
     config.hasCompletedOnboarding = true;
-    const tmp = path.join(path.dirname(file), `.claude.json.${process.pid}.${Date.now()}`);
+    const tmp = `${path.dirname(file)}/.claude.json.${process.pid}.${Date.now()}`;
+    let made = false;
     let failed = null;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600, flag: "wx" });
+      const fd = fs.openSync(tmp, "wx", 0o600);
+      made = true;
+      try {
+        fs.writeFileSync(fd, JSON.stringify(config, null, 2));
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.chmodSync(tmp, mode);
-      const [now] = read();
-      if (before === null ? now === null : now !== null && before.equals(now)) {
-        fs.renameSync(tmp, file);
-        return;
+      // The same file, with the same bytes, right before the rename.
+      if (resolve() === file) {
+        const [now] = read();
+        if (before === null ? now === null : now !== null && before.equals(now)) {
+          fs.renameSync(tmp, file);
+          return;
+        }
       }
     } catch (e) {
       failed = e;
     }
-    try { fs.unlinkSync(tmp); } catch (e) {}
-    if (failed !== null) leave(`: ${failed.message}`);
+    if (made) try { fs.unlinkSync(tmp); } catch (e) {}
+    if (failed !== null) leave(`: ${failed.message}`, failed.where);
   }
   leave(" kept changing while it was merged");
 };
@@ -380,19 +441,22 @@ const acquire = () => {
       held = true;
       return;
     } catch (e) {
-      if (e.code !== "EEXIST") leave(`: ${lock}: ${e.message}`);
+      if (e.code !== "EEXIST") leave(`: ${e.message}`, lock);
     }
+    let info;
     try {
-      if (Date.now() - fs.statSync(lock).mtimeMs > 10000) {
-        fs.rmdirSync(lock);
-        continue;
-      }
+      info = fs.lstatSync(lock);
     } catch (e) {
+      continue;
+    }
+    if (!info.isDirectory()) leave(": not a lock directory", lock);
+    if (Date.now() - info.mtimeMs > 10000) {
+      try { fs.rmdirSync(lock); } catch (e) {}
       continue;
     }
     pause(100);
   }
-  leave(`: ${lock} is held by another process`);
+  leave(": held by another process", lock);
 };
 acquire();
 merge();
@@ -1089,32 +1153,61 @@ mod tests {
         Some(command)
     }
 
-    /// Puts `tool` on the sandbox's PATH in `home` (`sandbox_command`) as a wrapper that loads
-    /// `hook` before the script: a writer that changes `~/.claude.json` while the merge runs,
-    /// without taking Claude Code's lock. It changes the file at the merge's first `races`
-    /// writes of its new file, which come after the merge read the file and before it renames.
+    /// What the racing writer of `with_racing_writer` does to the home.
     #[cfg(unix)]
-    fn with_racing_writer(home: &std::path::Path, tool: &str, races: u32) -> Option<()> {
+    #[derive(Clone, Copy)]
+    enum Race {
+        /// Adds one to `numStartups` in `~/.claude.json`.
+        Bump,
+        /// Puts a link to `other.json` in place of `~/.claude.json`.
+        Relink,
+        /// Makes `real.json`, the end of a dangling `~/.claude.json`.
+        Create,
+    }
+
+    /// Puts `tool` on the sandbox's PATH in `home` (`sandbox_command`) as a wrapper that loads a
+    /// hook before the script: a writer that changes the home while the merge runs, without
+    /// taking Claude Code's lock. It does `race` as the merge makes its first `races` new files,
+    /// which is after the merge followed the links and read the file, and before it renames.
+    #[cfg(unix)]
+    fn with_racing_writer(
+        home: &std::path::Path,
+        tool: &str,
+        races: u32,
+        race: Race,
+    ) -> Option<()> {
         use std::os::unix::fs::PermissionsExt;
         let real = std::fs::canonicalize(which::which(tool).ok()?).unwrap();
         let hooks = home.join(".hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         let wrapper = if tool == "python3" {
+            let action = match race {
+                Race::Bump => {
+                    "config = json.load(open(target))\n    \
+                     config[\"numStartups\"] = config.get(\"numStartups\", 0) + 1\n    \
+                     open(target, \"w\").write(json.dumps(config))"
+                }
+                Race::Relink => "os.remove(target)\n    os.symlink(\"other.json\", target)",
+                Race::Create => {
+                    "open(os.path.join(home, \"real.json\"), \"w\").write('{\"created\": 1}')"
+                }
+            };
             std::fs::write(
                 hooks.join("sitecustomize.py"),
                 format!(
-                    r#"import json, os, tempfile
-_mkstemp = tempfile.mkstemp
+                    r#"import json, os
+_open = os.open
 _races = [0]
-def mkstemp(*args, **kwargs):
-    if _races[0] < {races}:
+def race():
+    home = os.environ["HOME"]
+    target = os.path.join(home, ".claude.json")
+    {action}
+def open_(path, flags, *args, **kwargs):
+    if flags & os.O_EXCL and _races[0] < {races}:
         _races[0] += 1
-        target = os.path.join(os.environ["HOME"], ".claude.json")
-        config = json.load(open(target))
-        config["numStartups"] = config.get("numStartups", 0) + 1
-        open(target, "w").write(json.dumps(config))
-    return _mkstemp(*args, **kwargs)
-tempfile.mkstemp = mkstemp
+        race()
+    return _open(path, flags, *args, **kwargs)
+os.open = open_
 "#
                 ),
             )
@@ -1125,21 +1218,35 @@ tempfile.mkstemp = mkstemp
                 real.display()
             )
         } else {
+            let action = match race {
+                Race::Bump => {
+                    "const config = JSON.parse(fs.readFileSync(target, \"utf8\"));\n  \
+                     config.numStartups = (config.numStartups || 0) + 1;\n  \
+                     fs.writeFileSync(target, JSON.stringify(config));"
+                }
+                Race::Relink => "fs.unlinkSync(target);\n  fs.symlinkSync(\"other.json\", target);",
+                Race::Create => {
+                    "fs.writeFileSync(path.join(home, \"real.json\"), '{\"created\": 1}');"
+                }
+            };
             std::fs::write(
                 hooks.join("race.js"),
                 format!(
                     r#"const fs = require("fs");
-const write = fs.writeFileSync;
+const path = require("path");
+const openSync = fs.openSync;
 let races = 0;
-fs.writeFileSync = (file, ...rest) => {{
-  if (String(file).includes(".claude.json.") && races < {races}) {{
+const race = () => {{
+  const home = process.env.HOME;
+  const target = path.join(home, ".claude.json");
+  {action}
+}};
+fs.openSync = (file, flags, ...rest) => {{
+  if (flags === "wx" && races < {races}) {{
     races += 1;
-    const target = require("path").join(process.env.HOME, ".claude.json");
-    const config = JSON.parse(fs.readFileSync(target, "utf8"));
-    config.numStartups = (config.numStartups || 0) + 1;
-    write(target, JSON.stringify(config));
+    race();
   }}
-  return write(file, ...rest);
+  return openSync(file, flags, ...rest);
 }};
 "#
                 ),
@@ -1159,9 +1266,20 @@ fs.writeFileSync = (file, ...rest) => {{
         Some(())
     }
 
+    /// The names in `dir` that start with `.claude.json.`: temp files left behind.
+    #[cfg(unix)]
+    fn temp_files(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(".claude.json."))
+            .collect()
+    }
+
     /// A writer that takes no lock changes the file after the merge read it: the merge reads
     /// and merges again, so the writer's change stays. One that keeps changing it leaves the
-    /// file as the writer left it.
+    /// file as the writer left it. A link that appears in place of the file meanwhile is
+    /// followed, and stays a link, and so is a link's end that appears meanwhile.
     #[cfg(unix)]
     #[test]
     fn the_mark_keeps_a_change_made_while_it_merged_on_both_paths() {
@@ -1169,7 +1287,7 @@ fs.writeFileSync = (file, ...rest) => {{
             let home = tempfile::tempdir().unwrap();
             let file = home.path().join(".claude.json");
             std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
-            if with_racing_writer(home.path(), tool, 1).is_none() {
+            if with_racing_writer(home.path(), tool, 1, Race::Bump).is_none() {
                 eprintln!("{tool} not found: skipped");
                 continue;
             }
@@ -1187,7 +1305,7 @@ fs.writeFileSync = (file, ...rest) => {{
             let home = tempfile::tempdir().unwrap();
             let file = home.path().join(".claude.json");
             std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
-            with_racing_writer(home.path(), tool, u32::MAX).unwrap();
+            with_racing_writer(home.path(), tool, u32::MAX, Race::Bump).unwrap();
             let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[], 0).unwrap();
             assert_left(&out, "kept changing while it was merged", tool);
             assert_eq!(
@@ -1195,12 +1313,244 @@ fs.writeFileSync = (file, ...rest) => {{
                 serde_json::json!({"theme": "dark", "numStartups": 3}),
                 "{tool}: the writer's last change"
             );
-            let left: Vec<_> = std::fs::read_dir(home.path())
-                .unwrap()
-                .map(|e| e.unwrap().file_name().into_string().unwrap())
-                .filter(|n| n.starts_with(".claude.json."))
-                .collect();
-            assert!(left.is_empty(), "{tool}: {left:?}");
+            assert!(temp_files(home.path()).is_empty(), "{tool}");
+
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
+            std::fs::write(home.path().join("other.json"), r#"{"other": 1}"#).unwrap();
+            with_racing_writer(home.path(), tool, 1, Race::Relink).unwrap();
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[], 0).unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert_eq!(
+                std::fs::read_link(&file).ok(),
+                Some(std::path::PathBuf::from("other.json")),
+                "{tool}: the link that appeared is still a link"
+            );
+            assert_eq!(
+                read_json(&home.path().join("other.json")),
+                serde_json::json!({"other": 1, "hasCompletedOnboarding": true}),
+                "{tool}"
+            );
+            assert!(temp_files(home.path()).is_empty(), "{tool}");
+
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            std::os::unix::fs::symlink("real.json", &file).unwrap();
+            with_racing_writer(home.path(), tool, 1, Race::Create).unwrap();
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[], 0).unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert!(
+                std::fs::symlink_metadata(&file).unwrap().is_symlink(),
+                "{tool}"
+            );
+            assert_eq!(
+                read_json(&home.path().join("real.json")),
+                serde_json::json!({"created": 1, "hasCompletedOnboarding": true}),
+                "{tool}"
+            );
+        }
+    }
+
+    /// A chain of `n` links in `home`: `~/.claude.json`, then `l1` and on, the last one to
+    /// `target.json`, which does not exist. The links and their targets, in order.
+    #[cfg(unix)]
+    fn chain(
+        home: &std::path::Path,
+        n: usize,
+        absolute: bool,
+    ) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+        let names: Vec<String> = std::iter::once(".claude.json".to_string())
+            .chain((1..n).map(|i| format!("l{i}")))
+            .chain(std::iter::once("target.json".to_string()))
+            .collect();
+        names
+            .windows(2)
+            .map(|pair| {
+                let target = if absolute {
+                    home.join(&pair[1])
+                } else {
+                    pair[1].clone().into()
+                };
+                std::os::unix::fs::symlink(&target, home.join(&pair[0])).unwrap();
+                (home.join(&pair[0]), target)
+            })
+            .collect()
+    }
+
+    /// Up to 40 links, Linux's limit, lead to the file, which is written. More, absolute or
+    /// relative, change nothing: every link stays and no file appears.
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_follows_at_most_40_links_on_both_paths() {
+        for tool in ["python3", "node"] {
+            if which::which(tool).is_err() {
+                eprintln!("{tool} not found: skipped");
+                continue;
+            }
+            for (n, absolute) in [
+                (39, false),
+                (40, false),
+                (40, true),
+                (41, false),
+                (41, true),
+                (45, false),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let links = chain(home.path(), n, absolute);
+                let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
+                let case = format!("{tool} {n} links, absolute {absolute}");
+                if n <= 40 {
+                    assert!(out.status.success(), "{case}: {out:?}");
+                    assert_eq!(
+                        read_json(&home.path().join("target.json")),
+                        serde_json::json!({"hasCompletedOnboarding": true}),
+                        "{case}"
+                    );
+                } else {
+                    assert_left(&out, "a chain of more than 40 links", &case);
+                    assert!(!home.path().join("target.json").exists(), "{case}");
+                }
+                for (link, target) in &links {
+                    assert_eq!(
+                        std::fs::read_link(link).ok().as_ref(),
+                        Some(target),
+                        "{case}: {} is still the same link",
+                        link.display()
+                    );
+                }
+                assert!(temp_files(home.path()).is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// A FIFO, a directory reached through two links, and a link to a name that is not a
+    /// file's (ending in `/`, `.` or `..`): nothing changes, and nothing waits on the FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_leaves_what_is_not_a_regular_file_as_it_is_on_both_paths() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+        for tool in ["python3", "node"] {
+            if which::which(tool).is_err() {
+                eprintln!("{tool} not found: skipped");
+                continue;
+            }
+            for case in [
+                "fifo",
+                "link to fifo",
+                "link to link to dir",
+                "sub/",
+                "nothere/",
+                ".",
+                "..",
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let h = home.path();
+                let file = h.join(".claude.json");
+                let fifo = |at: &std::path::Path| {
+                    let made = std::process::Command::new("mkfifo")
+                        .arg(at)
+                        .status()
+                        .unwrap();
+                    assert!(made.success());
+                };
+                let why = match case {
+                    "fifo" => {
+                        fifo(&file);
+                        "not a regular file"
+                    }
+                    "link to fifo" => {
+                        fifo(&h.join("pipe"));
+                        symlink("pipe", &file).unwrap();
+                        "not a regular file"
+                    }
+                    "link to link to dir" => {
+                        std::fs::create_dir(h.join("adir")).unwrap();
+                        symlink("adir", h.join("b")).unwrap();
+                        symlink("b", &file).unwrap();
+                        "not a regular file"
+                    }
+                    _ => {
+                        std::fs::create_dir(h.join("sub")).unwrap();
+                        symlink(case, &file).unwrap();
+                        "not a file name"
+                    }
+                };
+                let mut command = sandbox_command(ONBOARDING_COMMAND, h, &[tool], 0).unwrap();
+                // Its own process group, so a merge stuck on the FIFO goes with `sh`.
+                std::os::unix::process::CommandExt::process_group(&mut command, 0);
+                let mut child = command.spawn().unwrap();
+                let start = Instant::now();
+                while child.try_wait().unwrap().is_none()
+                    && start.elapsed() < Duration::from_secs(20)
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let case = format!("{tool} {case}");
+                if child.try_wait().unwrap().is_none() {
+                    let group = format!("-{}", child.id());
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &group])
+                        .status();
+                    panic!("{case}: still running after 20 s");
+                }
+                let out = child.wait_with_output().unwrap();
+                assert_left(&out, why, &case);
+                let mut names: Vec<_> = std::fs::read_dir(h)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .filter(|n| n != ".bin")
+                    .collect();
+                names.sort();
+                assert!(
+                    names.iter().all(|n| [".claude.json", "pipe", "adir", "b", "sub"].contains(&n.as_str())),
+                    "{case}: {names:?}"
+                );
+                assert_eq!(
+                    std::fs::read_dir(h.join("sub")).map_or(0, |d| d.count()),
+                    0,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// Anything but a directory at `~/.claude.json.lock` is not Claude Code's lock: nothing
+    /// changes, and it stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_leaves_a_lock_that_is_not_a_directory_as_it_is_on_both_paths() {
+        use std::os::unix::fs::symlink;
+        for tool in ["python3", "node"] {
+            if which::which(tool).is_err() {
+                eprintln!("{tool} not found: skipped");
+                continue;
+            }
+            for case in ["link to a directory", "dangling link", "file"] {
+                let home = tempfile::tempdir().unwrap();
+                let h = home.path();
+                let lock = h.join(".claude.json.lock");
+                std::fs::write(h.join(".claude.json"), "{}").unwrap();
+                match case {
+                    "link to a directory" => {
+                        std::fs::create_dir(h.join("adir")).unwrap();
+                        symlink("adir", &lock).unwrap();
+                    }
+                    "dangling link" => symlink("nowhere", &lock).unwrap(),
+                    _ => std::fs::write(&lock, "").unwrap(),
+                }
+                let out = run_as_sandbox(ONBOARDING_COMMAND, h, &[tool], 0).unwrap();
+                let case = format!("{tool} {case}");
+                assert_left(&out, "not a lock directory", &case);
+                assert_eq!(
+                    std::fs::read_to_string(h.join(".claude.json")).unwrap(),
+                    "{}",
+                    "{case}"
+                );
+                assert!(std::fs::symlink_metadata(&lock).is_ok(), "{case}");
+                assert!(!h.join("nowhere").exists(), "{case}");
+            }
         }
     }
 
@@ -1260,7 +1610,7 @@ fs.writeFileSync = (file, ...rest) => {{
             std::fs::write(&file, "{}").unwrap();
             std::fs::create_dir(&lock).unwrap();
             let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
-            assert_left(&out, "is held by another process", tool);
+            assert_left(&out, ".claude.json.lock: held by another process", tool);
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}", "{tool}");
             assert!(lock.is_dir(), "{tool}: the lock it did not take stays");
         }
@@ -1472,7 +1822,7 @@ fs.writeFileSync = (file, ...rest) => {{
     fn the_mark_writes_through_links_to_their_end_on_both_paths() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         for tool in ["python3", "node"] {
-            for case in ["dangling", "chain", "dotdot"] {
+            for case in ["dangling", "chain", "dotdot", "crossing", "dir link"] {
                 let home = tempfile::tempdir().unwrap();
                 let h = home.path();
                 let file = h.join(".claude.json");
@@ -1495,7 +1845,7 @@ fs.writeFileSync = (file, ...rest) => {{
                         )
                     }
                     // ".." from a linked directory goes up from the real one.
-                    _ => {
+                    "dotdot" => {
                         std::fs::create_dir_all(h.join("real/cfg")).unwrap();
                         std::fs::create_dir_all(h.join("real/shared")).unwrap();
                         symlink("real/cfg", h.join("cfgdir")).unwrap();
@@ -1505,6 +1855,27 @@ fs.writeFileSync = (file, ...rest) => {{
                                 (h.join("real/cfg/x.json"), "../shared/c.json".into()),
                             ],
                             h.join("real/shared/c.json"),
+                        )
+                    }
+                    // A target whose ".." comes after a linked directory: also up from the real
+                    // one, not to the `shared` next to the link.
+                    "crossing" => {
+                        std::fs::create_dir_all(h.join("real/cfg")).unwrap();
+                        std::fs::create_dir_all(h.join("real/shared")).unwrap();
+                        std::fs::create_dir_all(h.join("shared")).unwrap();
+                        symlink("real/cfg", h.join("cfgdir")).unwrap();
+                        (
+                            vec![(file.clone(), "cfgdir/../shared/c.json".into())],
+                            h.join("real/shared/c.json"),
+                        )
+                    }
+                    // The end's directory is reached through a link.
+                    _ => {
+                        std::fs::create_dir_all(h.join("real/cfg")).unwrap();
+                        symlink("real/cfg", h.join("cfgdir")).unwrap();
+                        (
+                            vec![(file.clone(), "cfgdir/x.json".into())],
+                            h.join("real/cfg/x.json"),
                         )
                     }
                 };
@@ -1531,6 +1902,8 @@ fs.writeFileSync = (file, ...rest) => {{
                 );
                 let mode = std::fs::metadata(&end).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o600, "{tool} {case}");
+                assert!(!h.join("shared/c.json").exists(), "{tool} {case}");
+                assert!(temp_files(&end.parent().unwrap().canonicalize().unwrap()).is_empty());
             }
         }
     }
