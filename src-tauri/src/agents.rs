@@ -164,6 +164,126 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent) -> bool {
         .is_ok_and(|r| r.exit_code == 0)
 }
 
+/// Marks Claude Code's first-run setup as done for the sandbox's user, so the first `claude`
+/// in a terminal there does not ask for a login again after a sign-in. It merges
+/// `"hasCompletedOnboarding": true` into `~/.claude.json` and keeps every other key. It makes
+/// the file when there is none, writes nothing when the flag is already set, and leaves a file
+/// that is not a JSON object as it is (exit 1, the reason on stderr). It writes a new file next
+/// to the old one and renames it over, with the old one's mode. python3 runs it, else node.
+const ONBOARDING_COMMAND: &str = r#"if command -v python3 >/dev/null 2>&1; then
+python3 - <<'__ONBOARDING_EOF__'
+import json, os, stat, sys, tempfile
+path = os.path.realpath(os.path.expanduser("~/.claude.json"))
+try:
+    with open(path, encoding="utf-8") as f:
+        config = json.load(f)
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+except FileNotFoundError:
+    config, mode = {}, 0o600
+except ValueError:
+    config = None
+if not isinstance(config, dict):
+    sys.exit(path + " is not a JSON object: left as it is")
+if config.get("hasCompletedOnboarding") is True:
+    sys.exit(0)
+config["hasCompletedOnboarding"] = True
+fd, tmp = tempfile.mkstemp(prefix=".claude.json.", dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2, ensure_ascii=False)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+except BaseException:
+    os.unlink(tmp)
+    raise
+__ONBOARDING_EOF__
+elif command -v node >/dev/null 2>&1; then
+node - <<'__ONBOARDING_EOF__'
+const fs = require("fs");
+const path = require("path");
+let file = path.join(require("os").homedir(), ".claude.json");
+try { file = fs.realpathSync(file); } catch (e) {}
+let config = {};
+let mode = 0o600;
+let text = null;
+try {
+  text = fs.readFileSync(file, "utf8");
+} catch (e) {
+  if (e.code !== "ENOENT") throw e;
+}
+if (text !== null) {
+  try { config = JSON.parse(text); } catch (e) { config = null; }
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    console.error(file + " is not a JSON object: left as it is");
+    process.exit(1);
+  }
+  if (config.hasCompletedOnboarding === true) process.exit(0);
+  mode = fs.statSync(file).mode & 0o7777;
+}
+config.hasCompletedOnboarding = true;
+const tmp = path.join(path.dirname(file), `.claude.json.${process.pid}.${Date.now()}`);
+try {
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600, flag: "wx" });
+  fs.chmodSync(tmp, mode);
+  fs.renameSync(tmp, file);
+} catch (e) {
+  try { fs.unlinkSync(tmp); } catch (e2) {}
+  throw e;
+}
+__ONBOARDING_EOF__
+else
+  echo "Neither python3 nor node is on the sandbox: ~/.claude.json was not changed" >&2
+  exit 1
+fi"#;
+
+/// Exit code of `onboarding_if_signed_in_command` when Claude Code is not signed in.
+pub(crate) const CLAUDE_SIGNED_OUT: i32 = 10;
+
+/// `ONBOARDING_COMMAND`, only when Claude Code is signed in on the sandbox.
+pub(crate) fn onboarding_if_signed_in_command() -> String {
+    format!(
+        "{} || exit {CLAUDE_SIGNED_OUT}\n{ONBOARDING_COMMAND}",
+        Agent::Claude.status()
+    )
+}
+
+/// Runs an onboarding command. An error says why it failed.
+async fn run_onboarding(client: &Client, id: &str, cmd: String) -> Result<ExecResult> {
+    let r = exec(client, id, cmd).await?;
+    if r.timed_out {
+        bail!("timed out after {EXEC_TIMEOUT_SECS} s");
+    }
+    Ok(r)
+}
+
+fn onboarding_failed(r: &ExecResult) -> anyhow::Error {
+    anyhow!(
+        "exit {}: {}",
+        r.exit_code,
+        r.stderr.trim().chars().take(200).collect::<String>()
+    )
+}
+
+/// Marks Claude Code's first-run setup as done on the sandbox (`ONBOARDING_COMMAND`). One exec.
+async fn finish_onboarding(client: &Client, id: &str) -> Result<()> {
+    let r = run_onboarding(client, id, ONBOARDING_COMMAND.to_string()).await?;
+    if r.exit_code != 0 {
+        return Err(onboarding_failed(&r));
+    }
+    Ok(())
+}
+
+/// Marks Claude Code's first-run setup as done on the sandbox when Claude Code is signed in
+/// there. One exec. False when it is not signed in, and then nothing changes.
+pub async fn finish_onboarding_if_signed_in(client: &Client, id: &str) -> Result<bool> {
+    let r = run_onboarding(client, id, onboarding_if_signed_in_command()).await?;
+    match r.exit_code {
+        0 => Ok(true),
+        CLAUDE_SIGNED_OUT => Ok(false),
+        _ => Err(onboarding_failed(&r)),
+    }
+}
+
 /// Signs `agent` in on the sandbox: the user finishes the login in this computer's browser.
 pub async fn sign_in(
     client: &Client,
@@ -222,6 +342,15 @@ async fn sign_in_with(
         &login[1..]
     );
     let _ = exec(client, id, stop).await;
+    // Signed in, Claude Code still shows its first-run setup, with a login, at the first
+    // `claude` in a terminal. After the stop, so the login no longer writes the file. Best
+    // effort: the sign-in worked either way.
+    if result.is_ok()
+        && agent == Agent::Claude
+        && let Err(e) = finish_onboarding(client, id).await
+    {
+        eprintln!("Claude Code: could not mark its first-run setup done on sandbox {id}: {e:#}");
+    }
     result
 }
 
@@ -483,11 +612,13 @@ mod tests {
             .await;
     }
 
-    /// Answers each exec by its command: start, `cat url`, status, or cleanup.
+    /// Answers each exec by its command: start, `cat url`, status, the Claude Code mark (exit
+    /// `onboarding`), or cleanup.
     fn exec_responder(
         url: &'static str,
         url_after: usize,
         status_fail: usize,
+        onboarding: i32,
         cmds: Arc<Mutex<Vec<String>>>,
     ) -> impl Fn(&Request) -> ResponseTemplate + Send + Sync + 'static {
         let cats = AtomicUsize::new(0);
@@ -496,7 +627,11 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
             let cmd = body["cmd"].as_str().unwrap().to_string();
             cmds.lock().unwrap().push(cmd.clone());
-            if cmd.starts_with("d=$(mktemp") {
+            if cmd == ONBOARDING_COMMAND {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "stdout": "", "stderr": "/home/u/.claude.json is not a JSON object",
+                    "exitCode": onboarding, "timedOut": false}))
+            } else if cmd.starts_with("d=$(mktemp") {
                 exec_out("noise\n/tmp/tmp.abc\n", 0)
             } else if cmd.starts_with("cat '/tmp/tmp.abc/url'") {
                 let n = cats.fetch_add(1, Ordering::SeqCst) + 1;
@@ -516,7 +651,9 @@ mod tests {
             .unwrap()
             .iter()
             .map(|c| {
-                if c.starts_with("d=$(mktemp") {
+                if c == ONBOARDING_COMMAND {
+                    "onboarding"
+                } else if c.starts_with("d=$(mktemp") {
                     "start"
                 } else if c.starts_with("cat ") {
                     "cat"
@@ -533,19 +670,24 @@ mod tests {
     }
 
     struct Setup {
+        agent: Agent,
         url: &'static str,
         url_after: usize,
         status_fail: usize,
         open_fails: bool,
+        /// The exit code of the Claude Code mark.
+        onboarding: i32,
     }
 
     impl Default for Setup {
         fn default() -> Self {
             Setup {
+                agent: Agent::Claude,
                 url: CLAUDE_URL,
                 url_after: 1,
                 status_fail: 0,
                 open_fails: false,
+                onboarding: 0,
             }
         }
     }
@@ -569,6 +711,7 @@ mod tests {
                 setup.url,
                 setup.url_after,
                 setup.status_fail,
+                setup.onboarding,
                 log.clone(),
             ))
             .mount(&server)
@@ -577,7 +720,7 @@ mod tests {
             &client(&server),
             &MemorySshStore::default(),
             "m1",
-            Agent::Claude,
+            setup.agent,
             |u| {
                 log.lock().unwrap().push(format!("OPEN {u}"));
                 if setup.open_fails {
@@ -650,7 +793,8 @@ mod tests {
                 .contains(&"43327:127.0.0.1:43327".to_string())
         );
         assert_eq!(spawner.dropped.load(Ordering::SeqCst), 1);
-        // Forward first, then open the browser, and only then ask for the status.
+        // Forward first, then open the browser, and only then ask for the status. Signed in,
+        // the first-run setup is marked done after the login is stopped.
         assert_eq!(
             tags(&log),
             [
@@ -662,14 +806,240 @@ mod tests {
                 "status".into(),
                 "status".into(),
                 "cleanup".into(),
+                "onboarding".into(),
             ]
         );
-        assert!(
-            log.lock()
+        let log = log.lock().unwrap();
+        assert!(log[log.len() - 2].starts_with("rm -rf '/tmp/tmp.abc'"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_mark_of_the_first_run_setup_does_not_fail_the_sign_in() {
+        let log = Log::default();
+        let spawner = fake(&log);
+        flow(
+            Setup {
+                onboarding: 1,
+                ..Default::default()
+            },
+            &spawner,
+            &log,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tags(&log).last().unwrap(), "onboarding");
+    }
+
+    #[tokio::test]
+    async fn codex_signs_in_without_the_claude_code_mark() {
+        let log = Log::default();
+        let spawner = fake(&log);
+        flow(
+            Setup {
+                agent: Agent::Codex,
+                ..Default::default()
+            },
+            &spawner,
+            &log,
+        )
+        .await
+        .unwrap();
+        let t = tags(&log);
+        assert_eq!(count(&t, "onboarding"), 0, "{t:?}");
+        assert_eq!(t.last().unwrap(), "cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_mark_on_open_runs_only_when_claude_code_is_signed_in() {
+        let server = MockServer::start().await;
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let sent = cmds.clone();
+        let answers = Mutex::new(vec![(1, "boom"), (CLAUDE_SIGNED_OUT, ""), (0, "")]);
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .respond_with(move |req: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                sent.lock()
+                    .unwrap()
+                    .push(body["cmd"].as_str().unwrap().to_string());
+                let (code, stderr) = answers.lock().unwrap().pop().unwrap();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                    {"stdout": "", "stderr": stderr, "exitCode": code, "timedOut": false}))
+            })
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        assert!(finish_onboarding_if_signed_in(&c, "m1").await.unwrap());
+        assert!(!finish_onboarding_if_signed_in(&c, "m1").await.unwrap());
+        let err = finish_onboarding_if_signed_in(&c, "m1").await.unwrap_err();
+        assert_eq!(err.to_string(), "exit 1: boom");
+        let cmds = cmds.lock().unwrap();
+        assert_eq!(cmds.len(), 3, "one exec each");
+        assert!(cmds.iter().all(|c| *c == onboarding_if_signed_in_command()));
+        assert!(cmds[0].starts_with("claude auth status >/dev/null 2>&1 || exit 10\n"));
+        assert!(cmds[0].ends_with(ONBOARDING_COMMAND));
+    }
+
+    /// Runs `cmd` with `sh` as a user whose home is `home`, with only `tools` on PATH (found on
+    /// this computer; false when one is missing) and a `claude` that exits `claude`.
+    #[cfg(unix)]
+    fn run_as_sandbox(
+        cmd: &str,
+        home: &std::path::Path,
+        tools: &[&str],
+        claude: i32,
+    ) -> Option<std::process::Output> {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in tools {
+            let found = which::which(tool).ok()?;
+            let real = std::fs::canonicalize(found).unwrap();
+            let _ = std::fs::remove_file(bin.join(tool));
+            std::os::unix::fs::symlink(real, bin.join(tool)).unwrap();
+        }
+        let stub = bin.join("claude");
+        std::fs::write(&stub, format!("#!/bin/sh\nexit {claude}\n")).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("PATH", &bin)
+                .env("HOME", home)
+                .output()
+                .unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn read_json(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// The mark with python3, then with node only (the fallback).
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_merges_the_flag_and_keeps_every_other_key() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for tool in ["python3", "node"] {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            // No file: one with the flag only, readable by the user only.
+            let Some(out) = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0) else {
+                eprintln!("{tool} not found: skipped");
+                continue;
+            };
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert_eq!(
+                read_json(&file),
+                serde_json::json!({"hasCompletedOnboarding": true})
+            );
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{tool}");
+            // Other keys: all kept, in their order, with the file's mode.
+            std::fs::write(
+                &file,
+                r#"{"mcpServers": {"x": {"url": "https://example.test/mcp"}}, "hasCompletedOnboarding": false, "numStartups": 3, "theme": "light"}"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            let got = read_json(&file);
+            assert_eq!(
+                got,
+                serde_json::json!({"mcpServers": {"x": {"url": "https://example.test/mcp"}},
+                    "hasCompletedOnboarding": true, "numStartups": 3, "theme": "light"})
+            );
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                text.find("mcpServers") < text.find("numStartups"),
+                "{tool}: {text}"
+            );
+            let meta = std::fs::metadata(&file).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o640, "{tool}");
+            // The flag set already: nothing is written.
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().ino(),
+                meta.ino(),
+                "{tool}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{tool}");
+            // A link stays a link, and its target gets the flag.
+            let target = home.path().join("real.json");
+            std::fs::write(&target, r#"{"theme": "dark"}"#).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0).unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+            assert_eq!(
+                read_json(&target),
+                serde_json::json!({"theme": "dark", "hasCompletedOnboarding": true})
+            );
+            // No temp file is left next to it.
+            let left: Vec<_> = std::fs::read_dir(home.path())
                 .unwrap()
-                .last()
-                .unwrap()
-                .starts_with("rm -rf '/tmp/tmp.abc'")
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.starts_with(".claude.json."))
+                .collect();
+            assert!(left.is_empty(), "{tool}: {left:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_leaves_a_file_that_is_not_a_json_object_as_it_is() {
+        for tool in ["python3", "node"] {
+            for bad in ["", "{\"mcpServers\": {", "[1, 2]", "null", "not json"] {
+                let home = tempfile::tempdir().unwrap();
+                let file = home.path().join(".claude.json");
+                std::fs::write(&file, bad).unwrap();
+                let Some(out) = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[tool], 0) else {
+                    eprintln!("{tool} not found: skipped");
+                    break;
+                };
+                assert_eq!(out.status.code(), Some(1), "{tool} {bad:?}: {out:?}");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("is not a JSON object: left as it is"),
+                    "{tool} {bad:?}: {stderr}"
+                );
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), bad, "{tool}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_changes_nothing_without_python3_or_node() {
+        let home = tempfile::tempdir().unwrap();
+        let out = run_as_sandbox(ONBOARDING_COMMAND, home.path(), &[], 0).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Neither python3 nor node"));
+        assert!(!home.path().join(".claude.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_mark_on_open_changes_nothing_while_claude_code_is_signed_out() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".claude.json");
+        let cmd = onboarding_if_signed_in_command();
+        let Some(out) = run_as_sandbox(&cmd, home.path(), &["python3"], 1) else {
+            eprintln!("python3 not found: skipped");
+            return;
+        };
+        assert_eq!(out.status.code(), Some(CLAUDE_SIGNED_OUT), "{out:?}");
+        assert!(!file.exists());
+        let out = run_as_sandbox(&cmd, home.path(), &["python3"], 0).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            read_json(&file),
+            serde_json::json!({"hasCompletedOnboarding": true})
         );
     }
 
@@ -689,6 +1059,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "Sign-in timed out");
         assert_eq!(spawner.dropped.load(Ordering::SeqCst), 1);
+        // Not signed in: the first-run setup is not marked done.
+        assert_eq!(count(&tags(&log), "onboarding"), 0);
     }
 
     #[tokio::test]
@@ -810,6 +1182,7 @@ mod tests {
                 CLAUDE_URL,
                 1,
                 1,
+                0,
                 Arc::new(Mutex::new(Vec::new())),
             ))
             .mount(&server)
