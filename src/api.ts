@@ -55,6 +55,17 @@ export const setAutoSleep = (id: string, seconds: number) => invoke<void>("set_a
 export const reinstallT3 = (id: string) => invoke<void>("reinstall_t3", { id, ade: "t3" });
 export const agentSignIn = (id: string, agent: Agent) => invoke<void>("agent_sign_in", { id, agent });
 export const agentStatus = (id: string, agent: Agent) => invoke<boolean>("agent_status", { id, agent });
+/** Checks GitHub on the sandbox once, when it runs. The result goes in state.github. */
+export const githubStatus = (id: string) => invoke<void>("github_status", { id });
+/** Signs GitHub's CLI in on the sandbox. Resolves once gh is signed in, or Cancel ended it. */
+export const githubSignIn = (id: string) => invoke<void>("github_sign_in", { id });
+export const githubCancel = (id: string) => invoke<void>("github_cancel", { id });
+/** Opens GitHub's page of the sign-in that waits on the sandbox again. */
+export const githubOpenPage = (id: string) => invoke<void>("github_open_page", { id });
+/** Done on the block that says GitHub signed in on the sandbox. */
+export const githubDone = (id: string) => invoke<void>("github_done", { id });
+/** Later: the block offers the sign-in on the sandbox no more, also after a restart. */
+export const githubLater = (id: string) => invoke<void>("github_later", { id });
 export const sshCommand = (id: string) => invoke<string>("ssh_command", { id });
 export const openSsh = (id: string) => invoke<void>("open_ssh", { id });
 export const addMcp = (client: McpClient) => invoke<void>("add_mcp", { client });

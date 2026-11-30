@@ -23,6 +23,7 @@ use crate::clipboard::SecretClipboard;
 use crate::connected::ConnectedStore;
 use crate::errors::ErrorView;
 use crate::gate::{Gate, guarded};
+use crate::github::{self, CommitsAs};
 use crate::mcp::{self, KeyStore, McpClient};
 use crate::old_app::OldAppView;
 use crate::sandbox::connect::{Connected, NewSandbox, Source, Step};
@@ -31,6 +32,7 @@ use crate::sandbox::view::{
     self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template,
 };
 use crate::sandbox::{self, SandboxError, connect, lifecycle};
+use crate::settings::SettingsStore;
 use crate::ssh::{self, Kind, SshTokenStore};
 use crate::ssh_config;
 use crate::t3proxy;
@@ -198,6 +200,116 @@ impl NextStepView {
     }
 }
 
+/// What the app knows of GitHub's CLI on a sandbox (`GithubView`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GithubStatus {
+    /// The sandbox has no GitHub CLI.
+    Missing,
+    SignedOut,
+    /// A sign-in started, and gh has not printed its code yet.
+    Starting,
+    /// The user cancelled a sign-in, and gh on the sandbox has not stopped yet. Sign in waits
+    /// for it: one sign-in runs on a sandbox at a time.
+    Stopping,
+    /// A sign-in waits for the user on GitHub's page.
+    Signing,
+    SignedIn,
+}
+
+/// GitHub on one sandbox the list shows: as the app last checked it (when its details open, or
+/// after a connect or create) or while it signs in (`Core::github_sign_in`). The UI offers the
+/// sign-in in a block under the row and at the top of the details, and in a row of the
+/// details. It never holds the token, which stays on the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubView {
+    pub sandbox_id: String,
+    pub status: GithubStatus,
+    /// SignedIn: the account gh uses, when its config names one.
+    pub login: Option<String>,
+    /// Signing: the one-time code to enter on GitHub's page, and that page.
+    pub code: Option<String>,
+    pub url: Option<String>,
+    /// Signing: the app put the code on this computer's clipboard.
+    pub copied: bool,
+    /// SignedIn just now, from the app: the git identity commits use. The block shows it
+    /// until Done.
+    pub commits_as: Option<CommitsAs>,
+    /// The user clicked Later: the block offers the sign-in on this sandbox no more. The
+    /// details still do.
+    pub later: bool,
+}
+
+/// GitHub on a sandbox, in `Data::github`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Github {
+    Missing,
+    SignedOut,
+    Starting,
+    Stopping,
+    Signing {
+        device: github::Device,
+        copied: bool,
+    },
+    SignedIn {
+        login: Option<String>,
+        /// Signed in just now from the app, until Done.
+        just: Option<CommitsAs>,
+    },
+}
+
+impl From<github::Status> for Github {
+    fn from(s: github::Status) -> Github {
+        match s {
+            github::Status::Missing => Github::Missing,
+            github::Status::SignedOut => Github::SignedOut,
+            github::Status::SignedIn { login } => Github::SignedIn { login, just: None },
+        }
+    }
+}
+
+impl Github {
+    fn view(&self, id: &str, later: bool) -> GithubView {
+        let mut v = GithubView {
+            sandbox_id: id.to_string(),
+            status: GithubStatus::SignedOut,
+            login: None,
+            code: None,
+            url: None,
+            copied: false,
+            commits_as: None,
+            later,
+        };
+        match self {
+            Github::Missing => v.status = GithubStatus::Missing,
+            Github::SignedOut => {}
+            Github::Starting => v.status = GithubStatus::Starting,
+            Github::Stopping => v.status = GithubStatus::Stopping,
+            Github::Signing { device, copied } => {
+                v.status = GithubStatus::Signing;
+                v.code = Some(device.code.clone());
+                v.url = Some(device.url.clone());
+                v.copied = *copied;
+            }
+            Github::SignedIn { login, just } => {
+                v.status = GithubStatus::SignedIn;
+                v.login = login.clone();
+                v.commits_as = just.clone();
+            }
+        }
+        v
+    }
+
+    /// A sign-in of the app runs.
+    fn signing(&self) -> bool {
+        matches!(
+            self,
+            Github::Starting | Github::Stopping | Github::Signing { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
@@ -226,6 +338,8 @@ pub struct AppState {
     /// The next steps that wait for the user, at most one for each sandbox and ADE, in the
     /// order they came. They belong to the account and are not kept when the app quits.
     pub next_steps: Vec<NextStepView>,
+    /// GitHub on the sandboxes the list shows, for those the app checked or signs in.
+    pub github: Vec<GithubView>,
     pub error: Option<ErrorView>,
     pub start_at_login: bool,
     /// This build's version and its updates (see `updater`). Set once the app starts.
@@ -266,6 +380,15 @@ pub struct Data {
     /// The number of the watch that follows each next step (`Core::watch_host`). A new watch
     /// of the same step gets a new number, and an older one stops at its next look.
     pub step_watches: HashMap<(String, Ade), u64>,
+    /// GitHub on each sandbox, as last checked or while it signs in. Kept while the app runs,
+    /// for the signed-in account.
+    pub github: HashMap<String, Github>,
+    /// The sandboxes whose GitHub sign-in the user put off (Later): read from the settings at
+    /// each full refresh, plus those of this run.
+    pub github_later: HashSet<String>,
+    /// The sandboxes whose GitHub sign-in offer came with a connect or create and holds the
+    /// popover open, as a next step that came with one does (`steps_holding`).
+    pub github_holding: HashSet<String>,
 }
 
 impl Data {
@@ -719,6 +842,37 @@ impl Inner {
             .into_iter()
             .filter(|(id, _)| self.in_view(id))
             .collect();
+        let holding = std::mem::take(&mut self.data.github_holding);
+        self.data.github_holding = holding.into_iter().filter(|id| self.in_view(id)).collect();
+        self.github_views();
+    }
+
+    /// `state.github` from what the app knows, for the sandboxes the list shows.
+    fn github_views(&mut self) {
+        let d = &self.data;
+        self.state.github = self
+            .state
+            .sandboxes
+            .iter()
+            .filter_map(|s| {
+                let later = d.github_later.contains(&s.id);
+                d.github.get(&s.id).map(|g| g.view(&s.id, later))
+            })
+            .collect();
+    }
+
+    /// Whether the block offers the GitHub sign-in on sandbox `id` now: the sandbox runs and
+    /// is listed, gh there is known to be signed out, and the user did not click Later.
+    fn offers_github(&self, id: &str) -> bool {
+        self.state
+            .github
+            .iter()
+            .any(|g| g.sandbox_id == id && g.status == GithubStatus::SignedOut && !g.later)
+            && self
+                .state
+                .sandboxes
+                .iter()
+                .any(|s| s.id == id && s.state == ViewState::Running)
     }
 
     /// Whether sandbox `id` can show in the list: the list has it, or the account's list does
@@ -907,6 +1061,13 @@ pub struct Core {
     /// Whether the popover shows now, so a watch asks only while someone can see its ticks.
     /// Set once, at startup; without it, it never shows, as in a test that does not set it.
     popover_shown: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// The app's saved settings, which keep Later on the GitHub sign-in. Set once, at startup
+    /// (`set_settings`). A test that does not set them keeps Later in memory, and its connects
+    /// and creates check no GitHub, so the commands they run stay as they are.
+    settings: OnceLock<Arc<dyn SettingsStore>>,
+    /// The GitHub sign-ins that run, by sandbox, with their account and the sender that
+    /// cancels them (`github_cancel`).
+    github_flows: Mutex<HashMap<String, (u64, watch::Sender<bool>)>>,
     /// Test only: the probe installs Opens started, so a test can wait for them.
     #[cfg(test)]
     probe_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -1048,6 +1209,8 @@ impl Core {
             t3_proxy: OnceLock::new(),
             show_popover: OnceLock::new(),
             popover_shown: OnceLock::new(),
+            settings: OnceLock::new(),
+            github_flows: Mutex::new(HashMap::new()),
             #[cfg(test)]
             probe_tasks: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1652,11 +1815,15 @@ impl Core {
     /// `refresh` and its syncs. A full one also finds the SSH hosts (Orca, Paseo) whose sandbox the
     /// account's whole machine list no longer has. Only hosts written before the list was read
     /// count: one written since may be of a sandbox made after it. None when the list failed,
-    /// was not whole, or the account changed.
+    /// was not whole, or the account changed. A full one reads Later on the GitHub sign-in too
+    /// (`load_github_later`).
     async fn refresh_and_find_gone(self: &Arc<Self>, full: bool) -> Option<Gone> {
         let before = if full { self.host_ids().await } else { None };
         let (jobs, listed) = self.refresh_listed(full).await;
         self.spawn_sync(jobs);
+        if full && let Some(l) = &listed {
+            self.load_github_later(l).await;
+        }
         let (before, listed) = (before?, listed?);
         Some(Gone {
             account: listed.account,
@@ -2804,7 +2971,7 @@ impl Core {
     }
 
     /// Whether the popover stays when it loses focus: a step that holds it still shows on a
-    /// sandbox of the list.
+    /// sandbox of the list, or a GitHub sign-in offer that holds it still shows.
     pub fn holds_popover(&self) -> bool {
         let i = self.lock();
         let shows = |(id, ade): &(String, Ade)| {
@@ -2812,19 +2979,24 @@ impl Core {
                 && i.state.sandboxes.iter().any(|m| &m.id == id)
         };
         i.data.steps_holding.iter().any(shows)
+            || i.data.github_holding.iter().any(|id| i.offers_github(id))
     }
 
-    /// The user hid the popover: from now on it hides again when it loses focus. The steps stay
-    /// on their sandboxes.
+    /// The user hid the popover: from now on it hides again when it loses focus. The steps and
+    /// GitHub offers stay on their sandboxes.
     pub fn release_popover(&self) {
-        self.lock().data.steps_holding.clear();
+        let mut i = self.lock();
+        i.data.steps_holding.clear();
+        i.data.github_holding.clear();
     }
 
-    /// The popover's screen changed and shows `shown` of the next steps: a step it does not
-    /// show holds the popover no more, and one that comes later holds it only if it shows.
+    /// The popover's screen changed and shows `shown` of the next steps and GitHub offers: one
+    /// it does not show holds the popover no more, and one that comes later holds it only if
+    /// it shows.
     pub fn set_screen(&self, shown: StepsShown) {
         let mut i = self.lock();
         i.data.steps_holding.retain(|(id, _)| shown.show(id));
+        i.data.github_holding.retain(|id| shown.show(id));
         i.steps_shown = shown;
     }
 
@@ -2919,11 +3091,15 @@ impl Core {
         if self.account() != account {
             return Ok(());
         }
+        let made = r.as_ref().ok().cloned();
         let r = r.map(drop).map_err(ErrorView::from);
         self.update_in(account, Inner::clear_progress);
         let out = self.settle_in(account, r);
         if self.account() == account {
             self.refresh_and_sync(false).await;
+            if let Some(id) = made {
+                self.check_github_after_flow(&id, account);
+            }
         }
         out
     }
@@ -2943,6 +3119,7 @@ impl Core {
             return Ok(());
         }
         self.step("finish");
+        let made = r.as_ref().ok().map(|c| c.machine_id.clone());
         let out = match r {
             Ok(c) => {
                 // A sandbox that kept a newer version is not moved to the desktop's: the
@@ -3003,6 +3180,9 @@ impl Core {
         };
         if self.account() == account {
             self.refresh_and_sync(false).await;
+            if let Some(id) = made {
+                self.check_github_after_flow(&id, account);
+            }
         }
         out
     }
@@ -3079,6 +3259,9 @@ impl Core {
                 i.data.steps_done.retain(|(m, _)| m != id);
                 i.data.steps_holding.retain(|(m, _)| m != id);
                 i.state.next_steps.retain(|s| s.sandbox_id != id);
+                // The full refresh drops its Later from the settings.
+                i.data.github.remove(id);
+                i.data.github_holding.remove(id);
                 // A progress of this sandbox can only retry a sandbox that is gone.
                 let of_this = i.state.progress.as_ref().map(|p| p.machine_id.as_deref());
                 if of_this == Some(Some(id)) {
@@ -3166,6 +3349,277 @@ impl Core {
             return Ok(false);
         }
         Ok(agents::signed_in(&client, id, agent).await)
+    }
+
+    // ---- GitHub ----
+
+    /// Sets the app's saved settings, which keep Later on the GitHub sign-in, and turns on the
+    /// GitHub check after a connect or create. Once, at startup.
+    pub fn set_settings(&self, settings: Arc<dyn SettingsStore>) {
+        let _ = self.settings.set(settings);
+    }
+
+    /// Checks GitHub on sandbox `id` once, when it runs: when its details open. One exec
+    /// (`github::status`), never on a timer. A sandbox that does not run, a sign-in that runs
+    /// or a check that fails leaves what the app knows as it is.
+    pub async fn github_status(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        self.check_github(&client, id, account, false).await;
+        Ok(())
+    }
+
+    /// After a connect or create of sandbox `id`: checks GitHub there in the background, once.
+    /// Only in the app (`set_settings`).
+    fn check_github_after_flow(self: &Arc<Self>, id: &str, account: u64) {
+        if self.settings.get().is_none() {
+            return;
+        }
+        let Ok(client) = self.client() else { return };
+        let (core, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move { core.check_github(&client, &id, account, true).await });
+    }
+
+    /// `github_status` for a flow of `account`. `hold`: the check ends a connect or create,
+    /// which the user may have left for the ADE's window. An offer to sign in then holds the
+    /// popover, and shows a hidden one without the focus, as a next step does
+    /// (`show_next_step`).
+    async fn check_github(self: &Arc<Self>, client: &Client, id: &str, account: u64, hold: bool) {
+        match client.machine(id).await {
+            Ok(m) if m.state == "running" => {}
+            Ok(_) => return,
+            Err(e) => {
+                self.log(format!("GitHub on sandbox {id}: could not read it: {e}"));
+                return;
+            }
+        }
+        let status = match github::status(client, id).await {
+            Ok(s) => s,
+            Err(e) => {
+                self.log(format!("GitHub on sandbox {id}: could not check: {e:#}"));
+                return;
+            }
+        };
+        let show = self.update_in(account, |i| {
+            if i.data.github.get(id).is_some_and(Github::signing) {
+                return false;
+            }
+            let next = match (status, i.data.github.remove(id)) {
+                // The block of a sign-in just now stays until Done.
+                (github::Status::SignedIn { login }, Some(Github::SignedIn { just, .. })) => {
+                    Github::SignedIn { login, just }
+                }
+                (s, _) => Github::from(s),
+            };
+            i.data.github.insert(id.to_string(), next);
+            i.github_views();
+            if !i.offers_github(id) {
+                i.data.github_holding.remove(id);
+                return false;
+            }
+            let hold = hold && i.steps_shown.show(id) && i.in_view(id);
+            if hold {
+                i.data.github_holding.insert(id.to_string());
+            }
+            hold
+        });
+        if let Some(show) = self.show_popover.get().filter(|_| show == Some(true)) {
+            show();
+        }
+    }
+
+    /// What the app knows of GitHub on sandbox `id`, for a flow of `account`. A sign-in offer
+    /// there holds the popover no more. False when the account changed.
+    fn set_github(&self, account: u64, id: &str, g: Github) -> bool {
+        self.update_in(account, |i| {
+            i.data.github.insert(id.to_string(), g);
+            i.data.github_holding.remove(id);
+            i.github_views();
+        })
+        .is_some()
+    }
+
+    /// Signs GitHub's CLI in on sandbox `id` (`github::sign_in`): wakes it, starts gh's login,
+    /// copies its one-time code to this computer's clipboard, opens GitHub's page in the
+    /// browser and waits for gh. Then git uses gh for github.com, and gets a name and email
+    /// where it has none. One sign-in per sandbox runs at a time: another click does nothing.
+    /// Cancel (`github_cancel`) ends it with nothing to show.
+    pub async fn github_sign_in(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        let (tx, rx) = watch::channel(false);
+        {
+            let mut flows = self.flows();
+            if flows.get(id).is_some_and(|(a, _)| *a == account) {
+                return Ok(());
+            }
+            flows.insert(id.to_string(), (account, tx));
+        }
+        self.set_github(account, id, Github::Starting);
+        let gate = self.gate(account);
+        let (core, sid) = (self.clone(), id.to_string());
+        let show =
+            move |d: github::Device| async move { core.show_github_code(account, &sid, d).await };
+        let r = github::sign_in(&client, id, show, rx, &gate).await;
+        if let Err(e) = &r {
+            // Its text holds no path or token from the sandbox.
+            self.log(format!("GitHub on sandbox {id}: sign-in failed: {e:#}"));
+        }
+        {
+            let mut flows = self.flows();
+            if flows.get(id).is_some_and(|(a, _)| *a == account) {
+                flows.remove(id);
+            }
+        }
+        let next = match &r {
+            Ok(Some(a)) => Github::SignedIn {
+                login: Some(a.login.clone()),
+                just: Some(a.commits_as.clone()),
+            },
+            _ => Github::SignedOut,
+        };
+        self.set_github(account, id, next);
+        let out = self.settle_in(account, r.map(drop).map_err(|e| ErrorView::from_anyhow(&e)));
+        if out.is_err() && self.account() == account {
+            // What gh says now: it may have signed in before git could be set up, or be gone.
+            self.check_github(&client, id, account, false).await;
+        }
+        out
+    }
+
+    fn flows(&self) -> MutexGuard<'_, HashMap<String, (u64, watch::Sender<bool>)>> {
+        self.github_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hands gh's one-time code to the user: copies it to this computer's clipboard, where it
+    /// stays (it signs nothing in by itself), shows it on the sandbox, then opens GitHub's page.
+    async fn show_github_code(
+        self: &Arc<Self>,
+        account: u64,
+        id: &str,
+        device: github::Device,
+    ) -> anyhow::Result<()> {
+        // pbcopy blocks for a moment, so off the async runtime.
+        let (core, code) = (self.clone(), device.code.clone());
+        let copied = tokio::task::spawn_blocking(move || {
+            guarded(&core.gate(account), || core.clipboard.copy_plain(&code))
+        })
+        .await?
+        .ok_or_else(|| anyhow::anyhow!(account_changed().message))?;
+        if let Err(e) = &copied {
+            self.log(format!(
+                "GitHub on sandbox {id}: the code was not copied: {e}"
+            ));
+        }
+        let url = device.url.clone();
+        let copied = copied.is_ok();
+        if !self.set_github(account, id, Github::Signing { device, copied }) {
+            anyhow::bail!(account_changed().message);
+        }
+        self.open_for(account, &url)
+            .map_err(|e| anyhow::anyhow!(e.message))
+    }
+
+    /// Cancel on the GitHub sign-in of sandbox `id`: its flow stops gh, and the block offers
+    /// the sign-in again once gh stopped (`Github::Stopping` until then).
+    pub fn github_cancel(&self, id: &str) {
+        let running = match self.flows().get(id) {
+            Some((_, tx)) => tx.send(true).is_ok(),
+            None => false,
+        };
+        let next = if running {
+            Github::Stopping
+        } else {
+            Github::SignedOut
+        };
+        self.update(|i| {
+            if i.data.github.get(id).is_some_and(Github::signing) {
+                i.data.github.insert(id.to_string(), next);
+                i.github_views();
+            }
+        });
+    }
+
+    /// Open page again: GitHub's page of the sign-in that waits on sandbox `id`.
+    pub fn github_open_page(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (_, account, url) = self.signed_in_with(|i| match i.data.github.get(id) {
+            Some(Github::Signing { device, .. }) => Some(device.url.clone()),
+            _ => None,
+        })?;
+        let url = url.ok_or_else(|| ErrorView::other("No GitHub sign-in waits on this sandbox"))?;
+        self.open_for(account, &url)
+    }
+
+    /// Done on the block that says GitHub signed in on sandbox `id`: the block goes.
+    pub fn github_done(&self, id: &str) {
+        self.update(|i| {
+            if let Some(Github::SignedIn { just, .. }) = i.data.github.get_mut(id) {
+                *just = None;
+                i.github_views();
+            }
+        });
+    }
+
+    /// Later on the GitHub sign-in offer of sandbox `id`: the block offers it there no more,
+    /// also after a restart (the settings keep it for this user). The details keep their
+    /// Sign in. Without a known user, or the settings, it lasts until the app quits.
+    pub async fn github_later(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (_, account) = self.signed_in()?;
+        let user = self
+            .update_in(account, |i| {
+                i.data.github_later.insert(id.to_string());
+                i.data.github_holding.remove(id);
+                i.github_views();
+                i.data.user()
+            })
+            .flatten();
+        let (Some(store), Some(user)) = (self.settings.get().cloned(), user) else {
+            return Ok(());
+        };
+        let (core, sid) = (self.clone(), id.to_string());
+        let r = tokio::task::spawn_blocking(move || {
+            store.add_github_later(user, &sid, &core.gate(account))
+        })
+        .await;
+        let err = match r {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => e,
+            Err(e) => e.to_string(),
+        };
+        // Later holds for this run all the same.
+        self.settle_in(
+            account,
+            Err(ErrorView::other(format!("Could not save Later: {err}"))),
+        )
+    }
+
+    /// Reads which GitHub sign-ins the user put off, and drops those of sandboxes that
+    /// `listed`, the account's whole machine list, no longer has. Only in the app
+    /// (`set_settings`). Settings that cannot be read keep what this run knows, and go to the
+    /// log.
+    async fn load_github_later(self: &Arc<Self>, listed: &Listed) {
+        let Some(store) = self.settings.get().cloned() else {
+            return;
+        };
+        let account = listed.account;
+        let Some(Some(user)) = self.read_in(account, |i| i.data.user()) else {
+            return;
+        };
+        let (core, ids) = (self.clone(), listed.ids.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            store.prune_github_later(user, &ids, &core.gate(account))
+        })
+        .await;
+        let saved = match r {
+            Ok(Ok(saved)) => saved,
+            Ok(Err(e)) => return self.log(format!("GitHub Later: {e}")),
+            Err(e) => return self.log(format!("GitHub Later: {e}")),
+        };
+        self.update_in(account, |i| {
+            i.data.github_later.retain(|id| listed.ids.contains(id));
+            i.data.github_later.extend(saved);
+            i.github_views();
+        });
     }
 
     /// The SSH login command to show and copy, with the sandbox's ordinary token: the user
@@ -3361,6 +3815,9 @@ mod tests {
             steps_done: HashSet::new(),
             steps_holding: HashSet::new(),
             step_watches: HashMap::new(),
+            github: HashMap::new(),
+            github_later: HashSet::new(),
+            github_holding: HashSet::new(),
         }
     }
 
@@ -3425,6 +3882,33 @@ mod tests {
                 seen: None,
             },
         ];
+        // GitHub on b and d, which this workspace's list does not show, so the UI tests that
+        // read the fixture see no GitHub block.
+        s.github = vec![
+            GithubView {
+                sandbox_id: "b".into(),
+                status: GithubStatus::SignedIn,
+                login: Some("octocat".into()),
+                code: None,
+                url: None,
+                copied: false,
+                commits_as: Some(CommitsAs {
+                    name: "The Octocat".into(),
+                    email: "583231+octocat@users.noreply.github.com".into(),
+                }),
+                later: false,
+            },
+            GithubView {
+                sandbox_id: "d".into(),
+                status: GithubStatus::Signing,
+                login: None,
+                code: Some("ABCD-1234".into()),
+                url: Some(github::DEVICE_URL.into()),
+                copied: true,
+                commits_as: None,
+                later: true,
+            },
+        ];
         s.progress = Some(ProgressView {
             kind: "create".into(),
             step: "installing".into(),
@@ -3480,6 +3964,7 @@ mod tests {
             "oldApp",
             "t3Switch",
             "nextSteps",
+            "github",
             "error",
             "startAtLogin",
             "update",
@@ -10180,5 +10665,399 @@ mod tests {
         });
         o.core.renew_ssh_hosts(gone).await;
         assert!(hosts_of(o.home.path()).contains("# instabox-sandbox m9\n"));
+    }
+
+    // ---- GitHub ----
+
+    mod gh {
+        use super::*;
+        use crate::settings::{FileSettings, MemorySettings};
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        const GH_LOG: &str = "! First copy your one-time code: ABCD-1234\nOpen this URL to continue in your web browser: https://github.com/login/device\n";
+
+        /// The mock sandbox m1, which runs (m2 sleeps), and GitHub's CLI there: the status
+        /// exits `status` (and names octocat on 0), and a login shows its code, then ends
+        /// signed in at once while `ends`. `cmds`: every command m1 ran.
+        struct Sandbox {
+            server: MockServer,
+            base: Url,
+            status: Arc<AtomicI32>,
+            ends: Arc<AtomicBool>,
+            cmds: Arc<Mutex<Vec<String>>>,
+        }
+
+        async fn sandbox() -> Sandbox {
+            let server = MockServer::start().await;
+            let m = |id: &str, state: &str| {
+                serde_json::json!({
+                    "id": id, "name": format!("dev-{id}"), "state": state,
+                    "template": {"id": "agent-browser"}, "spec": {"vcpus": 2, "memMiB": 4096},
+                    "metadata": {}, "orgId": "org-me"
+                })
+            };
+            let (m1, m2) = (m("m1", "running"), m("m2", "suspended"));
+            for (p, body) in [
+                (
+                    "/v1/machines",
+                    serde_json::json!({"machines": [m1, m2], "nextCursor": null}),
+                ),
+                ("/v1/machines/m1", m1.clone()),
+                ("/v1/machines/m2", m2.clone()),
+                (
+                    "/v1/me",
+                    serde_json::json!({"userId": 7, "login": "alex",
+                        "org": {"id": "org-me", "tier": "pro", "kind": "personal"}}),
+                ),
+            ] {
+                Mock::given(method("GET"))
+                    .and(path(p))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&server)
+                    .await;
+            }
+            let status = Arc::new(AtomicI32::new(21));
+            let ends = Arc::new(AtomicBool::new(true));
+            let cmds = Arc::new(Mutex::new(Vec::new()));
+            let (st, en, log) = (status.clone(), ends.clone(), cmds.clone());
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .respond_with(move |req: &Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let cmd = body["cmd"].as_str().unwrap().to_string();
+                    log.lock().unwrap().push(cmd.clone());
+                    let (stdout, code) = if cmd.contains("gh auth status") {
+                        let code = st.load(SeqCst);
+                        let out = if code == 0 { "octocat\n" } else { "" };
+                        (out.to_string(), code)
+                    } else if cmd.contains("mktemp -d") {
+                        ("/tmp/instaade-gh.AbCdEf1234\n".to_string(), 0)
+                    } else if cmd.starts_with("printf") {
+                        let exit = if en.load(SeqCst) { "0" } else { "" };
+                        (format!("{exit}\n{GH_LOG}"), 0)
+                    } else if cmd.starts_with("gh auth setup-git") {
+                        let who = "octocat\nThe Octocat\n583231+octocat@users.noreply.github.com\n";
+                        (who.to_string(), 0)
+                    } else {
+                        (String::new(), 0)
+                    };
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                        {"stdout": stdout, "stderr": "", "exitCode": code, "timedOut": false}))
+                })
+                .mount(&server)
+                .await;
+            let base = Url::parse(&server.uri()).unwrap();
+            Sandbox {
+                server,
+                base,
+                status,
+                ends,
+                cmds,
+            }
+        }
+
+        /// A signed-in core that lists m1 and m2, records what it opens and copies, and counts
+        /// how often it shows the popover. `settings`: as the app sets them, or none as in
+        /// most tests.
+        struct GhCore {
+            core: Arc<Core>,
+            opened: Arc<Mutex<Vec<String>>>,
+            copied: Arc<Mutex<Vec<String>>>,
+            shown: Arc<AtomicUsize>,
+        }
+
+        async fn core(base: &Url, settings: Option<Arc<dyn SettingsStore>>) -> GhCore {
+            core_as(base, settings, 7).await
+        }
+
+        /// `core`, signed in as instabox user `user`.
+        async fn core_as(
+            base: &Url,
+            settings: Option<Arc<dyn SettingsStore>>,
+            user: i64,
+        ) -> GhCore {
+            let (core, opened) = recording_core(
+                base.clone(),
+                Arc::new(MemoryKeyStore::default()),
+                Arc::new(MemorySshStore::default()),
+                PathBuf::from("/nonexistent"),
+            );
+            let copied = Arc::new(Mutex::new(Vec::new()));
+            let core = Arc::new(core.with_clipboard(SecretClipboard::new(
+                Arc::new(RecordingClipboard(copied.clone())),
+                Arc::new(|_| Box::pin(std::future::pending())),
+            )));
+            if let Some(s) = settings {
+                core.set_settings(s);
+            }
+            let shown = Arc::new(AtomicUsize::new(0));
+            let count = shown.clone();
+            core.set_show_popover(Arc::new(move || {
+                count.fetch_add(1, SeqCst);
+            }));
+            sign_in_as(&core, base, user);
+            core.refresh(false).await;
+            GhCore {
+                core,
+                opened,
+                copied,
+                shown,
+            }
+        }
+
+        fn view(core: &Core, id: &str) -> Option<GithubView> {
+            core.state().github.into_iter().find(|g| g.sandbox_id == id)
+        }
+
+        /// Waits briefly until sandbox `id`'s view passes `ok`.
+        async fn view_when(core: &Core, id: &str, ok: impl Fn(&GithubView) -> bool) -> GithubView {
+            for _ in 0..250 {
+                if let Some(v) = view(core, id).filter(&ok) {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            panic!("no such view of {id}: {:?}", view(core, id));
+        }
+
+        #[tokio::test]
+        async fn a_check_runs_one_command_on_a_running_sandbox_and_wakes_none() {
+            let s = sandbox().await;
+            let c = core(&s.base, None).await;
+            c.core.github_status("m1").await.unwrap();
+            let v = view(&c.core, "m1").unwrap();
+            assert_eq!((v.status, v.later), (GithubStatus::SignedOut, false));
+            assert_eq!(s.cmds.lock().unwrap().len(), 1);
+            s.status.store(20, SeqCst);
+            c.core.github_status("m1").await.unwrap();
+            assert_eq!(view(&c.core, "m1").unwrap().status, GithubStatus::Missing);
+            s.status.store(0, SeqCst);
+            c.core.github_status("m1").await.unwrap();
+            let v = view(&c.core, "m1").unwrap();
+            assert_eq!(v.status, GithubStatus::SignedIn);
+            assert_eq!(v.login.as_deref(), Some("octocat"));
+            assert_eq!(v.commits_as, None);
+            // A sleeping sandbox stays asleep, with no command and nothing known.
+            c.core.github_status("m2").await.unwrap();
+            assert_eq!(view(&c.core, "m2"), None);
+            let reqs = s.server.received_requests().await.unwrap();
+            assert!(
+                !reqs
+                    .iter()
+                    .any(|r| r.method.as_str() == "POST" && r.url.path().contains("/m2"))
+            );
+            assert_eq!(s.cmds.lock().unwrap().len(), 3);
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_copies_the_code_opens_the_page_and_shows_the_account_until_done() {
+            let s = sandbox().await;
+            let c = core(&s.base, None).await;
+            c.core.github_sign_in("m1").await.unwrap();
+            assert_eq!(*c.copied.lock().unwrap(), ["ABCD-1234"]);
+            assert_eq!(*c.opened.lock().unwrap(), [github::DEVICE_URL]);
+            let v = view(&c.core, "m1").unwrap();
+            assert_eq!(v.status, GithubStatus::SignedIn);
+            assert_eq!(v.login.as_deref(), Some("octocat"));
+            assert_eq!(
+                v.commits_as,
+                Some(CommitsAs {
+                    name: "The Octocat".into(),
+                    email: "583231+octocat@users.noreply.github.com".into(),
+                })
+            );
+            assert_eq!(c.core.state().error, None);
+            // A check while the block shows keeps it.
+            s.status.store(0, SeqCst);
+            c.core.github_status("m1").await.unwrap();
+            assert!(view(&c.core, "m1").unwrap().commits_as.is_some());
+            c.core.github_done("m1");
+            let v = view(&c.core, "m1").unwrap();
+            assert_eq!((v.status, v.commits_as), (GithubStatus::SignedIn, None));
+        }
+
+        #[tokio::test]
+        async fn cancel_stops_the_sign_in_and_offers_it_again() {
+            let s = sandbox().await;
+            s.ends.store(false, SeqCst);
+            let c = core(&s.base, None).await;
+            let flow = c.core.clone();
+            let task = tokio::spawn(async move { flow.github_sign_in("m1").await });
+            let v = view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+            assert_eq!(v.code.as_deref(), Some("ABCD-1234"));
+            assert_eq!(v.url.as_deref(), Some(github::DEVICE_URL));
+            assert!(v.copied);
+            // A check while it signs in changes nothing.
+            c.core.github_status("m1").await.unwrap();
+            assert_eq!(view(&c.core, "m1").unwrap().status, GithubStatus::Signing);
+            // Open page again opens the same page.
+            c.core.github_open_page("m1").unwrap();
+            assert_eq!(
+                *c.opened.lock().unwrap(),
+                [github::DEVICE_URL, github::DEVICE_URL]
+            );
+            c.core.github_cancel("m1");
+            // Sign in waits until gh stopped: one sign-in runs on a sandbox at a time.
+            assert_eq!(view(&c.core, "m1").unwrap().status, GithubStatus::Stopping);
+            c.core.github_sign_in("m1").await.unwrap();
+            assert_eq!(task.await.unwrap(), Ok(()));
+            assert_eq!(view(&c.core, "m1").unwrap().status, GithubStatus::SignedOut);
+            assert_eq!(c.core.state().error, None);
+            let cmds = s.cmds.lock().unwrap().clone();
+            assert!(
+                cmds.last().unwrap().contains("kill -s TERM -- \"-$p\""),
+                "{cmds:?}"
+            );
+            assert_eq!(cmds.iter().filter(|c| c.contains("mktemp -d")).count(), 1);
+            assert!(c.core.github_open_page("m1").is_err());
+        }
+
+        #[tokio::test]
+        async fn later_lasts_across_a_restart_until_its_sandbox_is_gone() {
+            let s = sandbox().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("settings.json");
+            let saved = || -> serde_json::Value {
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+            };
+            let c = core(&s.base, Some(Arc::new(FileSettings::new(file.clone())))).await;
+            c.core.github_status("m1").await.unwrap();
+            assert!(!view(&c.core, "m1").unwrap().later);
+            c.core.github_later("m1").await.unwrap();
+            assert!(view(&c.core, "m1").unwrap().later);
+            assert_eq!(saved(), serde_json::json!({"githubLater": {"7": ["m1"]}}));
+
+            // A restart: the full refresh reads it back.
+            let again = core(&s.base, Some(Arc::new(FileSettings::new(file.clone())))).await;
+            again.core.refresh_and_find_gone(true).await;
+            again.core.github_status("m1").await.unwrap();
+            assert!(view(&again.core, "m1").unwrap().later);
+
+            // m1 is gone from the account's whole list: its Later goes too.
+            let account = again.core.account();
+            again
+                .core
+                .load_github_later(&Listed {
+                    account,
+                    ids: HashSet::from(["m2".to_string()]),
+                })
+                .await;
+            assert_eq!(saved(), serde_json::json!({}));
+            assert!(!again.core.lock().data.github_later.contains("m1"));
+        }
+
+        #[tokio::test]
+        async fn an_offer_after_a_connect_holds_the_popover_until_later() {
+            let s = sandbox().await;
+            let c = core(&s.base, None).await;
+            let (client, account) = c.core.signed_in().unwrap();
+            // A check when the details open holds nothing.
+            c.core.check_github(&client, "m1", account, false).await;
+            assert!(!c.core.holds_popover());
+            // One after a connect holds the popover, and shows it.
+            c.core.check_github(&client, "m1", account, true).await;
+            assert!(c.core.holds_popover());
+            assert_eq!(c.shown.load(SeqCst), 1);
+            // Hiding the popover lets go.
+            c.core.release_popover();
+            assert!(!c.core.holds_popover());
+            // A screen without the offer, such as Settings, is not held.
+            c.core.set_screen(StepsShown::None);
+            c.core.check_github(&client, "m1", account, true).await;
+            assert!(!c.core.holds_popover());
+            c.core.set_screen(StepsShown::Of("m1".into()));
+            c.core.check_github(&client, "m1", account, true).await;
+            assert!(c.core.holds_popover());
+            // Later lets go, and an offer put off holds no more.
+            c.core.github_later("m1").await.unwrap();
+            assert!(!c.core.holds_popover());
+            c.core.check_github(&client, "m1", account, true).await;
+            assert!(!c.core.holds_popover());
+            assert_eq!(c.shown.load(SeqCst), 2);
+        }
+
+        #[tokio::test]
+        async fn a_create_checks_github_only_in_the_app() {
+            let s = sandbox().await;
+            let plain = core(&s.base, None).await;
+            let account = plain.core.account();
+            plain
+                .core
+                .finish_create(Ok("m1".into()), account)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(s.cmds.lock().unwrap().is_empty());
+            assert_eq!(view(&plain.core, "m1"), None);
+
+            let app = core(&s.base, Some(Arc::new(MemorySettings::default()))).await;
+            let account = app.core.account();
+            app.core
+                .finish_create(Ok("m1".into()), account)
+                .await
+                .unwrap();
+            let v = view_when(&app.core, "m1", |_| true).await;
+            assert_eq!(v.status, GithubStatus::SignedOut);
+            assert!(app.core.holds_popover());
+            assert_eq!(app.shown.load(SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_for_another_account_ends_with_nothing() {
+            let s = sandbox().await;
+            s.ends.store(false, SeqCst);
+            let c = core(&s.base, None).await;
+            let flow = c.core.clone();
+            let task = tokio::spawn(async move { flow.github_sign_in("m1").await });
+            view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+            c.core.sign_out().await.unwrap();
+            assert_eq!(
+                task.await.unwrap().unwrap_err().message,
+                "The account changed. Nothing was done."
+            );
+            assert!(c.core.state().github.is_empty());
+            assert!(
+                s.cmds
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .contains("kill -s TERM -- \"-$p\"")
+            );
+        }
+
+        /// Two instabox users on this computer put off the sign-in on a sandbox of their
+        /// shared workspace: the second one's Later does not undo the first one's.
+        #[tokio::test]
+        async fn two_users_each_keep_their_later_on_a_shared_sandbox() {
+            let s = sandbox().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("settings.json");
+            let settings =
+                || -> Arc<dyn SettingsStore> { Arc::new(FileSettings::new(file.clone())) };
+            let first = core_as(&s.base, Some(settings()), 7).await;
+            first.core.github_status("m1").await.unwrap();
+            first.core.github_later("m1").await.unwrap();
+            let second = core_as(&s.base, Some(settings()), 8).await;
+            second.core.github_status("m1").await.unwrap();
+            assert!(!view(&second.core, "m1").unwrap().later);
+            second.core.github_later("m1").await.unwrap();
+
+            // The first user again, after a restart: their Later stands.
+            let again = core_as(&s.base, Some(settings()), 7).await;
+            let account = again.core.account();
+            let listed = HashSet::from(["m1".to_string(), "m2".to_string()]);
+            again
+                .core
+                .load_github_later(&Listed {
+                    account,
+                    ids: listed,
+                })
+                .await;
+            again.core.github_status("m1").await.unwrap();
+            assert!(view(&again.core, "m1").unwrap().later);
+        }
     }
 }

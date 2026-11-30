@@ -22,6 +22,7 @@ import type { AgentCache, OnAgentStatus, Run } from "./common";
 import { Check, Copy, Plus, Terminal } from "./icons";
 import claudeLogo from "./assets/agents/claude-code.svg";
 import codexLogo from "./assets/agents/codex.svg";
+import { GitHubSection, GitHubStep } from "./GitHubSignIn";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
 import type { AdeId, AppState, SandboxView } from "./types";
@@ -162,6 +163,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
       <div className="scroll">
         <div className="stack">
           <NextSteps state={state} id={s.id} run={run} />
+          <GitHubStep state={state} id={s.id} run={run} />
           <section className="section" aria-labelledby={powerId}>
             <h2 id={powerId} className="section-label">Power</h2>
             <div className="group">
@@ -313,6 +315,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
               ))}
             </div>
           </section>
+
+          <GitHubSection state={state} sandbox={s} run={run} />
 
           <section className="section">
             <h2 className="section-label">SSH</h2>

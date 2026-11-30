@@ -128,6 +128,34 @@ export interface NextStepView {
   seen: "notListed" | "listed" | "connected" | null;
 }
 
+/**
+ * What the app knows of GitHub's CLI on a sandbox. missing: the sandbox has no GitHub CLI.
+ * starting: a sign-in started, and gh has not printed its code yet. stopping: the user
+ * cancelled it, and gh has not stopped yet. signing: it waits for the user on GitHub's page.
+ */
+export type GithubStatus = "missing" | "signedOut" | "starting" | "stopping" | "signing" | "signedIn";
+
+/**
+ * GitHub on one sandbox the list shows, as the app last checked it (when its details open, or
+ * after a connect or create) or while it signs in (Rust: `app::GithubView`). It never holds the
+ * token, which stays on the sandbox.
+ */
+export interface GithubView {
+  sandboxId: string;
+  status: GithubStatus;
+  /** signedIn: the account gh uses, when its config names one. */
+  login: string | null;
+  /** signing: the one-time code to enter on GitHub's page, and that page. */
+  code: string | null;
+  url: string | null;
+  /** signing: the app put the code on this computer's clipboard. */
+  copied: boolean;
+  /** signedIn just now, from the app: the git identity commits use. The block shows it until Done. */
+  commitsAs: { name: string; email: string } | null;
+  /** The user clicked Later: the block offers the sign-in on this sandbox no more. The details still do. */
+  later: boolean;
+}
+
 /** step: connecting | creating | waking | installing | pairing | done */
 export interface ProgressView {
   /** create: a new sandbox. connect: one that exists. */
@@ -181,6 +209,8 @@ export interface AppState {
   t3Switch: T3SwitchView | null;
   /** The next steps that wait for the user, at most one for each sandbox and ADE. */
   nextSteps: NextStepView[];
+  /** GitHub on the sandboxes the list shows, for those the app checked or signs in. */
+  github: GithubView[];
   error: ErrorView | null;
   startAtLogin: boolean;
   update: UpdateView | null;
