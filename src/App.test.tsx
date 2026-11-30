@@ -139,7 +139,7 @@ test("fixture and sample have the same nested keys", () => {
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },
-    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "" }],
+    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "", seen: null }],
     error: { kind: "other", message: "" },
     update: { current: "", enabled: true, step: "idle", version: null, percent: null, error: null },
   };
@@ -1274,6 +1274,7 @@ const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "parade
   ade,
   alias: ade === "paradev" ? null : `instabox-${name}`,
   address: ade === "paseo" ? `ssh://instabox-${name}` : null,
+  seen: null,
 });
 /** Answers a command the way the back end does when it leaves next steps: in the state. */
 const leaves =

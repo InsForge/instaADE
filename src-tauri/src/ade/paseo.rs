@@ -27,6 +27,8 @@ pub const DOWNLOAD_URL: &str = "https://github.com/getpaseo/paseo/releases/lates
 pub const URL_SCHEME: &str = "";
 
 pub const SSH_HOST: SshHost = SshHost {
+    // Paseo has no way yet to say what it knows of a host.
+    watch: None,
     address: Some(address),
     setup: Some(setup_script),
 };

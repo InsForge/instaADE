@@ -24,9 +24,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const orca: NextStepView = { sandboxId: "e", ade: "orca", alias: "instabox-dev-1", address: null };
-const paseo: NextStepView = { sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1" };
-const paradev: NextStepView = { sandboxId: "f", ade: "paradev", alias: null, address: null };
+const orca: NextStepView = { sandboxId: "e", ade: "orca", alias: "instabox-dev-1", address: null, seen: null };
+const paseo: NextStepView = { sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1", seen: null };
+const paradev: NextStepView = { sandboxId: "f", ade: "paradev", alias: null, address: null, seen: null };
 
 function show(nextSteps: NextStepView[]) {
   const state: AppState = { ...(structuredClone(fixture) as AppState), progress: null, oldApp: null, error: null, update: null, t3Switch: null, nextSteps };
@@ -47,6 +47,7 @@ test("next steps: Orca's names the host, Sync and how to get a removed host back
     steps: ["Open Settings → SSH Hosts", "Click Sync ~/.ssh/config (Import in older Orca)", "Click Connect on instabox-dev-1", "Add project → /data/home"],
     note: "Not listed? Use … → Restore removed hosts",
     copy: { label: "Copy host name", text: "instabox-dev-1" },
+    done: null,
   });
 });
 
@@ -56,6 +57,7 @@ test("next steps: Paseo's says where to add the host, by the address it copies",
     steps: ["Open Settings → Switch host → Add host → Remote SSH", "Enter ssh://instabox-dev-1 and click Connect"],
     note: null,
     copy: { label: "Copy address", text: "ssh://instabox-dev-1" },
+    done: null,
   });
 });
 
@@ -65,6 +67,7 @@ test("next steps: Paradev's names the button on this screen and copies nothing, 
     steps: ["Click Set up a host over SSH", "Paste the copied address (cleared after 1 min)", "Click Connect here again"],
     note: "Clipboard empty? Click Connect again.",
     copy: null,
+    done: null,
   });
   // The details and the menu name that button Install Paradev.
   const details = stepText(paradev, "Install Paradev")!;
@@ -187,4 +190,43 @@ test("next steps: an ended session shows the sign-in screen, and Escape hides th
   expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeTruthy();
   await userEvent.keyboard("{Escape}");
   expect(invoke.mock.calls.filter((c) => c[0] === "hide_popover")).toHaveLength(1);
+});
+
+test("next steps: Orca's steps are done by what Orca says, and claim only its SSH connection", () => {
+  const done = (seen: NextStepView["seen"]) => stepText({ ...orca, seen })!.done;
+  expect(done(null)).toBeNull();
+  expect(done("notListed")).toBe(0);
+  // Listed after Sync; connected over SSH after Connect. Adding the project stays the user's.
+  expect(done("listed")).toBe(2);
+  expect(done("connected")).toBe(3);
+  // Paseo and Paradev cannot be asked.
+  expect(stepText({ ...paseo, seen: "connected" })!.done).toBeNull();
+  // An Orca that answers is a recent one: its button says Sync, with no word on Import.
+  expect(stepText({ ...orca, seen: "listed" })!.steps[1]).toBe("Click Sync ~/.ssh/config");
+  expect(stepText(orca)!.steps[1]).toBe("Click Sync ~/.ssh/config (Import in older Orca)");
+  // Once Orca reached the sandbox, one line says what is known and what is left.
+  expect(stepText({ ...orca, seen: "connected" })!.note).toBe("SSH connected. Now add /data/home as a project.");
+  expect(stepText({ ...orca, seen: "listed" })!.note).toBe("Not listed? Use … → Restore removed hosts");
+});
+
+test("next steps: a followed step marks where the user is, a plain one marks nothing", async () => {
+  const steps = stepText(orca)!.steps;
+  const state = show([orca]);
+  const block = await screen.findByRole("region", { name: "Connect instabox-dev-1 in Orca" });
+  const items = () => within(block).getAllByRole("listitem");
+  // Not followed: plain numbered steps, none current.
+  expect(items().map((li) => li.textContent)).toEqual(steps);
+  expect(items().some((li) => li.getAttribute("aria-current"))).toBe(false);
+  const marks = () => items().map((li) => li.getAttribute("aria-current") ?? li.getAttribute("aria-label")?.slice(0, 5) ?? "later");
+  act(() => emit({ ...state, nextSteps: [{ ...orca, seen: "notListed" }] }));
+  expect(marks()).toEqual(["step", "later", "later", "later"]);
+  act(() => emit({ ...state, nextSteps: [{ ...orca, seen: "listed" }] }));
+  expect(marks()).toEqual(["Done:", "Done:", "step", "later"]);
+  expect(items()[0].getAttribute("aria-label")).toBe(`Done: ${steps[0]}`);
+  act(() => emit({ ...state, nextSteps: [{ ...orca, seen: "connected" }] }));
+  expect(marks()).toEqual(["Done:", "Done:", "Done:", "step"]);
+  // The watch ended: plain again, and the button is still Done.
+  act(() => emit({ ...state, nextSteps: [orca] }));
+  expect(items().some((li) => li.getAttribute("aria-current"))).toBe(false);
+  expect(within(block).getByRole("button", { name: "Done" })).toBeTruthy();
 });

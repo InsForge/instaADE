@@ -15,7 +15,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use url::Url;
 
-use crate::ade::{self, Ade, Open, SshLogin};
+use crate::ade::{self, Ade, HostSeen, Open, SshLogin};
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
 use crate::auth::{self, Provider, Session};
@@ -68,6 +68,28 @@ pub type TerminalOpener = Arc<dyn Fn(&Path, &[String]) -> Result<(), String> + S
 pub type Locator = Arc<dyn Fn(Ade) -> Option<PathBuf> + Send + Sync>;
 /// Checks that the app at a path is the ADE's own (`Ade::verify`).
 pub type Verifier = Arc<dyn Fn(Ade, &Path) -> bool + Send + Sync>;
+/// Asks an ADE's app at a path about the host with an alias (`ade::SshHost::watch`).
+pub type HostSeer = Arc<dyn Fn(Ade, &Path, &str) -> HostSeen + Send + Sync>;
+
+/// How often a watch asks the ADE's app about a next step's host. The call stays on this
+/// computer and takes about 0.2 seconds.
+const WATCH_EVERY: Duration = Duration::from_secs(3);
+/// A watch ends after this long of the popover showing. A new step, after Open in Orca or a
+/// Reconnect, gets a new one.
+const WATCH_FOR: Duration = Duration::from_secs(600);
+/// How long a watch asks again an app that does not answer yet (it starts, or the user quit
+/// it) before it ends.
+const WATCH_GRACE: Duration = Duration::from_secs(60);
+
+/// Asks the ADE's own app, for an ADE that can be asked (Orca).
+fn host_seen(ade: Ade, app: &Path, alias: &str) -> HostSeen {
+    match ade.open() {
+        Open::SshHost(ade::SshHost {
+            watch: Some(seen), ..
+        }) => seen(app, alias),
+        _ => HostSeen::CannotSay,
+    }
+}
 /// Test only: called with the name of a step a flow reached.
 #[cfg(test)]
 type Hook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -163,6 +185,11 @@ pub struct NextStepView {
     pub alias: Option<String>,
     /// What the user adds the host by in the app (Paseo's `ssh://<alias>`). It holds no token.
     pub address: Option<String>,
+    /// What the ADE's app last said about the host while InstaADE follows the step
+    /// (`watch_host`): `NotListed`, `Listed` or `Connected`, never `CannotSay` or `NotRunning`,
+    /// which the UI does not know. None: the step is not followed, since the app cannot be
+    /// asked, does not answer, or the watch ended.
+    pub seen: Option<HostSeen>,
 }
 
 impl NextStepView {
@@ -236,6 +263,9 @@ pub struct Data {
     /// step's screen since. The ADE's app takes the focus right after, and the step must stay in
     /// sight while the user follows it.
     pub steps_holding: HashSet<(String, Ade)>,
+    /// The number of the watch that follows each next step (`Core::watch_host`). A new watch
+    /// of the same step gets a new number, and an older one stops at its next look.
+    pub step_watches: HashMap<(String, Ade), u64>,
 }
 
 impl Data {
@@ -841,6 +871,14 @@ pub struct Core {
     /// `Ade::locate` and `Ade::verify`; a test puts its own in place.
     locate: Locator,
     verify: Verifier,
+    /// Asks an ADE's app about a host, and how often, how long and how patiently a watch
+    /// asks (`watch_host`); a test puts its own in place.
+    seer: HostSeer,
+    watch_every: Duration,
+    watch_for: Duration,
+    watch_grace: Duration,
+    /// Numbers the watches, so each is told apart from those before it.
+    watches: std::sync::atomic::AtomicU64,
     /// The clipboard for secrets, which clears them a minute later; a test puts its own in
     /// place.
     clipboard: Arc<SecretClipboard>,
@@ -866,6 +904,9 @@ pub struct Core {
     /// Shows the popover when it is hidden, without taking the focus. Set once, at startup;
     /// a test that does not set it shows nothing.
     show_popover: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// Whether the popover shows now, so a watch asks only while someone can see its ticks.
+    /// Set once, at startup; without it, it never shows, as in a test that does not set it.
+    popover_shown: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Test only: the probe installs Opens started, so a test can wait for them.
     #[cfg(test)]
     probe_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -990,6 +1031,11 @@ impl Core {
             terminal: Arc::new(|ssh: &Path, args: &[String]| ssh::open_in_terminal(ssh, args)),
             locate: Arc::new(Ade::locate),
             verify: Arc::new(|ade: Ade, app: &Path| ade.verify(app)),
+            seer: Arc::new(host_seen),
+            watch_every: WATCH_EVERY,
+            watch_for: WATCH_FOR,
+            watch_grace: WATCH_GRACE,
+            watches: std::sync::atomic::AtomicU64::new(0),
             clipboard: Arc::new(SecretClipboard::system()),
             emit,
             home,
@@ -1001,6 +1047,7 @@ impl Core {
             probing: Mutex::new(HashSet::new()),
             t3_proxy: OnceLock::new(),
             show_popover: OnceLock::new(),
+            popover_shown: OnceLock::new(),
             #[cfg(test)]
             probe_tasks: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1023,6 +1070,25 @@ impl Core {
     fn with_apps(mut self, locate: Locator, verify: Verifier) -> Core {
         self.locate = locate;
         self.verify = verify;
+        // A test's app cannot be asked about a host.
+        self.seer = Arc::new(|_, _, _| HostSeen::CannotSay);
+        self
+    }
+
+    /// Test only: asks `seer` about a host instead of the ADE's app, every `every`, for
+    /// `total`, and asks again an app that does not answer yet for `grace`.
+    #[cfg(test)]
+    fn with_watch(
+        mut self,
+        seer: HostSeer,
+        every: Duration,
+        total: Duration,
+        grace: Duration,
+    ) -> Core {
+        self.seer = seer;
+        self.watch_every = every;
+        self.watch_for = total;
+        self.watch_grace = grace;
         self
     }
 
@@ -2259,6 +2325,7 @@ impl Core {
                     ade,
                     alias: Some(alias),
                     address,
+                    seen: None,
                 };
                 let shown = connect || !done;
                 if shown {
@@ -2268,6 +2335,10 @@ impl Core {
                 if opened.is_err() && shown {
                     // The app did not start: the step names nothing the user can do.
                     self.drop_next_step(account, id, ade);
+                }
+                // Asked only now, so Open never waits for the app's answer.
+                if opened.is_ok() && shown {
+                    self.watch_host(account, id, ade);
                 }
                 opened
             }
@@ -2387,6 +2458,7 @@ impl Core {
             ade,
             alias: None,
             address: None,
+            seen: None,
         };
         self.show_next_step(account, step, true)?;
         let opened = self.open_with(account, h.setup_link, Some(&app));
@@ -2553,8 +2625,16 @@ impl Core {
             .update_in(account, |i| {
                 let key = (step.sandbox_id.clone(), step.ade);
                 i.data.steps_done.remove(&key);
+                // What the app said of the host stays until a new watch says otherwise, so the
+                // ticks do not blink off on every Open.
+                let seen = i
+                    .state
+                    .next_steps
+                    .iter()
+                    .find(|s| s.is(&key.0, key.1))
+                    .and_then(|s| s.seen);
                 i.state.next_steps.retain(|s| !s.is(&key.0, key.1));
-                i.state.next_steps.push(step);
+                i.state.next_steps.push(NextStepView { seen, ..step });
                 // As for a step that came before the user went to another screen or workspace:
                 // only one the screen shows holds the popover. A plain Open ends an earlier hold.
                 let hold = connect && i.steps_shown.show(&key.0) && i.in_view(&key.0);
@@ -2593,9 +2673,134 @@ impl Core {
         });
     }
 
+    /// Follows the user through the next step in `ade` on sandbox `id`, for an ADE whose app
+    /// can say what it knows of the host (Orca): the step's `seen` is the app's last answer.
+    /// The watch checks the app again first (`checked_app`) and asks only the app that passes,
+    /// every `watch_every`, which costs the sandbox nothing. It ends, and the step is followed
+    /// no more (`seen` None):
+    /// - when the check fails, or the app cannot be asked (`HostSeen::CannotSay`), at once or
+    ///   later, so a step never looks followed when it is not;
+    /// - when the app does not answer yet (`HostSeen::NotRunning`: it starts, or the user quit
+    ///   it) for `watch_grace`;
+    /// - after `watch_for` while the popover shows.
+    ///
+    /// Once the app has an SSH connection to the host, the watch ends with that answer. It
+    /// ends too when the step goes, the account changes or a newer watch of the step starts,
+    /// such as for a new step from a Reconnect, which then has a whole `watch_for` again.
+    fn watch_host(self: &Arc<Self>, account: u64, id: &str, ade: Ade) {
+        if !matches!(ade.open(), Open::SshHost(h) if h.watch.is_some()) {
+            return;
+        }
+        let key = (id.to_string(), ade);
+        let number = self
+            .watches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let started = self.update_in(account, |i| {
+            i.data.step_watches.insert(key.clone(), number);
+        });
+        if started.is_none() {
+            return;
+        }
+        let core = self.clone();
+        tokio::spawn(async move {
+            let app = core.checked_app(ade).await.ok();
+            // How long the watch asked while the popover showed: only that time counts.
+            let mut shown_for = Duration::ZERO;
+            // Since when the app has not answered.
+            let mut silent: Option<Instant> = None;
+            while let Some(alias) = core.watched_alias(account, &key, number) {
+                let Some(app) = app.as_ref() else {
+                    core.set_seen(account, &key, number, None);
+                    break;
+                };
+                // Nobody sees the ticks while the popover is hidden: Orca is asked again once
+                // it shows, and an app that did not answer before gets its grace again. This
+                // comes before the time is up, so hiding the popover never ends the watch.
+                if !core.popover_shown.get().is_some_and(|shown| shown()) {
+                    silent = None;
+                    tokio::time::sleep(core.watch_every).await;
+                    continue;
+                }
+                if shown_for >= core.watch_for {
+                    core.set_seen(account, &key, number, None);
+                    break;
+                }
+                shown_for += core.watch_every;
+                match core.ask_host(ade, app, &alias).await {
+                    HostSeen::CannotSay => {
+                        core.set_seen(account, &key, number, None);
+                        break;
+                    }
+                    HostSeen::NotRunning => {
+                        if silent.get_or_insert_with(Instant::now).elapsed() >= core.watch_grace {
+                            core.set_seen(account, &key, number, None);
+                            break;
+                        }
+                    }
+                    answer => {
+                        silent = None;
+                        core.set_seen(account, &key, number, Some(answer));
+                        if answer == HostSeen::Connected {
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(core.watch_every).await;
+            }
+            core.update_in(account, |i| {
+                if i.data.step_watches.get(&key) == Some(&number) {
+                    i.data.step_watches.remove(&key);
+                }
+            });
+        });
+    }
+
+    /// The host alias of the next step `key` while the watch `number` still follows it.
+    fn watched_alias(&self, account: u64, key: &(String, Ade), number: u64) -> Option<String> {
+        self.read_in(account, |i| {
+            let current = i.data.step_watches.get(key) == Some(&number);
+            let step = i.state.next_steps.iter().find(|s| s.is(&key.0, key.1));
+            step.filter(|_| current).and_then(|s| s.alias.clone())
+        })
+        .flatten()
+    }
+
+    /// What the ADE's app at `app` says about the host `alias` now, read off the async runtime.
+    async fn ask_host(&self, ade: Ade, app: &Path, alias: &str) -> HostSeen {
+        let (seer, app, alias) = (self.seer.clone(), app.to_path_buf(), alias.to_string());
+        tokio::task::spawn_blocking(move || seer(ade, &app, &alias))
+            .await
+            .unwrap_or(HostSeen::CannotSay)
+    }
+
+    /// Sets what the watch `number` learned on its next step `key`. The state goes out only
+    /// when it changed, not at every look.
+    fn set_seen(&self, account: u64, key: &(String, Ade), number: u64, seen: Option<HostSeen>) {
+        let changed = {
+            let mut i = self.lock();
+            let current = i.account == account && i.data.step_watches.get(key) == Some(&number);
+            let step = i.state.next_steps.iter_mut().find(|s| s.is(&key.0, key.1));
+            match step.filter(|s| current && s.seen != seen) {
+                Some(s) => {
+                    s.seen = seen;
+                    Some(i.state.clone())
+                }
+                None => None,
+            }
+        };
+        if let Some(state) = changed {
+            (self.emit)(&state);
+        }
+    }
+
     /// Sets how the app shows a hidden popover without the focus. Once, at startup.
     pub fn set_show_popover(&self, show: Arc<dyn Fn() + Send + Sync>) {
         let _ = self.show_popover.set(show);
+    }
+
+    /// Sets how the app reads whether the popover shows now. Once, at startup.
+    pub fn set_popover_shown(&self, shown: Arc<dyn Fn() -> bool + Send + Sync>) {
+        let _ = self.popover_shown.set(shown);
     }
 
     /// Whether the popover stays when it loses focus: a step that holds it still shows on a
@@ -3155,6 +3360,7 @@ mod tests {
             open_probes: HashMap::new(),
             steps_done: HashSet::new(),
             steps_holding: HashSet::new(),
+            step_watches: HashMap::new(),
         }
     }
 
@@ -3209,12 +3415,14 @@ mod tests {
                 ade: Ade::Paseo,
                 alias: Some("instabox-name-a".into()),
                 address: Some("ssh://instabox-name-a".into()),
+                seen: None,
             },
             NextStepView {
                 sandbox_id: "f".into(),
                 ade: Ade::Paradev,
                 alias: None,
                 address: None,
+                seen: None,
             },
         ];
         s.progress = Some(ProgressView {
@@ -6175,6 +6383,7 @@ mod tests {
             ade: Ade::Paradev,
             alias: None,
             address: None,
+            seen: None,
         }
     }
 
@@ -7438,9 +7647,25 @@ mod tests {
         core: Arc<Core>,
         opened: Arc<Mutex<Vec<String>>>,
         app: PathBuf,
+        /// The Orca the core finds now, if any.
+        located: Arc<Mutex<Option<PathBuf>>>,
+        /// What the test's Orca says about a host when asked; it cannot be asked until the
+        /// test says otherwise.
+        says: Arc<Mutex<HostSeen>>,
+        /// Each time Orca was asked: the app asked, the host's alias, and how many times an
+        /// app had opened by then.
+        asked: Arc<Mutex<Vec<(PathBuf, String, usize)>>>,
+        /// Whether the popover shows; it does not until the test says so.
+        shown: Arc<std::sync::atomic::AtomicBool>,
         home: tempfile::TempDir,
         _dir: tempfile::TempDir,
     }
+
+    /// How often, how long and how patiently a test's watch asks Orca. The windows the tests
+    /// wait in are many asks wide, so a loaded runner does not change what they see.
+    const WATCH_TEST_EVERY: Duration = Duration::from_millis(10);
+    const WATCH_TEST_FOR: Duration = Duration::from_millis(1500);
+    const WATCH_TEST_GRACE: Duration = Duration::from_millis(400);
 
     fn orca_core(base: &Url, here: OrcaHere) -> OrcaCore {
         let dir = tempfile::tempdir().unwrap();
@@ -7474,16 +7699,44 @@ mod tests {
             )),
             home.path().to_path_buf(),
         );
-        let at = app.clone();
-        let core = Arc::new(core.with_apps(
-            Arc::new(move |ade| (found && ade == Ade::Orca).then(|| at.clone())),
-            verify,
-        ));
+        let located = Arc::new(Mutex::new(found.then(|| app.clone())));
+        let says = Arc::new(Mutex::new(HostSeen::CannotSay));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (at, said, log, seen_open) =
+            (located.clone(), says.clone(), asked.clone(), opened.clone());
+        let core = Arc::new(
+            core.with_apps(
+                Arc::new(move |ade| (ade == Ade::Orca).then(|| at.lock().unwrap().clone())?),
+                verify,
+            )
+            .with_watch(
+                Arc::new(move |ade, app: &Path, alias: &str| {
+                    assert_eq!(ade, Ade::Orca);
+                    let opened = seen_open.lock().unwrap().len();
+                    log.lock()
+                        .unwrap()
+                        .push((app.to_path_buf(), alias.to_string(), opened));
+                    *said.lock().unwrap()
+                }),
+                WATCH_TEST_EVERY,
+                WATCH_TEST_FOR,
+                WATCH_TEST_GRACE,
+            ),
+        );
+        let shows = shown.clone();
+        core.set_popover_shown(Arc::new(move || {
+            shows.load(std::sync::atomic::Ordering::SeqCst)
+        }));
         sign_in_as(&core, base, 7);
         OrcaCore {
             core,
             opened,
             app,
+            located,
+            says,
+            asked,
+            shown,
             home,
             _dir: dir,
         }
@@ -7497,6 +7750,7 @@ mod tests {
             ade,
             alias: Some("instabox-dev-1".to_string()),
             address: address.map(str::to_string),
+            seen: None,
         }
     }
 
@@ -8915,6 +9169,288 @@ mod tests {
         sign_in_as(&o.core, &base, 8);
         assert!(o.core.state().next_steps.is_empty());
         o.core.probes_settled().await;
+    }
+
+    // ---- following Orca's steps ----
+
+    /// Waits until `ok` holds for the core's state, for 5 seconds at most.
+    async fn state_becomes(core: &Arc<Core>, what: &str, ok: impl Fn(&AppState) -> bool) {
+        for _ in 0..500 {
+            if ok(&core.state()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}: {:?}", core.state().next_steps);
+    }
+
+    /// What sandbox m1's step knows of its host.
+    fn seen(o: &OrcaCore) -> Option<HostSeen> {
+        o.core.state().next_steps.first().and_then(|s| s.seen)
+    }
+
+    /// Waits until m1's step knows `want` of its host.
+    async fn seen_becomes(o: &OrcaCore, want: Option<HostSeen>) {
+        let what = format!("seen {want:?}");
+        state_becomes(&o.core, &what, |s| {
+            s.next_steps.first().and_then(|s| s.seen) == want
+        })
+        .await;
+    }
+
+    /// An Orca core whose Orca says `says`, with m1 connected to Orca.
+    async fn orca_saying(says: HostSeen) -> (OrcaCore, wiremock::MockServer) {
+        let (server, base) = cmux_server(serde_json::json!({"instabox-bridge": "t3"})).await;
+        let o = orca_core(&base, OrcaHere::Real);
+        *o.says.lock().unwrap() = says;
+        o.shown.store(true, std::sync::atomic::Ordering::SeqCst);
+        o.core
+            .update(|i| i.state.set_desktop(Ade::Orca, Some("1.4.282".into())));
+        o.core.refresh(false).await;
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        (o, server)
+    }
+
+    fn say(o: &OrcaCore, seen: HostSeen) {
+        *o.says.lock().unwrap() = seen;
+    }
+
+    /// Several asks long, and well inside the grace an app that does not answer gets.
+    const A_FEW_ASKS: Duration = Duration::from_millis(100);
+
+    #[tokio::test]
+    async fn orca_s_answers_follow_the_step_until_it_reached_the_host() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        // Open did not wait for Orca: it was asked after it opened, about the host written.
+        let first = o.asked.lock().unwrap()[0].clone();
+        assert_eq!(first, (o.app.clone(), "instabox-dev-1".to_string(), 1));
+        say(&o, HostSeen::Listed);
+        seen_becomes(&o, Some(HostSeen::Listed)).await;
+        // An Orca that does not answer for a moment changes nothing.
+        say(&o, HostSeen::NotRunning);
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), Some(HostSeen::Listed));
+        // Orca reached the host over SSH: that is the last answer, and Orca is asked no more.
+        say(&o, HostSeen::Connected);
+        seen_becomes(&o, Some(HostSeen::Connected)).await;
+        let asks = o.asked.lock().unwrap().len();
+        say(&o, HostSeen::Listed);
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), Some(HostSeen::Connected));
+        assert_eq!(o.asked.lock().unwrap().len(), asks);
+    }
+
+    #[tokio::test]
+    async fn an_orca_that_cannot_be_asked_leaves_the_step_plain_and_is_asked_no_more() {
+        let (o, _server) = orca_saying(HostSeen::CannotSay).await;
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), None);
+        assert_eq!(o.asked.lock().unwrap().len(), 1);
+        say(&o, HostSeen::Connected);
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), None);
+        assert_eq!(o.asked.lock().unwrap().len(), 1);
+
+        // One that starts to fail falls back to the plain step.
+        let (o, _server) = orca_saying(HostSeen::Listed).await;
+        seen_becomes(&o, Some(HostSeen::Listed)).await;
+        say(&o, HostSeen::CannotSay);
+        seen_becomes(&o, None).await;
+        say(&o, HostSeen::Connected);
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), None);
+    }
+
+    #[tokio::test]
+    async fn an_orca_that_still_starts_is_asked_again_for_a_while() {
+        // Orca was started by this connect and does not answer yet.
+        let (o, _server) = orca_saying(HostSeen::NotRunning).await;
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), None);
+        say(&o, HostSeen::NotListed);
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        // The user quits Orca: it is asked again for a while, then the step is followed no
+        // more.
+        say(&o, HostSeen::NotRunning);
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), Some(HostSeen::NotListed), "not at once");
+        seen_becomes(&o, None).await;
+        let asks = o.asked.lock().unwrap().len();
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(o.asked.lock().unwrap().len(), asks);
+    }
+
+    #[tokio::test]
+    async fn the_watch_ends_after_its_time_and_open_in_orca_starts_a_new_one() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        seen_becomes(&o, None).await;
+        say(&o, HostSeen::Connected);
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), None);
+        // Open in Orca on the sandbox, which has Orca now, shows the step again and follows it.
+        o.core.update(|i| {
+            i.data.machines[0]
+                .metadata
+                .insert("instabox-ades".into(), "orca".into());
+            i.rebuild();
+        });
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        seen_becomes(&o, Some(HostSeen::Connected)).await;
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_step_gets_a_new_watch_with_its_whole_time() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        tokio::time::sleep(WATCH_TEST_FOR * 3 / 5).await;
+        // Reconnect: a new step, followed from now on.
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        // Past the first watch's time, the new step is still followed.
+        tokio::time::sleep(WATCH_TEST_FOR * 3 / 5).await;
+        assert_eq!(seen(&o), Some(HostSeen::NotListed));
+        seen_becomes(&o, None).await;
+    }
+
+    #[tokio::test]
+    async fn a_watch_of_the_old_account_writes_nothing_and_the_new_one_follows_its_step() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        o.core.sign_out().await.unwrap();
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert!(o.core.state().next_steps.is_empty());
+        let base = o.core.base.clone();
+        sign_in_as(&o.core, &base, 8);
+        o.core.refresh(false).await;
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        say(&o, HostSeen::Listed);
+        seen_becomes(&o, Some(HostSeen::Listed)).await;
+    }
+
+    #[tokio::test]
+    async fn the_watch_checks_orca_again_and_asks_only_the_app_that_passes() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        // Another real Orca is found now: a Reconnect starts a watch that asks it.
+        let other = tempfile::tempdir().unwrap();
+        let newer = ade::orca::test_bundle(other.path(), ade::orca::BUNDLE_ID, "1.4.283");
+        *o.located.lock().unwrap() = Some(newer.clone());
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        // Only the new watch can write now, and it asks the Orca it found.
+        say(&o, HostSeen::Listed);
+        seen_becomes(&o, Some(HostSeen::Listed)).await;
+        assert!(
+            o.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(app, ..)| *app == newer)
+        );
+        // The Orca found next fails the check: a new watch asks nothing and follows no more.
+        let fake = other.path().join("Fake.app");
+        std::fs::create_dir_all(&fake).unwrap();
+        *o.located.lock().unwrap() = Some(fake);
+        o.core.watch_host(o.core.account(), "m1", Ade::Orca);
+        seen_becomes(&o, None).await;
+        let asks = o.asked.lock().unwrap().len();
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(o.asked.lock().unwrap().len(), asks);
+    }
+
+    #[tokio::test]
+    async fn a_step_that_is_done_or_not_shown_is_not_followed() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        // Done: a watch that still runs brings nothing back.
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        say(&o, HostSeen::Connected);
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert!(o.core.state().next_steps.is_empty());
+        // An Open after Done shows no step, so Orca is not asked.
+        let asks = o.asked.lock().unwrap().len();
+        o.core.update(|i| {
+            i.data.machines[0]
+                .metadata
+                .insert("instabox-ades".into(), "orca".into());
+            i.rebuild();
+        });
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert!(o.core.state().next_steps.is_empty());
+        assert_eq!(o.asked.lock().unwrap().len(), asks);
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn orca_is_not_asked_while_the_popover_is_hidden() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        o.shown.store(false, std::sync::atomic::Ordering::SeqCst);
+        // An ask that was under way may still land; after that, none.
+        tokio::time::sleep(A_FEW_ASKS).await;
+        let asks = o.asked.lock().unwrap().len();
+        say(&o, HostSeen::Listed);
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(o.asked.lock().unwrap().len(), asks);
+        assert_eq!(seen(&o), Some(HostSeen::NotListed));
+        // The popover shows again: the same watch asks again.
+        o.shown.store(true, std::sync::atomic::Ordering::SeqCst);
+        seen_becomes(&o, Some(HostSeen::Listed)).await;
+    }
+
+    #[tokio::test]
+    async fn the_watch_counts_its_time_only_while_the_popover_shows() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        // Hidden for longer than a whole watch: the step is still followed when it shows.
+        o.shown.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(WATCH_TEST_FOR + Duration::from_millis(300)).await;
+        assert_eq!(seen(&o), Some(HostSeen::NotListed));
+        say(&o, HostSeen::Listed);
+        o.shown.store(true, std::sync::atomic::Ordering::SeqCst);
+        seen_becomes(&o, Some(HostSeen::Listed)).await;
+    }
+
+    #[tokio::test]
+    async fn hiding_the_popover_just_before_the_watch_runs_out_does_not_end_it() {
+        let (o, _server) = orca_saying(HostSeen::NotListed).await;
+        seen_becomes(&o, Some(HostSeen::NotListed)).await;
+        // Hidden just before a whole watch has passed, and for longer than the time left.
+        tokio::time::sleep(WATCH_TEST_FOR - Duration::from_millis(20)).await;
+        o.shown.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(WATCH_TEST_FOR).await;
+        assert_eq!(seen(&o), Some(HostSeen::NotListed), "still followed");
+        // Shown again: the same watch asks again.
+        say(&o, HostSeen::Listed);
+        o.shown.store(true, std::sync::atomic::Ordering::SeqCst);
+        seen_becomes(&o, Some(HostSeen::Listed)).await;
+    }
+
+    #[tokio::test]
+    async fn the_ticks_stay_when_the_same_step_shows_again() {
+        let (o, _server) = orca_saying(HostSeen::Listed).await;
+        seen_becomes(&o, Some(HostSeen::Listed)).await;
+        // Orca does not answer yet when the step shows again: what it said stays.
+        say(&o, HostSeen::NotRunning);
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(seen(&o), Some(HostSeen::Listed));
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert_eq!(seen(&o), Some(HostSeen::Listed));
+    }
+
+    #[test]
+    fn paseo_cannot_be_asked_so_its_step_is_never_followed() {
+        let Open::SshHost(paseo) = Ade::Paseo.open() else {
+            panic!("Paseo opens through an SSH host")
+        };
+        assert!(paseo.watch.is_none());
+        assert_eq!(
+            host_seen(Ade::Paseo, Path::new("/nowhere"), "instabox-dev-1"),
+            HostSeen::CannotSay
+        );
     }
 
     /// Counts how often a next step showed the hidden popover on `core`.
