@@ -14,9 +14,11 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import App from "./App";
-import { connectSandbox, getState, openInAde, pause } from "./api";
+import { connectSandbox, deleteSandbox, getState, openInAde, pause, signIn, signOut } from "./api";
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+// Each test starts from the preview's own sample data: the next import of the preview module
+// builds it again.
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetModules(); });
 
 test("browser preview renders, navigates and updates sample data without native APIs", async () => {
   render(<StrictMode><App /></StrictMode>);
@@ -62,38 +64,52 @@ test("preview shows every ADE: all six in the switcher, Orca, Paradev, Paseo and
   expect(names).toEqual(["InstaBox", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr"]);
 });
 
-test("preview: Connect in Orca mode marks the sandbox and says where to connect it in Orca", async () => {
+test("preview: Connect in Orca mode marks the sandbox, and its row says how to connect it until Done", async () => {
   render(<App />);
   await screen.findByText("experiment");
   await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
   await userEvent.click(screen.getByRole("menuitemradio", { name: /Orca/ }));
   const row = within(screen.getByText("experiment").closest("li")!);
   await userEvent.click(row.getByRole("button", { name: "Connect" }));
-  expect((await screen.findByRole("status")).textContent).toBe(
-    "In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older Orca) if instabox-experiment is not listed, or … → Restore removed hosts if you removed it, then connect it and open /data/home.",
-  );
+  const block = await row.findByRole("region", { name: "Connect instabox-experiment in Orca" });
   expect(row.getByRole("img", { name: "Orca" })).toBeTruthy();
+  await userEvent.click(within(block).getByRole("button", { name: "Done" }));
+  expect(row.queryByRole("region", { name: "Connect instabox-experiment in Orca" })).toBeNull();
+  expect((await getState()).nextSteps).toEqual([]);
 });
 
-test("preview: Connect in Paseo mode marks the sandbox and says where to add it in Paseo", async () => {
+test("preview: Connect in Paseo mode marks the sandbox, and its row says where to add it in Paseo", async () => {
   render(<App />);
   await screen.findByText("experiment");
   await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
   await userEvent.click(screen.getByRole("menuitemradio", { name: /Paseo/ }));
   const row = within(screen.getByText("experiment").closest("li")!);
   await userEvent.click(row.getByRole("button", { name: "Connect" }));
-  expect((await screen.findByRole("status")).textContent).toBe(
-    "In Paseo, finish or skip its setup if it shows one. Then add this sandbox once: open Settings, click Switch host, Add host, then Remote SSH, and enter ssh://instabox-experiment.",
-  );
+  const block = await row.findByRole("region", { name: "Add instabox-experiment in Paseo" });
+  expect(within(block).getByRole("button", { name: "Copy address" })).toBeTruthy();
   expect(row.getByRole("img", { name: "Paseo" })).toBeTruthy();
 });
 
 test("preview Install Paradev hands the setup over and leaves the sandbox's mark as it was", async () => {
   const before = (await getState()).sandboxes.find((s) => s.name === "api-server")!;
   expect(before.ades).toEqual(["t3", "cmux"]);
-  await expect(connectSandbox(before.id, "paradev")).resolves.toBe(
-    "The SSH address is copied. In Paradev, click Set up a host over SSH and paste it.",
-  );
-  const after = (await getState()).sandboxes.find((s) => s.id === before.id)!;
-  expect(after.ades).toEqual(["t3", "cmux"]);
+  await connectSandbox(before.id, "paradev");
+  const state = await getState();
+  expect(state.sandboxes.find((s) => s.id === before.id)!.ades).toEqual(["t3", "cmux"]);
+  // What to do in Paradev waits on the sandbox, and only there: no earlier test left a step.
+  expect(state.nextSteps).toEqual([{ sandboxId: before.id, ade: "paradev", alias: null, address: null }]);
+  // Deleting the sandbox takes it along.
+  await deleteSandbox(before.id);
+  expect((await getState()).nextSteps).toEqual([]);
+});
+
+test("preview: signing out drops the next steps, as the app does", async () => {
+  const sandbox = (await getState()).sandboxes.find((s) => s.name === "experiment")!;
+  // The sandbox the Paradev test deleted is back: each test has the sample data.
+  expect((await getState()).sandboxes.some((s) => s.name === "api-server")).toBe(true);
+  await connectSandbox(sandbox.id, "orca");
+  expect((await getState()).nextSteps).toHaveLength(1);
+  await signOut();
+  await signIn("github");
+  expect((await getState()).nextSteps).toEqual([]);
 });

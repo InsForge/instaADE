@@ -1,5 +1,5 @@
 import fixture from "./fixtures/state.json";
-import type { AdeId, AdeView, AppState, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, NextStepView, SandboxView } from "./types";
 
 // In-memory sample data only. This module never calls the native or cloud APIs.
 let state: AppState = {
@@ -11,6 +11,7 @@ let state: AppState = {
   t3Switch: typeof window !== "undefined" && new URLSearchParams(window.location.search).get("guide") === "t3-switch"
     ? { ...fixture.t3Switch, id: fixture.sandboxes[0].id, name: "dev-workspace" }
     : null,
+  nextSteps: [],
   error: null,
   // Like a dev build: Settings shows the version and says updates are only for released builds.
   update: { current: fixture.update.current, enabled: false, step: "idle", version: null, percent: null, error: null },
@@ -49,17 +50,21 @@ export function onPreviewState(cb: (s: AppState) => void) {
 }
 
 export async function invokePreview(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
-  // What the command resolves to, after the state goes out.
-  let result: unknown;
   const patchSandbox = (patch: Partial<SandboxView>) => {
     state = { ...state, sandboxes: state.sandboxes.map((s) => s.id === args.id ? { ...s, ...patch } : s) };
+  };
+  // The next step of a connect, in place of the one the sandbox had in that ADE.
+  const showStep = (step: NextStepView) => {
+    const others = state.nextSteps.filter((n) => !(n.sandboxId === step.sandboxId && n.ade === step.ade));
+    state = { ...state, nextSteps: [...others, step] };
   };
   switch (command) {
     case "get_state": return structuredClone(state);
     case "agent_status": return false;
     case "ssh_command": return "ssh preview@example.invalid";
     case "sign_in": state = { ...state, signedIn: true }; break;
-    case "sign_out": state = { ...state, signedIn: false }; break;
+    // The next steps belong to the account, as in the app.
+    case "sign_out": state = { ...state, signedIn: false, nextSteps: [] }; break;
     case "switch_org": {
       const org = state.orgs.find((o) => o.id === args.orgId);
       if (org) state = { ...state, orgId: org.id, tier: org.tier };
@@ -73,17 +78,23 @@ export async function invokePreview(command: string, args: Record<string, unknow
       if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
       // Paradev sets the host up itself, so the app hands the setup over and marks nothing yet.
       if (ade === "paradev") {
-        result = "The SSH address is copied. In Paradev, click Set up a host over SSH and paste it.";
+        showStep({ sandboxId: sandbox.id, ade, alias: null, address: null });
         break;
       }
       patchSandbox({ ades: [...new Set<AdeId>([...sandbox.ades, ade])],
         ...(ade === "t3" ? { connected: true, t3Version: state.t3 } : {}) });
-      if (ade === "orca") result = `In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older Orca) if instabox-${sandbox.name} is not listed, or … → Restore removed hosts if you removed it, then connect it and open /data/home.`;
-      if (ade === "paseo") result = `In Paseo, finish or skip its setup if it shows one. Then add this sandbox once: open Settings, click Switch host, Add host, then Remote SSH, and enter ssh://instabox-${sandbox.name}.`;
+      const alias = `instabox-${sandbox.name}`;
+      if (ade === "orca") showStep({ sandboxId: sandbox.id, ade, alias, address: null });
+      if (ade === "paseo") showStep({ sandboxId: sandbox.id, ade, alias, address: `ssh://${alias}` });
       break;
     }
     case "reinstall_t3": patchSandbox({ updatePending: false, t3Version: state.t3 }); break;
-    case "delete": state = { ...state, sandboxes: state.sandboxes.filter((s) => s.id !== args.id) }; break;
+    case "delete":
+      state = { ...state, sandboxes: state.sandboxes.filter((s) => s.id !== args.id), nextSteps: state.nextSteps.filter((n) => n.sandboxId !== args.id) };
+      break;
+    case "dismiss_next_step":
+      state = { ...state, nextSteps: state.nextSteps.filter((n) => !(n.sandboxId === args.id && n.ade === args.ade)) };
+      break;
     case "resize": patchSandbox({ size: `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB` }); break;
     case "set_auto_sleep": {
       const choice = state.sleepChoices.find((c) => c.seconds === args.seconds);
@@ -100,5 +111,5 @@ export async function invokePreview(command: string, args: Record<string, unknow
       throw { kind: "other", message: "This is a browser preview. Use the InstaADE menu bar app for this action." };
   }
   for (const cb of listeners) cb(structuredClone(state));
-  return result;
+  return undefined;
 }

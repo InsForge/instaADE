@@ -14,6 +14,7 @@ import runningIcon from "./assets/machine-card/status.svg";
 import AdeLogo from "./AdeLogo";
 import playIcon from "./assets/main-view/play.svg";
 import unfold from "./assets/main-view/unfold.svg";
+import NextSteps from "./NextSteps";
 import Progress, { ProgressBar, stepText } from "./Progress";
 import SelectMenu from "./SelectMenu";
 import type { AdeId, AppState, SandboxView } from "./types";
@@ -82,9 +83,9 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onMe
     setPowerPending(true);
     void run(() => (s.state === "running" ? pause(s.id) : resume(s.id))).finally(() => setPowerPending(false));
   };
-  // A click anywhere on the row opens details, except on its buttons.
+  // A click anywhere on the row opens details, except on its buttons and its next step.
   const open = (e: MouseEvent) => {
-    if ((e.target as HTMLElement).closest("button, a, select, input")) return;
+    if ((e.target as HTMLElement).closest("button, a, select, input, .next-step")) return;
     onDetails(s.id);
   };
   return (
@@ -142,6 +143,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onMe
         ) : null}
       </div>
       {line?.kind === "progress" && <Progress state={state} run={run} mode={mode} onConnect={onConnect} />}
+      <NextSteps state={state} id={s.id} run={run} connect={line?.kind === "install" ? line.ade : undefined} />
       {line?.kind === "agent" && (
         <Line tone="amber" text={`${line.label} needs a sign-in`}>
           <button

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { connectSandbox, createSandbox, getState, onNotice, onState, openInAde, toErrorView } from "./api";
+import { connectSandbox, createSandbox, getState, onState, openInAde, toErrorView } from "./api";
 import type { Mode } from "./ades";
 import { agentKey } from "./common";
 import type { AgentCache, OnAgentStatus } from "./common";
@@ -10,6 +10,7 @@ import { Back } from "./icons";
 import MainHeader from "./MainHeader";
 import { useMode } from "./mode";
 import NewSandbox from "./NewSandbox";
+import { stepKey } from "./NextSteps";
 import type { CreateArgs } from "./NewSandbox";
 import OldAppNotice from "./OldAppNotice";
 import SandboxList from "./SandboxList";
@@ -34,7 +35,8 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const [view, setView] = useState<View>({ name: "list" });
   // The error of the last rejected command. state.error covers the rest.
   const [failure, setFailure] = useState<ErrorView | null>(null);
-  // A one-time message; the next command or screen change clears it.
+  // A one-time message, such as "SSH command copied"; the next command or screen change clears
+  // it. What the user does next in an ADE is not one: it stays in state.nextSteps.
   const [notice, setNotice] = useState<string | null>(null);
   const [menu, setMenu] = useState<Menu>(null);
   const [agents, setAgents] = useState<AgentCache>({});
@@ -54,17 +56,28 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     };
   }, []);
 
-  // A tray action that opened an ADE hands over what to do next there, as the popover's own
-  // actions do.
+  // A next step that just came scrolls into view, such as one on a row far down the list,
+  // once it is on the screen: a step that came while another screen showed waits for the
+  // list. Steps that were there already do not, so going back from a sandbox's details keeps
+  // the list where it was.
+  const stepsSeen = useRef<Set<string> | null>(null);
   useEffect(() => {
-    let off: (() => void) | undefined;
-    let gone = false;
-    onNotice(setNotice).then((u) => (gone ? u() : (off = u)));
-    return () => {
-      gone = true;
-      off?.();
-    };
-  }, []);
+    if (!state) return;
+    const keys = state.nextSteps.map(stepKey);
+    const seen = stepsSeen.current;
+    if (!seen) {
+      stepsSeen.current = new Set(keys);
+      return;
+    }
+    // A step that went and comes back is new again.
+    for (const k of seen) if (!keys.includes(k)) seen.delete(k);
+    const shown = keys.flatMap((k) => {
+      const block = seen.has(k) ? null : root.current?.querySelector(`[data-next-step="${k}"]`);
+      return block ? [{ k, block }] : [];
+    });
+    for (const { k } of shown) seen.add(k);
+    shown[0]?.block.scrollIntoView?.({ block: "nearest" });
+  }, [state, view]);
 
   const run = useCallback((f: () => Promise<unknown>) => {
     setFailure(null);
@@ -129,24 +142,20 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     setView(v);
   };
   const back = () => go({ name: "list" });
-  /** Shows what the user does next in the ADE, when opening it does not finish the job (Orca,
-   * Paseo, and Paradev while the user sets the host up there). */
-  const thenNotice = (opened: Promise<string | null | undefined>) =>
-    opened.then((next) => {
-      if (next) setNotice(next);
-    });
-  /** Sets the ADE up on the sandbox, then opens it. The ADE asks to confirm in its own window. */
+  /** Sets the ADE up on the sandbox, then opens it. The ADE asks to confirm in its own window.
+   * When opening it does not finish the job (Orca, Paseo, Paradev's first set-up), the back
+   * end puts what to do next on the sandbox (state.nextSteps). */
   const connect = (id: string, ade: AdeId) => {
-    void run(() => thenNotice(connectSandbox(id, ade)));
+    void run(() => connectSandbox(id, ade));
   };
   /** Opens the sandbox in the ADE. */
   const open = (id: string, ade: AdeId) => {
-    void run(() => thenNotice(openInAde(id, ade)));
+    void run(() => openInAde(id, ade));
   };
   const create = (args: CreateArgs, size: string) => {
     setPending({ name: args.name, size });
     go({ name: "list" });
-    void run(() => thenNotice(createSandbox(args)));
+    void run(() => createSandbox(args));
   };
   const toggleMenu = (id: string, anchor: HTMLElement) =>
     setMenu((m) => (m && m.id === id && m.anchor === anchor ? null : { id, anchor }));

@@ -4,18 +4,15 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { T3_DOWNLOAD_URL } from "./api";
 import fixture from "./fixtures/state.json";
 import { modeKey } from "./mode";
-import type { AdeView, AppState, SandboxView, UpdateView } from "./types";
+import type { AdeView, AppState, NextStepView, SandboxView, UpdateView } from "./types";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a), isTauri: () => true }));
 vi.mock("./hero/HeroCube", () => ({ HeroCube: () => null }));
 let emit: (s: AppState) => void = () => {};
-/** Sends a notice the way the back end does after a tray action. */
-let emitNotice: (notice: string) => void = () => {};
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (name: string, cb: (e: { payload: unknown }) => void) => {
     if (name === "state") emit = (s) => cb({ payload: s });
-    if (name === "notice") emitNotice = (n) => cb({ payload: n });
     return Promise.resolve(() => {});
   },
 }));
@@ -43,6 +40,7 @@ const sample: AppState = {
   progress: null,
   oldApp: null,
   t3Switch: null,
+  nextSteps: [],
   error: null,
   startAtLogin: false,
   update: null,
@@ -66,8 +64,12 @@ const box: SandboxView = {
 
 type Answer = (args: Record<string, unknown>) => unknown;
 
+/** The state the last `show` started with. */
+let shown: AppState = sample;
+
 function show(over: Partial<AppState>, sandboxes: Partial<SandboxView>[] = [], answers: Record<string, Answer> = {}) {
   const state: AppState = { ...sample, ...over, sandboxes: sandboxes.map((s) => ({ ...box, ...s })) };
+  shown = state;
   invoke.mockImplementation((cmd: string, args: Record<string, unknown>) => {
     if (answers[cmd]) return Promise.resolve().then(() => answers[cmd](args));
     if (cmd === "get_state") return Promise.resolve(state);
@@ -137,6 +139,7 @@ test("fixture and sample have the same nested keys", () => {
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },
+    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "" }],
     error: { kind: "other", message: "" },
     update: { current: "", enabled: true, step: "idle", version: null, percent: null, error: null },
   };
@@ -1265,15 +1268,39 @@ test("a new sandbox in cmux mode sets cmux up", async () => {
   expect(screen.queryByText(/Confirm the/)).toBeNull();
 });
 
-const orcaNotice = (name: string) =>
-  `In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config (Import in older Orca) if instabox-${name} is not listed, or … → Restore removed hosts if you removed it, then connect it and open /data/home.`;
-const ORCA_NEXT = orcaNotice("dev-1");
+/** The next step the back end puts on sandbox `sandboxId` named `name` in `ade`. */
+const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "paradev"): NextStepView => ({
+  sandboxId,
+  ade,
+  alias: ade === "paradev" ? null : `instabox-${name}`,
+  address: ade === "paseo" ? `ssh://instabox-${name}` : null,
+});
+/** Answers a command the way the back end does when it leaves next steps: in the state. */
+const leaves =
+  (...nextSteps: NextStepView[]): Answer =>
+  () =>
+    act(() => emit({ ...shown, nextSteps }));
+/** Answers a create of dev-2 the way the back end does: the new sandbox is listed, with its
+ * next step. */
+const createsDev2 =
+  (ade: "orca" | "paseo" | "paradev"): Answer =>
+  () =>
+    act(() =>
+      emit({
+        ...shown,
+        // Only a paired T3 makes a sandbox connected, and Paradev marks it once its host runs.
+        sandboxes: [...shown.sandboxes, { ...box, id: "n", name: "dev-2", connected: false, ades: ade === "paradev" ? [] : [ade] }],
+        nextSteps: [stepOf("n", "dev-2", ade)],
+      }),
+    );
+/** The next-step block named `title` in `within`, or nothing. */
+const stepBlock = (title: string, inside: HTMLElement = document.body) => within(inside).queryByRole("region", { name: title });
 
-test("Orca mode: Connect writes the host and says where to connect it in Orca", async () => {
+test("Orca mode: Connect writes the host and its sandbox says how to connect it in Orca", async () => {
   picked("orca");
   show({ ades: [t3Ade, cmuxAde, orcaAde] }, [{ id: "a", name: "dev-1", ades: ["t3"] }, { id: "b", name: "web", ades: ["orca"] }], {
-    connect_sandbox: () => ORCA_NEXT,
-    open_in_t3: () => orcaNotice("web"),
+    connect_sandbox: leaves(stepOf("a", "dev-1", "orca")),
+    open_in_t3: leaves(stepOf("a", "dev-1", "orca"), stepOf("b", "web", "orca")),
   });
   await screen.findByText("dev-1");
   expect(switcher().getAttribute("aria-label")).toBe("ADE: Orca. Switch ADE");
@@ -1286,19 +1313,20 @@ test("Orca mode: Connect writes the host and says where to connect it in Orca", 
   expect(within(rowOf("web")).queryByRole("button", { name: "Connect" })).toBeNull();
   await userEvent.click(connect);
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "orca" });
-  expect((await screen.findByRole("status")).textContent).toBe(ORCA_NEXT);
+  expect(await within(rowOf("dev-1")).findByRole("region", { name: "Connect instabox-dev-1 in Orca" })).toBeTruthy();
+  expect(stepBlock("Connect instabox-web in Orca")).toBeNull();
 
-  // Details open it in Orca, and say again where to connect it.
+  // Details open it in Orca, and say where to connect it, on that sandbox only.
   await userEvent.click(screen.getByText("web"));
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(stepBlock("Connect instabox-dev-1 in Orca")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Open in Orca" }));
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "orca" });
-  expect((await screen.findByRole("status")).textContent).toBe(orcaNotice("web"));
+  expect(await screen.findByRole("region", { name: "Connect instabox-web in Orca" })).toBeTruthy();
   // Orca pairs nothing: no T3 pairing or reinstall.
   for (const name of ["Pair again", "Reinstall T3"]) expect(screen.queryByRole("button", { name })).toBeNull();
 });
 
-test("Orca mode: a failed open shows the error, not the notice", async () => {
+test("Orca mode: a failed open shows the error and no next step", async () => {
   picked("orca");
   show({ ades: [t3Ade, orcaAde] }, [{ id: "b", name: "web", ades: ["orca"] }], {
     open_in_t3: () => Promise.reject({ kind: "other", message: "Could not verify the Orca app. Install it again from its official download." }),
@@ -1306,31 +1334,36 @@ test("Orca mode: a failed open shows the error, not the notice", async () => {
   await userEvent.click(await screen.findByText("web"));
   await userEvent.click(screen.getByRole("button", { name: "Open in Orca" }));
   expect(await screen.findByText("Could not verify the Orca app. Install it again from its official download.")).toBeTruthy();
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(stepBlock("Connect instabox-web in Orca")).toBeNull();
 });
 
 test("a new sandbox in Orca mode sets Orca up and says where to connect it", async () => {
   picked("orca");
-  show({ ades: [t3Ade, orcaAde], tier: "pro" }, [{}], { create_sandbox: () => ORCA_NEXT });
+  show({ ades: [t3Ade, orcaAde], tier: "pro" }, [{}], { create_sandbox: createsDev2("orca") });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   expect(screen.getByText("Sets the sandbox up for Orca. Then it opens in Orca.")).toBeTruthy();
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "orca" }));
-  expect((await screen.findByRole("status")).textContent).toBe(ORCA_NEXT);
+  expect(await within(rowOf("dev-2")).findByRole("region", { name: "Connect instabox-dev-2 in Orca" })).toBeTruthy();
+  expect(within(rowOf("dev-1")).queryByRole("region")).toBeNull();
 });
 
-test("a notice from a tray action shows in the popover like its own", async () => {
+test("a next step from a tray action shows on its sandbox and stays through other screens", async () => {
   picked("orca");
   show({ ades: [t3Ade, orcaAde] }, [{ id: "b", name: "web", ades: ["orca"] }]);
   await screen.findByText("web");
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(stepBlock("Connect instabox-web in Orca")).toBeNull();
   // The tray's Open in Orca ran in the back end.
-  act(() => emitNotice(orcaNotice("web")));
-  expect(screen.getByRole("status").textContent).toBe(orcaNotice("web"));
-  // The next action clears it, as it clears the popover's own notices.
+  act(() => emit({ ...shown, nextSteps: [stepOf("b", "web", "orca")] }));
+  expect(stepBlock("Connect instabox-web in Orca", rowOf("web"))).toBeTruthy();
+  // A click in the block does not open the details; the row's name does, and they show it too.
+  await userEvent.click(screen.getByText("Open Settings → SSH Hosts"));
+  expect(screen.queryByRole("button", { name: "Back to sandboxes" })).toBeNull();
   await userEvent.click(screen.getByText("web"));
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(stepBlock("Connect instabox-web in Orca")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Done" }));
+  expect(invoke).toHaveBeenCalledWith("dismiss_next_step", { id: "b", ade: "orca" });
 });
 
 test("an Orca pick holds on Windows too, where the back end lists Orca", async () => {
@@ -1350,8 +1383,6 @@ test("an Orca pick holds on Windows too, where the back end lists Orca", async (
 });
 
 // ---- Paradev ----
-
-const PARADEV_NOTICE = "The SSH address is copied. In Paradev, click Set up a host over SSH and paste it.";
 
 test("Paradev on a Mac: one entry in the switcher, with no Superset and nothing coming soon", async () => {
   show({ ades: [t3Ade, cmuxAde, orcaAde, paradevAde] }, [{}, { id: "b", name: "web", ades: ["paradev"], connected: false }]);
@@ -1373,7 +1404,7 @@ test("Paradev on a Mac: one entry in the switcher, with no Superset and nothing 
   expect(switcher().getAttribute("aria-label")).toBe("ADE: Paradev. Switch ADE");
 });
 
-test("Paradev rows: Install says what to do in Paradev, Open opens it with no notice", async () => {
+test("Paradev rows: Install leaves what to do in Paradev on the sandbox, Open opens it", async () => {
   picked("paradev");
   show(
     { ades: [t3Ade, cmuxAde, paradevAde] },
@@ -1382,32 +1413,39 @@ test("Paradev rows: Install says what to do in Paradev, Open opens it with no no
       // Marked once its host ran. Paradev pairs nothing from here, so it is not "connected".
       { id: "b", name: "web", ades: ["paradev"], connected: false, state: "paused" },
     ],
-    { connect_sandbox: () => PARADEV_NOTICE, open_in_t3: () => null },
+    { connect_sandbox: leaves(stepOf("a", "dev-1", "paradev")), open_in_t3: () => null },
   );
   const dev = within(await screen.findByText("dev-1").then(() => rowOf("dev-1")));
   const install = dev.getByRole("button", { name: "Connect" });
   expect(install.title).toBe("Connect to Paradev");
   await userEvent.click(install);
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "paradev" });
-  // The back end's notice: the user finishes the setup in Paradev.
-  expect((await screen.findByRole("status")).textContent).toBe(PARADEV_NOTICE);
+  // The user finishes the setup in Paradev: the sandbox says how, with nothing to copy.
+  const step = await within(rowOf("dev-1")).findByRole("region", { name: "Set up the host in Paradev" });
+  expect(within(step).queryByRole("button", { name: /Copy/ })).toBeNull();
+  // It names the button that sets Paradev up again where it shows: Connect in the row, Install
+  // Paradev in the details.
+  expect(within(step).getByText("Click Connect here again")).toBeTruthy();
+  await userEvent.click(screen.getByText("dev-1"));
+  expect(screen.getByText("Click Install Paradev here again")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Install Paradev" })).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
 
   const web = within(rowOf("web"));
   expect(web.getByRole("img", { name: "Paradev" })).toBeTruthy();
   expect(web.getByText("connected")).toBeTruthy();
   expect(web.queryByRole("button", { name: "Connect" })).toBeNull();
   await userEvent.click(screen.getByText("web"));
-  // A new screen drops the notice.
-  expect(screen.queryByText(PARADEV_NOTICE)).toBeNull();
+  // The step belongs to dev-1, not to web.
+  expect(stepBlock("Set up the host in Paradev")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Open in Paradev" }));
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "paradev" });
   await act(async () => {});
-  expect(screen.queryByText(PARADEV_NOTICE)).toBeNull();
+  expect(stepBlock("Set up the host in Paradev")).toBeNull();
   // No T3 pairing or reinstall; Reconnect checks the host again.
   expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "paradev" });
-  expect((await screen.findByRole("status")).textContent).toBe(PARADEV_NOTICE);
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
 
   await openMenu("web");
@@ -1425,15 +1463,30 @@ test("Paradev rows: Install says what to do in Paradev, Open opens it with no no
   expect(menuItems()[0]).toBe("Install Paradev");
 });
 
+test("a Paradev step names the row's Connect only when that button sets up Paradev", async () => {
+  // Orca mode: the row's Connect sets up Orca, so the Paradev step names Install Paradev.
+  picked("orca");
+  show({ ades: [t3Ade, orcaAde, paradevAde] }, [{ id: "a", name: "dev-1", ades: [] }]);
+  await screen.findByText("dev-1");
+  expect(within(rowOf("dev-1")).getByRole("button", { name: "Connect" }).title).toBe("Connect to Orca");
+  act(() => emit({ ...shown, nextSteps: [stepOf("a", "dev-1", "paradev")] }));
+  const step = within(rowOf("dev-1")).getByRole("region", { name: "Set up the host in Paradev" });
+  expect(within(step).getByText("Click Install Paradev here again")).toBeTruthy();
+  expect(within(step).getByText("Clipboard empty? Click Install Paradev again.")).toBeTruthy();
+});
+
 test("a new sandbox in Paradev mode says Paradev finishes the setup", async () => {
   picked("paradev");
-  show({ ades: [t3Ade, paradevAde], tier: "pro" }, [{}], { create_sandbox: () => PARADEV_NOTICE });
+  show({ ades: [t3Ade, paradevAde], tier: "pro" }, [{}], { create_sandbox: createsDev2("paradev") });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   expect(screen.getByText("Copies the SSH address of the new sandbox and opens Paradev, where you set it up as a host.")).toBeTruthy();
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "paradev" }));
-  expect((await screen.findByRole("status")).textContent).toBe(PARADEV_NOTICE);
+  const step = await within(rowOf("dev-2")).findByRole("region", { name: "Set up the host in Paradev" });
+  // The row's own button sets Paradev up again: Connect.
+  expect(within(step).getByText("Click Connect here again")).toBeTruthy();
+  expect(within(rowOf("dev-1")).queryByRole("region")).toBeNull();
 });
 
 test("Windows has no Paradev: not in the switcher, a Paradev pick falls back, details say so", async () => {
@@ -1473,9 +1526,6 @@ const paseoAde: AdeView = {
   downloadUrl: "https://github.com/getpaseo/paseo/releases/latest",
 };
 
-const paseoNotice = (name: string) =>
-  `In Paseo, finish or skip its setup if it shows one. Then add this sandbox once: open Settings, click Switch host, Add host, then Remote SSH, and enter ssh://instabox-${name}.`;
-
 test("Paseo in the switcher: its own entry, look and saved pick", async () => {
   show({ ades: [t3Ade, cmuxAde, orcaAde, paradevAde, paseoAde] }, [{}, { id: "b", name: "web", ades: ["paseo"], connected: false }]);
   await screen.findByText("dev-1");
@@ -1496,7 +1546,7 @@ test("Paseo in the switcher: its own entry, look and saved pick", async () => {
   expect(switcher().getAttribute("aria-label")).toBe("ADE: Paseo. Switch ADE");
 });
 
-test("Paseo rows: Connect sets it up and says where to add the host, Open says it again", async () => {
+test("Paseo rows: Connect sets it up and its sandbox says where to add the host, Open too", async () => {
   picked("paseo");
   show(
     { ades: [t3Ade, paseoAde] },
@@ -1505,7 +1555,10 @@ test("Paseo rows: Connect sets it up and says where to add the host, Open says i
       // Paseo pairs nothing from here, so a sandbox with it is not "connected".
       { id: "b", name: "web", ades: ["paseo"], connected: false },
     ],
-    { connect_sandbox: () => paseoNotice("dev-1"), open_in_t3: () => paseoNotice("web") },
+    {
+      connect_sandbox: leaves(stepOf("a", "dev-1", "paseo")),
+      open_in_t3: leaves(stepOf("a", "dev-1", "paseo"), stepOf("b", "web", "paseo")),
+    },
   );
   await screen.findByText("dev-1");
   const connect = within(rowOf("dev-1")).getByRole("button", { name: "Connect" });
@@ -1516,14 +1569,15 @@ test("Paseo rows: Connect sets it up and says where to add the host, Open says i
   expect(web.queryByRole("button", { name: "Connect" })).toBeNull();
   await userEvent.click(connect);
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "paseo" });
-  expect((await screen.findByRole("status")).textContent).toBe(paseoNotice("dev-1"));
+  const step = await within(rowOf("dev-1")).findByRole("region", { name: "Add instabox-dev-1 in Paseo" });
+  expect(within(step).getByRole("button", { name: "Copy address" }).title).toBe("ssh://instabox-dev-1");
 
-  // Details open it in Paseo and say again where to add it. Reconnect runs the setup again.
+  // Details open it in Paseo and say where to add it. Reconnect runs the setup again.
   await userEvent.click(screen.getByText("web"));
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(stepBlock("Add instabox-web in Paseo")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Open in Paseo" }));
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "paseo" });
-  expect((await screen.findByRole("status")).textContent).toBe(paseoNotice("web"));
+  expect(await screen.findByRole("region", { name: "Add instabox-web in Paseo" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "paseo" });
@@ -1534,13 +1588,14 @@ test("Paseo rows: Connect sets it up and says where to add the host, Open says i
 
 test("a new sandbox in Paseo mode says InstaADE runs the daemon and Paseo adds the host", async () => {
   picked("paseo");
-  show({ ades: [t3Ade, paseoAde], tier: "pro" }, [{}], { create_sandbox: () => paseoNotice("dev-2") });
+  show({ ades: [t3Ade, paseoAde], tier: "pro" }, [{}], { create_sandbox: createsDev2("paseo") });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   expect(screen.getByText("Installs the Paseo daemon on the sandbox and opens Paseo, where you add the sandbox once.")).toBeTruthy();
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "paseo" }));
-  expect((await screen.findByRole("status")).textContent).toBe(paseoNotice("dev-2"));
+  expect(await within(rowOf("dev-2")).findByRole("region", { name: "Add instabox-dev-2 in Paseo" })).toBeTruthy();
+  expect(within(rowOf("dev-1")).queryByRole("region")).toBeNull();
 });
 
 test("a Paseo pick holds on Windows too, where the back end lists Paseo", async () => {

@@ -39,7 +39,7 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 4. Sign in with GitHub or Google.
 5. Pick your ADE in the menu at the top. **InstaBox** shows sandboxes only.
 6. Click **New sandbox**, pick a size, then click **Create sandbox**.
-7. Confirm the sandbox in your ADE if it asks. Orca, Paradev and Paseo need one more step the first time, below.
+7. Confirm the sandbox in your ADE if it asks. Orca, Paradev and Paseo need one more step the first time, below. InstaADE shows it on the sandbox until you click **Done**; Paradev's goes by itself once its host runs.
 
 ## Features
 
@@ -67,7 +67,7 @@ Every **Open in** wakes the sandbox first.
   - **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings.
   - First time: click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
 - **[Paseo](docs/ades.md#paseo)** · macOS, Windows
-  - Installs the Paseo daemon on the sandbox, adds it as an SSH host, copies its address and starts Paseo. On Windows, InstaADE shows the address.
+  - Installs the Paseo daemon on the sandbox, adds it as an SSH host and starts Paseo. On macOS it copies the address; on Windows, click **Copy** on the sandbox's next step in InstaADE.
   - First time: finish or skip Paseo's setup, then open **Settings** → **Switch host** → **Add host** → **Remote SSH** and paste the address.
 - **[Herdr](docs/ades.md#herdr)** · no app, runs in your terminal
   - Installs Herdr on the sandbox and opens it in your terminal over SSH.

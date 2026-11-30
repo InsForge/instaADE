@@ -6,6 +6,15 @@ When an ADE's app is installed more than once, such as in both `/Applications` a
 
 Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which tells instabox when the ADE is busy, so the sandbox sleeps only when it is idle. The ADE's setup installs it. When an ADE's Open runs nothing else on the sandbox (Orca, Paseo), Open also installs or updates its probe in the background, once per sandbox and probe version while InstaADE runs. Open never waits for it, and a failure only goes to the log: the next Open tries again. It does not run while a setup of the same sandbox runs.
 
+## Next steps
+
+For Orca, Paseo and a first Paradev setup, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
+
+- The step stays through other actions and screens, and when the popover hides. It goes when you click **Done**, when the sandbox is deleted, and when you sign out or the account changes. InstaADE does not keep it when it quits.
+- After **Done**, **Open in Orca** and **Open in Paseo** on that sandbox show the step no more until InstaADE quits. **Install** and **Reconnect** show it again. Paradev's step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up.
+- **Open** in the tray menu shows the popover when it leaves a step.
+- The copy buttons copy text that holds no token. Paradev's SSH address holds one, so its step has no copy button: **Install Paradev** copies the address again.
+
 ## SSH tokens
 
 InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each token lasts 30 days. InstaADE uses the stored one while it has more than a day left, else it makes a new one.
@@ -53,7 +62,7 @@ cmux has no idle probe yet, so the sandbox sleeps by its terminals and CPU.
 
 ## Orca
 
-Orca connects over SSH by itself and installs its own server on the sandbox under `~/.orca-remote`, so no versions must match. InstaADE adds only an [activity probe](#orcas-activity-probe) there. Orca has no link that adds a host, but it imports the hosts in `~/.ssh/config`. So **Install Orca** and **Open in Orca** wake the sandbox, write it as a host to `~/.ssh/instabox/config` and start Orca. Then open **Settings**, then **SSH Hosts** in Orca, connect the host and open `/data/home`. Orca reads `~/.ssh/config` when it starts, and else only when you click **Sync ~/.ssh/config** there (**Import** in older versions of Orca). So when Orca was already running, click **Sync ~/.ssh/config** first. A host you once removed in Orca does not come back with Sync: open the **...** menu next to **Add host** and choose **Restore removed hosts**.
+Orca connects over SSH by itself and installs its own server on the sandbox under `~/.orca-remote`, so no versions must match. InstaADE adds only an [activity probe](#orcas-activity-probe) there. Orca has no link that adds a host, but it imports the hosts in `~/.ssh/config`. So **Install Orca** and **Open in Orca** wake the sandbox, write it as a host to `~/.ssh/instabox/config` and start Orca. The sandbox then shows its [next step](#next-steps): open **Settings**, then **SSH Hosts** in Orca, connect the host and open `/data/home`. **Copy** in the step copies the host's alias. Orca reads `~/.ssh/config` when it starts, and else only when you click **Sync ~/.ssh/config** there (**Import** in older versions of Orca). So when Orca was already running, click **Sync ~/.ssh/config** first. A host you once removed in Orca does not come back with Sync: open the **...** menu next to **Add host** and choose **Restore removed hosts**.
 
 ```
 # instabox-sandbox <sandbox id>
@@ -91,9 +100,9 @@ That server, `orcad`, is what Orca 1.4.225 and later run on an SSH host. Orca 1.
 
 Paradev (formerly Superset) runs a sandbox as one of its hosts, and sets the host up by itself over SSH: it installs its CLI and a `superset-host` user service on the sandbox, which then connects out to Paradev's relay. Paradev has no link that adds a host without you, so InstaADE hands the setup to Paradev, and adds only an idle probe once the host runs:
 
-1. **Install Paradev** wakes the sandbox, copies its SSH address, `ssh://<SSH token>@<gateway>:<port>`, and opens Paradev's host settings. A minute later InstaADE clears the address from the clipboard, unless you copied something else since. When InstaADE quits before then, it clears the address on the way out by the same rule.
+1. **Install Paradev** wakes the sandbox, copies its SSH address, `ssh://<SSH token>@<gateway>:<port>`, and opens Paradev's host settings. A minute later InstaADE clears the address from the clipboard, unless you copied something else since. When InstaADE quits before then, it clears the address on the way out by the same rule. The sandbox shows steps 2 and 3 as its [next step](#next-steps). Click **Install Paradev** again to copy the address again.
 2. In Paradev, click **Set up a host over SSH** and paste the address.
-3. Click **Install Paradev** again. InstaADE checks with one command on the sandbox that `superset-host` is active. Only then does the sandbox get the idle probe and `paradev` in its mark, and a new workspace on it opens in Paradev.
+3. Click **Install Paradev** again. InstaADE checks with one command on the sandbox that `superset-host` is active. Only then does the sandbox get the idle probe and `paradev` in its mark, a new workspace on it opens in Paradev, and its next step goes.
 
 **Open in Paradev** wakes the sandbox, since Paradev does not wake a sleeping one, reads its machine id, and opens `superset://new-workspace?host=<host id>`, with the host id Paradev derives from that machine id. **Reconnect** checks the host again.
 
@@ -120,13 +129,13 @@ Paseo runs a daemon on every machine it works on, and its desktop app connects t
 1. **Install Paseo** wakes the sandbox. When the sandbox has no `paseo`, InstaADE installs the Paseo CLI at your app's version, with `npm install -g @getpaseo/cli@<version>`. The standard sandbox has Node.js and npm, and its global npm folder needs no sudo.
 2. It runs the daemon as the `paseo-instabox` service. The service runs `paseo daemon run` in a login shell, so the daemon finds Claude Code, Codex and the other agent CLIs on your PATH. The daemon listens on `127.0.0.1:6767` only, starts at boot and restarts when it fails. Once it answers, the sandbox gets `paseo` in its mark.
 3. InstaADE writes the sandbox as a host in `~/.ssh/instabox/config`, the same host as for [Orca](#orca), with the same `Include` line, token renewal and cleanup. Then it copies `ssh://instabox-<name>` and starts Paseo. The address holds no token: ssh reads the login from the host.
-4. In Paseo, open **Settings**, click **Switch host**, then **Add host** and **Remote SSH**. Paste the address as the **SSH host** and click **Connect**. Paseo keeps the host. The first time Paseo starts, it shows its setup (**Welcome to Paseo**) before its window: finish it or click **Skip setup**.
+4. In Paseo, open **Settings**, click **Switch host**, then **Add host** and **Remote SSH**. Paste the address as the **SSH host** and click **Connect**. Paseo keeps the host. The sandbox shows this as its [next step](#next-steps), whose **Copy** copies the address. The first time Paseo starts, it shows its setup (**Welcome to Paseo**) before its window, with its own **Skip setup**, so the next step does not mention it.
 
 **Open in Paseo** wakes the sandbox, writes the host, copies the address and starts Paseo. On the sandbox it only brings the probe up to date, in the background. **Reconnect** runs the setup again, which starts a stopped daemon and brings the probe up to date.
 
 InstaADE never updates or restarts a Paseo the sandbox already has: the daemon may be running agents, and Paseo's app and daemon work across versions. To update it, run `npm install -g @getpaseo/cli` on the sandbox, then `sudo systemctl restart paseo-instabox`.
 
-On Windows, InstaADE does not copy the address yet. Type it from the message InstaADE shows.
+On Windows, InstaADE does not copy the address when it starts Paseo. Click **Copy** in the sandbox's next step.
 
 Paseo reads the host, which holds an SSH token, so InstaADE starts only the real Paseo app:
 

@@ -155,6 +155,20 @@
     "oldAddress": "https://3774-e.instabox.sh",
     "newAddress": "http://localhost:37800"
   },
+  "nextSteps": [
+    {
+      "sandboxId": "a",
+      "ade": "paseo",
+      "alias": "instabox-name-a",
+      "address": "ssh://instabox-name-a"
+    },
+    {
+      "sandboxId": "f",
+      "ade": "paradev",
+      "alias": null,
+      "address": null
+    }
+  ],
   "progress": {
     "kind": "create",
     "step": "installing",

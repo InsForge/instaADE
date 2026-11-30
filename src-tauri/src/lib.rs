@@ -248,6 +248,7 @@ pub fn run() {
             commands::pair_again,
             commands::copy_t3_switch_url,
             commands::close_t3_switch,
+            commands::dismiss_next_step,
             commands::pause,
             commands::resume,
             commands::delete,

@@ -112,6 +112,20 @@ export interface T3SwitchView {
   newAddress: string;
 }
 
+/**
+ * What the user does next in an ADE's app for one sandbox, until they click Done or the back
+ * end takes it off, such as once Paradev's host runs (Rust: `app::NextStepView`). Facts only:
+ * `NextSteps.tsx` words them.
+ */
+export interface NextStepView {
+  sandboxId: string;
+  ade: AdeId;
+  /** The alias of the sandbox's SSH host (Orca, Paseo). null for Paradev. */
+  alias: string | null;
+  /** What the user adds the host by in the app (Paseo's ssh://<alias>). It holds no token. */
+  address: string | null;
+}
+
 /** step: connecting | creating | waking | installing | pairing | done */
 export interface ProgressView {
   /** create: a new sandbox. connect: one that exists. */
@@ -163,6 +177,8 @@ export interface AppState {
   oldApp: OldAppView | null;
   /** The guide that moves a sandbox to the local T3 proxy, while it shows. */
   t3Switch: T3SwitchView | null;
+  /** The next steps that wait for the user, at most one for each sandbox and ADE. */
+  nextSteps: NextStepView[];
   error: ErrorView | null;
   startAtLogin: boolean;
   update: UpdateView | null;
