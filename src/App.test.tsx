@@ -140,7 +140,7 @@ test("fixture and sample have the same nested keys", () => {
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },
-    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "", seen: null }],
+    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "", seen: null, kind: null }],
     github: [{ sandboxId: "", status: "signedIn", login: "", code: null, url: null, copied: false, commitsAs: { name: "", email: "" }, later: false }],
     error: { kind: "other", message: "" },
     update: { current: "", enabled: true, step: "idle", version: null, percent: null, error: null },
@@ -1280,6 +1280,7 @@ const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "parade
   alias: ade === "paradev" ? null : `instabox-${name}`,
   address: ade === "paseo" ? `ssh://instabox-${name}` : null,
   seen: null,
+  kind: null,
 });
 /** Answers a command the way the back end does when it leaves next steps: in the state. */
 const leaves =
@@ -1485,7 +1486,7 @@ test("a new sandbox in Paradev mode says Paradev finishes the setup", async () =
   picked("paradev");
   show({ ades: [t3Ade, paradevAde], tier: "pro" }, [{}], { create_sandbox: createsDev2("paradev") });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
-  expect(screen.getByText("Sets the new sandbox up as a host with Paradev's CLI, then opens it in Paradev. Without a signed-in CLI, you set it up in Paradev.")).toBeTruthy();
+  expect(screen.getByText("Sets the new sandbox up as a host with Paradev's CLI, then opens a session on it. Without a signed-in CLI, you set it up in Paradev.")).toBeTruthy();
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "paradev" }));

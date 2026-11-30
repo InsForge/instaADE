@@ -25,7 +25,7 @@ function setupText(state: AppState, mode: Mode): string | null {
     return `Installs T3${state.t3 ? ` ${state.t3}` : ""}, the same version as T3 Code on ${thisComputer()}. Then the sandbox opens in T3 Code.`;
   }
   const name = adeName(state, mode);
-  if (mode === "paradev") return `Sets the new sandbox up as a host with ${name}'s CLI, then opens it in ${name}. Without a signed-in CLI, you set it up in ${name}.`;
+  if (mode === "paradev") return `Sets the new sandbox up as a host with ${name}'s CLI, then opens a session on it. Without a signed-in CLI, you set it up in ${name}.`;
   if (mode === "paseo") return `Installs the ${name} daemon on the sandbox and opens ${name}, where you add the sandbox once.`;
   if (mode === "herdr") return `Installs ${name} on the sandbox. Then it opens in a terminal on ${thisComputer()}.`;
   return `Sets the sandbox up for ${name}. Then it opens in ${name}.`;

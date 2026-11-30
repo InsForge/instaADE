@@ -161,14 +161,16 @@
       "ade": "paseo",
       "alias": "instabox-name-a",
       "address": "ssh://instabox-name-a",
-      "seen": null
+      "seen": null,
+      "kind": null
     },
     {
       "sandboxId": "f",
       "ade": "paradev",
       "alias": null,
       "address": null,
-      "seen": null
+      "seen": null,
+      "kind": null
     }
   ],
   "github": [

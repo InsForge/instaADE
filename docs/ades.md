@@ -124,7 +124,7 @@ That server, `orcad`, is what Orca 1.4.225 and later run on an SSH host. Orca 1.
 
 Paradev (formerly Superset) runs a sandbox as one of its hosts, and sets the host up by itself over SSH: its CLI installs itself and a `superset-host` user service on the sandbox, which then connects out to Paradev's relay. InstaADE has Paradev's own CLI do this when the CLI is signed in. Else it hands the setup to you in Paradev. Either way InstaADE adds only an idle probe, once the host runs.
 
-**Install Paradev**, a new sandbox in Paradev mode, and **Reconnect** wake the sandbox and check with one command on it that `superset-host` is active. When it is, the sandbox gets the idle probe and `paradev` in its mark, and a new workspace on it opens in Paradev. When it is not, Paradev's CLI sets the host up.
+**Install Paradev**, a new sandbox in Paradev mode, and **Reconnect** wake the sandbox and check with one command on it that `superset-host` is active. When it is, the sandbox gets the idle probe and `paradev` in its mark, and it opens in Paradev, in [its session](#the-sandboxs-session) when the CLI can. When it is not, Paradev's CLI sets the host up.
 
 ### Paradev's CLI sets the host up
 
@@ -133,7 +133,7 @@ InstaADE runs the CLI in the Paradev app it checked, `Contents/Resources/resourc
 1. `superset hosts add --help` must succeed, so the CLI has the command (Paradev 2.0.12 has it). `superset auth whoami --json` must succeed, so the CLI is signed in. Both only read.
 2. InstaADE logs in to the sandbox once with `/usr/bin/ssh` and the [ordinary token](#ssh-tokens), and runs `true`. The first time, ssh adds the gateway's host key to `~/.ssh/known_hosts` without asking, as for **Open in Terminal**. The CLI's own login has no terminal to ask about a new key.
 3. `superset hosts add ssh://<SSH token>@<gateway>:<port> --yes --name <sandbox name>` installs the CLI on the sandbox, signs it in to the CLI's organization with an API key named for the host, starts `superset-host`, and waits until the host is online. The progress says **Installing Paradev**. InstaADE stops the CLI after 5 minutes.
-4. InstaADE checks `superset-host` again with the same command. When it is active, the sandbox gets the probe and `paradev` in its mark, and Paradev opens on the host's own page, `superset://settings/hosts/<host id>`. That page shows the host's name and whether it is online, and it is where Paradev's own **Set up a host over SSH** goes when it is done. No next step shows.
+4. InstaADE checks `superset-host` again with the same command. When it is active, the sandbox gets the probe and `paradev` in its mark, and [its session](#the-sandboxs-session) opens.
 
 When the CLI is missing, has no `hosts add`, or is not signed in, InstaADE says nothing and you set the host up in Paradev, below. When the CLI fails or runs past 5 minutes, or the host still does not run after it, you get the same steps, and the error line says why. The reason never holds the address or the token.
 
@@ -145,11 +145,26 @@ When the CLI does not set the host up:
 
 1. **Install Paradev** copies the sandbox's SSH address, `ssh://<SSH token>@<gateway>:<port>`, and opens Paradev's host settings. A minute later InstaADE clears the address from the clipboard, unless you copied something else since. When InstaADE quits before then, it clears the address on the way out by the same rule. The sandbox shows steps 2 and 3 as its [next step](#next-steps). Click **Install Paradev** again to copy the address again.
 2. In Paradev, click **Set up a host over SSH** and paste the address.
-3. Click **Install Paradev** again. InstaADE checks with one command on the sandbox that `superset-host` is active. Only then does the sandbox get the idle probe and `paradev` in its mark, a new workspace on it opens in Paradev, and its next step goes.
+3. Click **Install Paradev** again. InstaADE checks with one command on the sandbox that `superset-host` is active. Only then does the sandbox get the idle probe and `paradev` in its mark, it opens in Paradev, and its next step goes.
 
 ### Open in Paradev
 
-**Open in Paradev** wakes the sandbox, since Paradev does not wake a sleeping one, reads its machine id, and opens `superset://new-workspace?host=<host id>`, with the host id Paradev derives from that machine id. **Reconnect** checks the host again.
+**Open in Paradev** wakes the sandbox, since Paradev does not wake a sleeping one, reads its machine id, and opens the sandbox's session. The host id is the one Paradev derives from that machine id. **Reconnect** checks the host again.
+
+### The sandbox's session
+
+A new host has no project, and Paradev's new-workspace page asks for one before you can send anything. A session needs none: it is a folder Paradev makes on the host, with its own git repo. So each time the host runs and InstaADE opens Paradev, it uses the CLI as above (signed in, in a bare environment):
+
+1. `superset workspaces list --host <host id> --json` lists the host's workspaces. It only reads, and is asked again for up to 30 seconds while a host that just woke reconnects. The sandbox's session is the newest one named after the sandbox.
+2. Without one, `superset workspaces create --host <host id> --session --name <sandbox name> --json` makes it.
+3. InstaADE opens the link the CLI gives, `superset://v2-workspace/<id>`, in the checked Paradev app by its path. `superset workspaces open` would hand it to whichever app macOS picks for `superset://`.
+
+The sandbox then shows **Bring your repo to Paradev**: **Sign in to GitHub** on this sandbox (left out once [GitHub](#github-sign-in) is signed in there), then **Add project** → **Clone from URL** in Paradev. After **Done**, **Open in Paradev** shows it no more until InstaADE quits. **Install** and **Reconnect** show it again.
+
+- Making a session commits once, so it fails when git on the sandbox has no name or email. InstaADE then opens `superset://new-workspace?host=<host id>`, and the step says to sign in to GitHub, which sets them, and to click **Open in Paradev** again.
+- Any other failure opens that page too, and the error line says why.
+- When the CLI is missing or not signed in, that page opens, as before.
+- `superset://new-workspace?host=<id>&session=true` does not pick **No project**: Paradev passes a link's search values as text, and the page checks for `true`.
 
 The address holds an SSH token, so InstaADE copies it, gives it to Paradev's CLI, and opens Paradev's links only for the real Paradev app in `/Applications` or `~/Applications`, named `Paradev.app` or, before the rename, `Superset.app`. Its bundle identifier must be `com.superset.desktop` (the Canary build is not supported), and `codesign` must find it signed with Paradev's Developer ID (team `2HVBK29S3C`). InstaADE checks this when it looks for Paradev, again before it wakes, creates or marks a sandbox for Paradev, again right before it makes or loads the token or opens a link, and again after the CLI ran. The CLI runs only from the app that passed the check, whose signature covers the CLI's file. The address goes to the CLI on its command line, as the token does for **Open in Terminal**. Of what the CLI prints, the log and the error line get only the reason of a failure, without the address or the token. It never opens a `superset://` link in another handler. A Mac can have both `Paradev.app` and `Superset.app`, with the same identifier. InstaADE then uses the newest, and opens the links in it by its path, never in the copy macOS would pick.
 

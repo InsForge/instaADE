@@ -2780,6 +2780,7 @@ impl Core {
                 let shown = connect || !done;
                 if shown {
                     self.show_next_step(account, step(StepKind::AddRepo), connect)?;
+                    self.check_github_for_step(id, account, connect);
                 }
                 let opened = self.open_with(account, &link, Some(app));
                 if opened.is_err() && shown {
@@ -2793,6 +2794,7 @@ impl Core {
                     ade.name()
                 ));
                 self.show_next_step(account, step(StepKind::GitIdentity), connect)?;
+                self.check_github_for_step(id, account, connect);
                 let opened = self.open_with(account, &host.link, Some(app));
                 if opened.is_err() {
                     self.drop_next_step(account, id, ade);
@@ -2817,6 +2819,21 @@ impl Core {
                     ade.name()
                 )))
             }
+        }
+    }
+
+    /// After a plain Open showed a host ADE's step that names the GitHub sign-in: checks GitHub
+    /// on sandbox `id` in the background, so the step and the sign-in block under it show what
+    /// is true. Not when the app knows GitHub is signed in there. A connect checks it anyway,
+    /// at its end (`check_github_after_flow`).
+    fn check_github_for_step(self: &Arc<Self>, id: &str, account: u64, connect: bool) {
+        let signed_in = self
+            .read_in(account, |i| {
+                matches!(i.data.github.get(id), Some(Github::SignedIn { .. }))
+            })
+            .unwrap_or(true);
+        if !connect && !signed_in {
+            self.check_github_in_background(id, account, false);
         }
     }
 
@@ -3656,12 +3673,17 @@ impl Core {
     /// After a connect or create of sandbox `id`: checks GitHub there in the background, once.
     /// Only in the app (`set_settings`).
     fn check_github_after_flow(self: &Arc<Self>, id: &str, account: u64) {
+        self.check_github_in_background(id, account, true);
+    }
+
+    /// `check_github` in the background, once. Only in the app (`set_settings`).
+    fn check_github_in_background(self: &Arc<Self>, id: &str, account: u64, hold: bool) {
         if self.settings.get().is_none() {
             return;
         }
         let Ok(client) = self.client() else { return };
         let (core, id) = (self.clone(), id.to_string());
-        tokio::spawn(async move { core.check_github(&client, &id, account, true).await });
+        tokio::spawn(async move { core.check_github(&client, &id, account, hold).await });
     }
 
     /// `github_status` for a flow of `account`. `hold`: the check ends a connect or create,
@@ -7694,6 +7716,57 @@ mod tests {
         assert!(core.logs.lock().unwrap().iter().any(
             |l| l == "Paradev: Paradev's CLI is not signed in, so its new-workspace page opens"
         ));
+    }
+
+    /// The GitHub checks that ran on sandbox `m1`.
+    async fn gh_checks(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains("gh auth status"))
+            .count()
+    }
+
+    /// A plain Open that shows a Paradev step which names the GitHub sign-in checks GitHub
+    /// once, so the UI knows whether to name it. Not again once it knows gh is signed in, and
+    /// not for an Open without a step.
+    #[tokio::test]
+    async fn a_paradev_step_on_open_checks_github_until_it_is_known_signed_in() {
+        let (server, base) = paradev_marked().await;
+        let (sessions, _) = paradev_sessions(ready(false));
+        let p = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        p.core
+            .set_settings(Arc::new(crate::settings::MemorySettings::default()));
+        p.core.refresh(false).await;
+        assert_eq!(p.core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        // The stand-in sandbox answers the check with exit 0: gh is signed in.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !p
+            .core
+            .state()
+            .github
+            .iter()
+            .any(|g| g.sandbox_id == "m1" && g.status == GithubStatus::SignedIn)
+        {
+            assert!(Instant::now() < until, "no GitHub check");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gh_checks(&server).await, 1);
+        assert_eq!(p.core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(gh_checks(&server).await, 1, "known signed in");
+        // Without a session there is no step, and no check.
+        let (server, base) = paradev_marked().await;
+        let (sessions, _) = paradev_sessions(HostSession::NotTried("not signed in"));
+        let p = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        p.core
+            .set_settings(Arc::new(crate::settings::MemorySettings::default()));
+        p.core.refresh(false).await;
+        assert_eq!(p.core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(gh_checks(&server).await, 0);
     }
 
     #[tokio::test]

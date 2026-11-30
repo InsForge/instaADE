@@ -226,7 +226,7 @@ test("github: the steps show in every mode, after the ADE's next step", async ()
     localStorage.setItem(modeKey("alex"), mode);
     const state = show([signedOut]);
     await screen.findByText("dev-1");
-    act(() => emit({ ...state, nextSteps: [{ sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1", seen: null }] }));
+    act(() => emit({ ...state, nextSteps: [{ sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1", seen: null, kind: null }] }));
     const row = within(rowOf("dev-1"));
     const regions = row.getAllByRole("region").map((r) => r.getAttribute("aria-label"));
     expect(regions, mode).toEqual(["Add instabox-dev-1 in Paseo", "Sign in to GitHub on dev-1"]);

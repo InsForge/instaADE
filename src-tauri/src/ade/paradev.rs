@@ -1,10 +1,10 @@
 //! Paradev (formerly Superset), a macOS app for coding agents. It runs a sandbox as one of its
 //! hosts. A host is set up once over SSH: Paradev's CLI installs itself and a `superset-host`
-//! user service on the sandbox, which then connects out to Paradev's relay. After that a link
-//! opens a new workspace on the host by its host id. The CLI in the app bundle does this with
-//! `hosts add` when it is signed in (`add_host`). Else InstaADE copies the SSH address and
-//! opens the app's host settings, and the user finishes there. Once the host runs, InstaADE's
-//! host check installs an idle probe next to it.
+//! user service on the sandbox, which then connects out to Paradev's relay. The CLI in the app
+//! bundle does this with `hosts add` when it is signed in (`add_host`). Else InstaADE copies
+//! the SSH address and opens the app's host settings, and the user finishes there. Once the
+//! host runs, InstaADE's host check installs an idle probe next to it, and the sandbox opens in
+//! its own session on the host (`open_session`), else in a new workspace by the host id.
 //! On this computer: find the real Paradev app (its identifier and its signature, not only its
 //! name), the newest when there are several, and read its version from its bundle.
 
