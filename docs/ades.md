@@ -8,6 +8,18 @@ Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which t
 
 After Claude Code signs in on a sandbox, and in the background at each Open in cmux, Orca, Paradev or Herdr while it is signed in, InstaADE sets `hasCompletedOnboarding` in `~/.claude.json` there, so `claude` in a terminal does not ask to log in again.
 
+## Next steps
+
+For Orca, Paseo and a first Paradev setup, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
+
+- The step stays through other actions and screens, and when the popover hides. It goes when you click **Done**, when the sandbox is deleted, and when you sign out or the account changes. InstaADE does not keep it when it quits.
+- While a new step of **Install**, **Reconnect** or a new sandbox waits, the popover stays open when the ADE takes the focus, on top of the ADE's window, so you can read the steps while you follow them. When you went on working in another window and the popover hid before the step came, the step shows it again, on top, without taking the focus from what you type in. A step that comes while the popover is on a screen without it, such as Settings, or for a sandbox of another workspace than the one shown, does neither, and a hold ends for good once its sandbox leaves the list.
+- **Escape** or the InstaADE icon hides the popover, and the step stays on the sandbox. While another app has the focus, click into the popover first, then press Escape. **Done**, or going to a screen without the step, such as Settings, lets the popover hide on blur again. **Open** never shows the popover or keeps it open.
+- After **Done**, **Open in Orca** and **Open in Paseo** on that sandbox show the step no more until InstaADE quits. **Install** and **Reconnect** show it again. Paradev's step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up.
+- **Open** in the tray menu shows the popover when it leaves a step.
+- For Orca on macOS, InstaADE follows you through the steps: see [Following the steps in Orca](#following-the-steps-in-orca). Paseo and Paradev cannot be asked: Paseo's step waits for **Done**, and Paradev's goes once its host runs.
+- The copy buttons copy text that holds no token. Paradev's SSH address holds one, so its step has no copy button: **Install Paradev** copies the address again.
+
 ## SSH tokens
 
 InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each token lasts 30 days. InstaADE uses the stored one while it has more than a day left, else it makes a new one.
@@ -16,6 +28,17 @@ InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each to
 - The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Paradev's SSH address and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
 
 The SSH host that Orca and Paseo use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
+
+## GitHub sign-in
+
+So that git on a sandbox can clone and push your private repos, InstaADE signs GitHub's CLI (`gh`) in there, once for each sandbox, in every mode.
+
+- InstaADE runs `gh auth status --hostname github.com` on a running sandbox once when its details open, and once when **Install**, **Reconnect** or a new sandbox ends. It never asks on a timer. A sandbox without `gh` gets no offer, and its details say "GitHub CLI is not installed".
+- When `gh` is signed out, the sandbox shows **Sign in to GitHub** under its row and at the top of its details, after its ADE's next step. After **Install**, **Reconnect** or a new sandbox, it holds the popover open as a [next step](#next-steps) does.
+- **Later** hides it on that sandbox for good, also after a restart. InstaADE keeps this in `settings.json` in its config folder, for each instabox user, so another user of this computer still gets the offer. It drops the entry once the sandbox is gone. The **GitHub** row in the details always offers **Sign in**.
+- **Sign in to GitHub** wakes the sandbox and runs `gh auth login --hostname github.com --git-protocol https --web` there, with no terminal and no browser on the sandbox. InstaADE copies the one-time code to your clipboard and opens `https://github.com/login/device` in your browser. Paste the code and click **Authorize**. **Open page again** opens the page again, and **Cancel** stops `gh`. It stops only the login InstaADE started (its process group), never a `gh auth login` you run on the sandbox yourself. The login keeps its files in `/tmp/instaade-gh.` and ten random letters and digits, and InstaADE removes only a folder of exactly that name that is yours and not a link. The code lasts 15 minutes. On Windows, InstaADE does not copy the code: click **Copy** in the block.
+- Once `gh` is signed in, InstaADE runs `gh auth setup-git --hostname github.com`, so git uses `gh` for github.com. When `git config --global user.name` or `user.email` is empty, it sets your GitHub name (or your login) and your no-reply address, `<id>+<login>@users.noreply.github.com`. A value you set stays. The block turns green, with the account and who commits are by, until you click **Done**.
+- The token stays on the sandbox, in `gh`'s own config. InstaADE never reads, logs, stores or sends it.
 
 ## T3 Code
 
@@ -55,7 +78,7 @@ cmux has no idle probe yet, so the sandbox sleeps by its terminals and CPU.
 
 ## Orca
 
-Orca connects over SSH by itself and installs its own server on the sandbox under `~/.orca-remote`, so no versions must match. InstaADE adds only an [activity probe](#orcas-activity-probe) there. Orca has no link that adds a host, but it imports the hosts in `~/.ssh/config`. So **Install Orca** and **Open in Orca** wake the sandbox, write it as a host to `~/.ssh/instabox/config` and start Orca. Then open **Settings**, then **SSH Hosts** in Orca, connect the host and open `/data/home`. Orca imports the hosts when it starts, and else only when you click **Import** there. So when Orca was already running, click **Import** first.
+Orca connects over SSH by itself and installs its own server on the sandbox under `~/.orca-remote`, so no versions must match. InstaADE adds only an [activity probe](#orcas-activity-probe) there. Orca has no link that adds a host, but it imports the hosts in `~/.ssh/config`. So **Install Orca** and **Open in Orca** wake the sandbox, write it as a host to `~/.ssh/instabox/config` and start Orca. The sandbox then shows its [next step](#next-steps): open **Settings**, then **SSH Hosts** in Orca, connect the host and open `/data/home`. **Copy** in the step copies the host's alias. Orca reads `~/.ssh/config` when it starts, and else only when you click **Sync ~/.ssh/config** there (**Import** in older versions of Orca). So when Orca was already running, click **Sync ~/.ssh/config** first. A host you once removed in Orca does not come back with Sync: open the **...** menu next to **Add host** and choose **Restore removed hosts**.
 
 ```
 # instabox-sandbox <sandbox id>
@@ -76,6 +99,16 @@ Host instabox-dev-1
 - On macOS, InstaADE starts only the real Orca app in `/Applications` or `~/Applications`. Its bundle identifier must be `com.stablyai.orca`, and `codesign` must find it signed with the Developer ID of team `6CX3WHS9HZ`. InstaADE checks this when it looks for Orca, again before it wakes, creates or marks a sandbox for Orca, and again after the wake, right before it makes or loads the token.
 - On Windows, InstaADE starts `Orca.exe` where the installer puts it (`%LOCALAPPDATA%\Programs\Orca` or `%ProgramFiles%\Orca`). It starts it only when the file's version resource names the product Orca and holds a version, read from the file each time. There is no signature check on Windows yet.
 
+### Following the steps in Orca
+
+While Orca's next step shows, InstaADE asks Orca what it knows of the host: `orca host list --json`, with the CLI inside the Orca app (`Orca.app/Contents/Resources/bin/orca`), in a bare environment. The call only reads, stays on your computer and never reaches the sandbox, so it does not keep the sandbox awake. **Install** and **Open** never wait for it.
+
+- Each watch first checks the Orca app again, as before a token, and asks only the app that passed. It asks every 3 seconds while the popover shows, and not while it is hidden, since nobody sees the ticks then. When the same step shows again, such as after **Open in Orca**, its ticks stay until Orca answers.
+- A pulsing dot marks the step you are on. Once Orca lists the host, steps 1 and 2 get a tick. Once Orca has an SSH connection to it, step 3 gets one, and InstaADE asks no more. That connection is all Orca's answer says: Orca then sets up or starts its own server on the sandbox, so step 4 waits until Orca's window shows the host as connected. The button stays **Done**.
+- InstaADE decides by what the call does, never by Orca's version. When the app has no CLI, the call fails or takes more than 5 seconds, Orca does not know the command, or the host's own row has no `connected`, true or false, the step shows plain numbered steps and InstaADE asks no more. Rows of other hosts do not count. An Orca that does not answer yet, because it starts or you quit it, is asked again for a minute. On Windows, InstaADE does not ask Orca yet.
+- A watch ends after 10 minutes of the popover showing, and when the step goes or the account changes. Each time the step shows again, a new watch follows it, so a step that turned plain is followed again: **Open in Orca** shows it again until you click **Done**, and **Reconnect** always does.
+- Orca's CLI cannot add or connect an SSH host, or add a project on one: Orca's app owns its SSH connections. So InstaADE cannot do these steps for you.
+
 ### Orca's activity probe
 
 **Install Orca** and **Reconnect** add an activity probe in `/usr/local/lib/instabox/activity.d/orca`, so the sandbox does not sleep while an Orca agent works. Orca's server on the sandbox keeps running its agents after you quit Orca. An agent in a chat runs with no terminal, so without the probe the sandbox could pause under it. The probe asks Orca's server with Orca's own command, `orca agent list --json`, which the server puts in `~/.orca/cli/bin`. The answer takes about 0.2 seconds.
@@ -93,9 +126,9 @@ That server, `orcad`, is what Orca 1.4.225 and later run on an SSH host. Orca 1.
 
 Paradev (formerly Superset) runs a sandbox as one of its hosts, and sets the host up by itself over SSH: it installs its CLI and a `superset-host` user service on the sandbox, which then connects out to Paradev's relay. Paradev has no link that adds a host without you, so InstaADE hands the setup to Paradev, and adds only an idle probe once the host runs:
 
-1. **Install Paradev** wakes the sandbox, copies its SSH address, `ssh://<SSH token>@<gateway>:<port>`, and opens Paradev's host settings. A minute later InstaADE clears the address from the clipboard, unless you copied something else since. When InstaADE quits before then, it clears the address on the way out by the same rule.
+1. **Install Paradev** wakes the sandbox, copies its SSH address, `ssh://<SSH token>@<gateway>:<port>`, and opens Paradev's host settings. A minute later InstaADE clears the address from the clipboard, unless you copied something else since. When InstaADE quits before then, it clears the address on the way out by the same rule. The sandbox shows steps 2 and 3 as its [next step](#next-steps). Click **Install Paradev** again to copy the address again.
 2. In Paradev, click **Set up a host over SSH** and paste the address.
-3. Click **Install Paradev** again. InstaADE checks with one command on the sandbox that `superset-host` is active. Only then does the sandbox get the idle probe and `paradev` in its mark, and a new workspace on it opens in Paradev.
+3. Click **Install Paradev** again. InstaADE checks with one command on the sandbox that `superset-host` is active. Only then does the sandbox get the idle probe and `paradev` in its mark, a new workspace on it opens in Paradev, and its next step goes.
 
 **Open in Paradev** wakes the sandbox, since Paradev does not wake a sleeping one, reads its machine id, and opens `superset://new-workspace?host=<host id>`, with the host id Paradev derives from that machine id. **Reconnect** checks the host again.
 
@@ -122,13 +155,13 @@ Paseo runs a daemon on every machine it works on, and its desktop app connects t
 1. **Install Paseo** wakes the sandbox. When the sandbox has no `paseo`, InstaADE installs the Paseo CLI at your app's version, with `npm install -g @getpaseo/cli@<version>`. The standard sandbox has Node.js and npm, and its global npm folder needs no sudo.
 2. It runs the daemon as the `paseo-instabox` service. The service runs `paseo daemon run` in a login shell, so the daemon finds Claude Code, Codex and the other agent CLIs on your PATH. The daemon listens on `127.0.0.1:6767` only, starts at boot and restarts when it fails. Once it answers, the sandbox gets `paseo` in its mark.
 3. InstaADE writes the sandbox as a host in `~/.ssh/instabox/config`, the same host as for [Orca](#orca), with the same `Include` line, token renewal and cleanup. Then it copies `ssh://instabox-<name>` and starts Paseo. The address holds no token: ssh reads the login from the host.
-4. In Paseo, open **Settings**, click **Switch host**, then **Add host** and **Remote SSH**. Paste the address as the **SSH host** and click **Connect**. Paseo keeps the host. The first time Paseo starts, it shows its setup (**Welcome to Paseo**) before its window: finish it or click **Skip setup**.
+4. In Paseo, open **Settings**, click **Switch host**, then **Add host** and **Remote SSH**. Paste the address as the **SSH host** and click **Connect**. Paseo keeps the host. The sandbox shows this as its [next step](#next-steps), whose **Copy** copies the address. The first time Paseo starts, it shows its setup (**Welcome to Paseo**) before its window, with its own **Skip setup**, so the next step does not mention it.
 
 **Open in Paseo** wakes the sandbox, writes the host, copies the address and starts Paseo. On the sandbox it only brings the probe up to date, in the background. **Reconnect** runs the setup again, which starts a stopped daemon and brings the probe up to date.
 
 InstaADE never updates or restarts a Paseo the sandbox already has: the daemon may be running agents, and Paseo's app and daemon work across versions. To update it, run `npm install -g @getpaseo/cli` on the sandbox, then `sudo systemctl restart paseo-instabox`.
 
-On Windows, InstaADE does not copy the address yet. Type it from the message InstaADE shows.
+On Windows, InstaADE does not copy the address when it starts Paseo. Click **Copy** in the sandbox's next step.
 
 Paseo reads the host, which holds an SSH token, so InstaADE starts only the real Paseo app:
 

@@ -94,11 +94,16 @@ pub struct Link {
     pub link: fn(&SshLogin<'_>) -> String,
 }
 
-/// An ADE that reaches a sandbox through a host in the user's SSH config (`ssh_config`).
-/// `notice` tells the user what to do in the app, given the host's alias.
+/// An ADE that reaches a sandbox through a host in the user's SSH config (`ssh_config`). The
+/// user then connects or adds the host in the app, as the sandbox's next step says
+/// (`app::NextStepView`, worded in `src/NextSteps.tsx`).
 #[derive(Debug, Clone, Copy)]
 pub struct SshHost {
-    pub notice: fn(&str) -> String,
+    /// Asks the desktop app at the path what it knows of the host with the alias, when the
+    /// app can be asked (Orca's CLI), so InstaADE can follow the user through the next step.
+    /// It blocks for a moment and never touches the sandbox. None: the app cannot be asked
+    /// (Paseo).
+    pub watch: Option<fn(&Path, &str) -> HostSeen>,
     /// The address the user adds the host by in the app, from its alias (Paseo: `ssh://<alias>`).
     /// It holds no token, and the app copies it. None: the desktop app imports the host itself
     /// (Orca).
@@ -109,9 +114,26 @@ pub struct SshHost {
     pub setup: Option<fn(&str) -> String>,
 }
 
+/// What an ADE's desktop app says about a host InstaADE wrote (`SshHost::watch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostSeen {
+    /// The app cannot be asked: no CLI here, it does not know the command, fails it, takes too
+    /// long, or answers in a form InstaADE does not know.
+    CannotSay,
+    /// The app does not answer yet: it does not run, or it still starts.
+    NotRunning,
+    /// The app runs and does not list the host.
+    NotListed,
+    /// The app lists the host and has no SSH connection to it.
+    Listed,
+    /// The app has an SSH connection to the host. It may still set up its own server there.
+    Connected,
+}
+
 /// An ADE that runs the sandbox as one of its hosts (Paradev). The desktop app sets the host
 /// up over SSH by itself, with the user: the app copies `ssh_address`, opens `setup_link` and
-/// shows `notice`. `script` reads on the sandbox whether the host runs and its machine id,
+/// shows the sandbox's next step. `script` reads on the sandbox whether the host runs and its machine id,
 /// `state` parses that, and once the host runs `link` opens the sandbox from its machine id.
 #[derive(Debug, Clone, Copy)]
 pub struct Host {
@@ -119,7 +141,6 @@ pub struct Host {
     pub state: fn(&str) -> HostState,
     pub setup_link: &'static str,
     pub ssh_address: fn(&SshLogin<'_>) -> String,
-    pub notice: &'static str,
     pub link: fn(&str) -> String,
 }
 
@@ -781,7 +802,8 @@ mod tests {
         let Open::SshHost(h) = o.open() else {
             panic!("Orca opens through an SSH host")
         };
-        assert_eq!((h.notice)("instabox-x"), orca::notice("instabox-x"));
+        // Orca's app can say what it knows of the host.
+        assert!(h.watch.is_some());
         assert_eq!(
             h.setup.map(|s| s("1.4.279")),
             Some(o.setup_script("1.4.279"))
@@ -819,7 +841,6 @@ mod tests {
         };
         assert_eq!(h.script, paradev::HOST_SCRIPT);
         assert_eq!(h.setup_link, "superset://settings/hosts");
-        assert_eq!(h.notice, paradev::NOTICE);
         assert_eq!(p.setup_script("ignored"), paradev::HOST_SCRIPT);
         assert_eq!(p.platforms(), &[Platform::MacOs]);
     }
@@ -860,7 +881,7 @@ mod tests {
         let Open::SshHost(h) = p.open() else {
             panic!("Paseo opens through an SSH host")
         };
-        assert_eq!((h.notice)("instabox-x"), paseo::notice("instabox-x"));
+        assert!(h.watch.is_none(), "Paseo cannot be asked about a host");
         assert_eq!(
             h.address.map(|a| a("instabox-x")).as_deref(),
             Some("ssh://instabox-x")

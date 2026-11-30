@@ -8,11 +8,13 @@ pub mod commands;
 pub mod connected;
 pub mod errors;
 pub mod gate;
+pub mod github;
 pub mod login;
 pub mod mcp;
 pub mod old_app;
 pub mod process;
 pub mod sandbox;
+pub mod settings;
 pub mod ssh;
 pub mod ssh_config;
 pub mod t3proxy;
@@ -29,6 +31,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::app::{AppState, Core, Opener, api_base};
 use crate::connected::FileConnectedStore;
 use crate::mcp::KeyringKeyStore;
+use crate::settings::FileSettings;
 use crate::ssh::KeyringSshStore;
 use crate::ssh_config::SyncedStore;
 use crate::updater::{PluginSource, Updater};
@@ -114,6 +117,14 @@ pub fn run() {
                 emit,
                 dirs::home_dir().unwrap_or_default(),
             ));
+            // Later on the GitHub sign-in of a sandbox lasts across restarts.
+            core.set_settings(Arc::new(FileSettings::new(
+                handle
+                    .path()
+                    .app_config_dir()
+                    .unwrap_or_default()
+                    .join("settings.json"),
+            )));
             let release = !cfg!(debug_assertions);
             // On macOS 13 and later, a LaunchAgent an older build wrote becomes the app's own
             // login item.
@@ -184,6 +195,22 @@ pub fn run() {
                 core.set_t3_proxy(hub.clone(), gate);
                 tauri::async_runtime::spawn(async move { hub.start_saved().await });
             }
+            // A connect's next step shows a hidden popover, without the focus.
+            core.set_show_popover({
+                let h = handle.clone();
+                Arc::new(move || {
+                    let shown = h.clone();
+                    let _ = h.run_on_main_thread(move || tray::reveal_popover(&shown));
+                })
+            });
+            core.set_popover_shown({
+                let h = handle.clone();
+                Arc::new(move || {
+                    h.get_webview_window(tray::MAIN_WINDOW)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false)
+                })
+            });
             app.manage(core.clone());
             let updates = Arc::new(Updater::new(
                 handle.package_info().version.clone(),
@@ -230,6 +257,7 @@ pub fn run() {
             // Closing the popover keeps the app in the menu bar.
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
+                tray::release(window.app_handle());
                 let _ = window.hide();
             }
             WindowEvent::Focused(false) => tray::hide_on_blur(window),
@@ -248,6 +276,9 @@ pub fn run() {
             commands::pair_again,
             commands::copy_t3_switch_url,
             commands::close_t3_switch,
+            commands::dismiss_next_step,
+            commands::hide_popover,
+            commands::set_screen,
             commands::pause,
             commands::resume,
             commands::delete,
@@ -256,6 +287,12 @@ pub fn run() {
             commands::reinstall_t3,
             commands::agent_sign_in,
             commands::agent_status,
+            commands::github_status,
+            commands::github_sign_in,
+            commands::github_cancel,
+            commands::github_open_page,
+            commands::github_done,
+            commands::github_later,
             commands::ssh_command,
             commands::open_ssh,
             commands::add_mcp,

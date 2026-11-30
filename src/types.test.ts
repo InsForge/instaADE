@@ -24,6 +24,8 @@ describe("AppState fixture", () => {
         "progress",
         "oldApp",
         "t3Switch",
+        "nextSteps",
+        "github",
         "error",
         "startAtLogin",
         "update",

@@ -1750,3 +1750,159 @@ ul.group {
 .connected-ade-state .btn {
   min-width: 0;
 }
+
+/* What the user does next in an ADE, under a row and at the top of the details: a warn-card */
+.next-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.next-step {
+  gap: 8px;
+  padding: 10px;
+  font-size: 12px;
+  cursor: default;
+}
+.next-step .warn-head {
+  align-items: center;
+}
+.next-step-title {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.next-step .dialog-steps {
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.next-step p {
+  margin: 0;
+}
+/* A step InstaADE follows: each marker is a tick, the dot of the step the user is on, or a number */
+.next-step .dialog-steps.followed {
+  padding-left: 0;
+  list-style: none;
+}
+.dialog-steps.followed li {
+  display: flex;
+  gap: 4px;
+}
+.dialog-steps.followed li.done,
+.dialog-steps.followed li.later {
+  color: var(--muted);
+}
+.next-step-marker {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 1.45em;
+  color: var(--muted);
+}
+.dialog-steps.followed li.done .next-step-marker {
+  color: var(--green);
+}
+.next-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  animation: next-step-pulse 1.6s ease-in-out infinite;
+}
+@keyframes next-step-pulse {
+  50% {
+    opacity: 0.3;
+    transform: scale(0.75);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .next-step-dot {
+    animation: none;
+  }
+}
+
+/* GitHub sign-in on a sandbox: a next step's card, green once signed in, and a row in the details */
+.warn-card.ok-card {
+  background: rgba(34, 197, 94, 0.08);
+  border-color: rgba(34, 197, 94, 0.3);
+}
+.github-mark {
+  display: block;
+  flex-shrink: 0;
+}
+.github-box {
+  margin: 0;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.github-code {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 10px;
+}
+.github-code-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.github-code-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+.github-code-value {
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+.github-wait {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.github-waiting {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.github-account {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 4px;
+  padding: 8px 10px;
+}
+.github-account dt {
+  color: var(--muted);
+}
+.github-account dd {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.group-row.github-row {
+  min-height: 48px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+.spinner {
+  animation: spinner-turn 0.9s linear infinite;
+}
+@keyframes spinner-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}

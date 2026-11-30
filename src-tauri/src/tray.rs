@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Rect, WebviewWindow, Window};
+use tauri::{AppHandle, LogicalPosition, Manager, Rect, WebviewWindow, Window};
 
 use crate::ade::{Ade, Open};
 use crate::app::{AppState, Core};
@@ -267,18 +267,54 @@ pub fn show_popover(app: &AppHandle, icon: Option<Rect>) {
     let Some(w) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
+    place_popover(app, &w, icon);
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
+/// Shows the popover by the icon when it is hidden, without the focus: a new next step came
+/// while the user works in another window, whose typing must stay there. Showing does not
+/// activate the app on macOS (`set_focus` does); on Windows, the system keeps the foreground
+/// with the app the user works in.
+pub fn reveal_popover(app: &AppHandle) {
+    let Some(w) = app.get_webview_window(MAIN_WINDOW) else {
+        return;
+    };
+    if w.is_visible().unwrap_or(false) {
+        return;
+    }
+    place_popover(app, &w, None);
+    let _ = w.show();
+}
+
+/// Places the popover by the icon at `icon`, else where the icon is, else in a corner.
+fn place_popover(app: &AppHandle, w: &WebviewWindow, icon: Option<Rect>) {
     let icon = icon.or_else(|| {
         app.tray_by_id(TRAY_ID)
             .and_then(|t| t.rect().ok().flatten())
     });
-    let placed = icon.is_some_and(|icon| place(app, &w, icon).unwrap_or(false));
+    let placed = icon.is_some_and(|icon| place(app, w, icon).unwrap_or(false));
     // Windows keeps a new tray icon in the hidden icons flyout, where it has no place. On
     // macOS the icon may not be laid out yet, or a full menu bar may hide it behind the notch.
     if !placed {
-        let _ = place_in_corner(app, &w);
+        let _ = place_in_corner(app, w);
     }
-    let _ = w.show();
-    let _ = w.set_focus();
+}
+
+/// The user hid the popover: a next step holds it no longer (`Core::release_popover`).
+pub fn release(app: &AppHandle) {
+    if let Some(core) = app.try_state::<Arc<Core>>() {
+        core.release_popover();
+    }
+}
+
+/// Hides the popover at the user's word (Escape), also while a next step holds it. The step
+/// stays on its sandbox.
+pub fn hide_popover(app: &AppHandle) {
+    release(app);
+    if let Some(w) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = w.hide();
+    }
 }
 
 fn toggle_popover(app: &AppHandle, icon: Rect) {
@@ -286,7 +322,7 @@ fn toggle_popover(app: &AppHandle, icon: Rect) {
         return;
     };
     if w.is_visible().unwrap_or(false) {
-        let _ = w.hide();
+        hide_popover(app);
         return;
     }
     let last = *app
@@ -299,13 +335,23 @@ fn toggle_popover(app: &AppHandle, icon: Rect) {
     }
 }
 
-/// The popover closes when the user clicks anywhere else.
+/// Whether the window `label` hides when it loses focus: the popover does, unless a next step
+/// holds it (`Core::holds_popover`).
+pub fn hides_on_blur(label: &str, held: bool) -> bool {
+    label == MAIN_WINDOW && !held
+}
+
+/// The popover closes when the user clicks anywhere else, unless a next step holds it: the
+/// ADE's app takes the focus right after its step shows, and the step must stay in sight.
 pub fn hide_on_blur(window: &Window) {
-    if window.label() != MAIN_WINDOW {
+    let app = window.app_handle();
+    let held = app
+        .try_state::<Arc<Core>>()
+        .is_some_and(|core| core.holds_popover());
+    if !hides_on_blur(window.label(), held) {
         return;
     }
     let _ = window.hide();
-    let app = window.app_handle();
     *app.state::<HiddenAt>()
         .0
         .lock()
@@ -344,23 +390,28 @@ fn build_menu(app: &AppHandle, rows: &[TrayRow]) -> tauri::Result<Menu<tauri::Wr
     Ok(menu)
 }
 
-/// The event that hands the popover a notice after a tray action: what to do next in the ADE
-/// (Orca: the host to connect; Paseo: the host to add). The UI shows it as it shows the notice
-/// of its own actions.
-pub const NOTICE_EVENT: &str = "notice";
-
 /// Runs a sandbox action picked in the tray menu: `pause`, `resume` or `open`. A failure shows
-/// in the app's error line, as when the popover runs it. A notice goes to `notify`, which shows
-/// it in the popover; only Open returns one.
-pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, notify: impl FnOnce(String)) {
-    let notice = match verb {
-        "pause" => core.pause(sandbox).await.map(|()| None),
-        "resume" => core.resume(sandbox).await.map(|()| None),
-        "open" => core.open_in_ade(sandbox, None).await,
-        _ => Ok(None),
+/// in the app's error line, as when the popover runs it. An Open that leaves the sandbox with a
+/// next step in the ADE it opened (Orca: the host to connect; Paseo: the host to add) calls
+/// `show`, which shows the popover with it. A step of another ADE on the sandbox is not this
+/// Open's.
+pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, show: impl FnOnce()) {
+    // The ADE the Open picks: it names none, so the sandbox's own.
+    let ade = core.ade_for(sandbox, None).ok();
+    let opened = match verb {
+        "pause" => core.pause(sandbox).await.map(|()| false),
+        "resume" => core.resume(sandbox).await.map(|()| false),
+        "open" => core.open_in_ade(sandbox, None).await.map(|()| true),
+        _ => Ok(false),
     };
-    if let Ok(Some(notice)) = notice {
-        notify(notice);
+    let left = || {
+        core.state()
+            .next_steps
+            .iter()
+            .any(|s| s.sandbox_id == sandbox && Some(s.ade) == ade)
+    };
+    if opened == Ok(true) && left() {
+        show();
     }
 }
 
@@ -397,8 +448,7 @@ pub fn build(app: &AppHandle, core: Arc<Core>) -> tauri::Result<()> {
                         app.clone(),
                     );
                     tauri::async_runtime::spawn(async move {
-                        run_action(&core, &verb, &sandbox, |notice| {
-                            let _ = app.emit(NOTICE_EVENT, notice);
+                        run_action(&core, &verb, &sandbox, || {
                             let shown = app.clone();
                             let _ = app.run_on_main_thread(move || show_popover(&shown, None));
                         })
@@ -461,6 +511,13 @@ mod tests {
             update_pending: false,
             desktop_behind: false,
         }
+    }
+
+    #[test]
+    fn the_popover_hides_on_blur_unless_a_next_step_holds_it() {
+        assert!(hides_on_blur(MAIN_WINDOW, false));
+        assert!(!hides_on_blur(MAIN_WINDOW, true));
+        assert!(!hides_on_blur("other", false));
     }
 
     #[test]

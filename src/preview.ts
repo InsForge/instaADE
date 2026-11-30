@@ -1,5 +1,19 @@
 import fixture from "./fixtures/state.json";
-import type { AdeId, AdeView, AppState, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, GithubView, NextStepView, SandboxView } from "./types";
+
+const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
+const SAMPLE_CODE = "4F2A-91BC";
+const SAMPLE_ACCOUNT = { login: "octocat", commitsAs: { name: "The Octocat", email: "583231+octocat@users.noreply.github.com" } };
+
+/** `?github=signedOut`, `signing` or `signedIn` shows that GitHub step on dev-workspace. */
+function seededGithub(): GithubView[] {
+  const asked = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("github") : null;
+  const sandboxId = fixture.sandboxes[0].id;
+  if (asked === "signedOut") return [{ ...SIGNED_OUT, sandboxId }];
+  if (asked === "signing") return [{ ...SIGNED_OUT, sandboxId, status: "signing", code: SAMPLE_CODE, url: "https://github.com/login/device", copied: true }];
+  if (asked === "signedIn") return [{ ...SIGNED_OUT, sandboxId, status: "signedIn", ...SAMPLE_ACCOUNT }];
+  return [];
+}
 
 // In-memory sample data only. This module never calls the native or cloud APIs.
 let state: AppState = {
@@ -11,6 +25,9 @@ let state: AppState = {
   t3Switch: typeof window !== "undefined" && new URLSearchParams(window.location.search).get("guide") === "t3-switch"
     ? { ...fixture.t3Switch, id: fixture.sandboxes[0].id, name: "dev-workspace" }
     : null,
+  nextSteps: [],
+  // Filled by the fake GitHub check when a sandbox's details open, or by `?github=`.
+  github: seededGithub(),
   error: null,
   // Like a dev build: Settings shows the version and says updates are only for released builds.
   update: { current: fixture.update.current, enabled: false, step: "idle", version: null, percent: null, error: null },
@@ -48,18 +65,66 @@ export function onPreviewState(cb: (s: AppState) => void) {
   return () => { listeners.delete(listener); };
 }
 
+const emitPreview = () => { for (const cb of listeners) cb(structuredClone(state)); };
+
+// ---- a fake GitHub sign-in: a sample code, then a sample account a few seconds later ----
+
+/** How long the fake sign-in waits for "Authorize", and Cancel of each one that waits. */
+const AUTHORIZE_MS = 8000;
+const cancels = new Map<string, () => void>();
+
+function setGithub(id: string, patch: Partial<GithubView>) {
+  const was = state.github.find((g) => g.sandboxId === id);
+  const next: GithubView = { ...SIGNED_OUT, ...was, ...patch, sandboxId: id };
+  state = { ...state, github: [...state.github.filter((g) => g.sandboxId !== id), next] };
+  emitPreview();
+}
+
+async function previewGithubSignIn(id: string) {
+  setGithub(id, { status: "starting" });
+  await new Promise((r) => setTimeout(r, 600));
+  setGithub(id, { status: "signing", code: SAMPLE_CODE, url: "https://github.com/login/device", copied: true });
+  const cancelled = await new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), AUTHORIZE_MS);
+    cancels.set(id, () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+  cancels.delete(id);
+  if (cancelled) return setGithub(id, { status: "signedOut", code: null, url: null });
+  setGithub(id, { status: "signedIn", code: null, url: null, ...SAMPLE_ACCOUNT });
+}
+
 export async function invokePreview(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
-  // What the command resolves to, after the state goes out.
-  let result: unknown;
   const patchSandbox = (patch: Partial<SandboxView>) => {
     state = { ...state, sandboxes: state.sandboxes.map((s) => s.id === args.id ? { ...s, ...patch } : s) };
+  };
+  // The next step of a connect, in place of the one the sandbox had in that ADE.
+  const showStep = (step: NextStepView) => {
+    const others = state.nextSteps.filter((n) => !(n.sandboxId === step.sandboxId && n.ade === step.ade));
+    state = { ...state, nextSteps: [...others, step] };
   };
   switch (command) {
     case "get_state": return structuredClone(state);
     case "agent_status": return false;
+    // GitHub: a running sandbox checked for the first time is signed out.
+    case "github_status": {
+      const id = String(args.id);
+      const running = state.sandboxes.some((s) => s.id === id && s.state === "running");
+      if (running && !state.github.some((g) => g.sandboxId === id)) setGithub(id, {});
+      return undefined;
+    }
+    case "github_sign_in": return previewGithubSignIn(String(args.id));
+    case "github_cancel": cancels.get(String(args.id))?.(); return undefined;
+    // Nothing opens in the preview.
+    case "github_open_page": return undefined;
+    case "github_done": setGithub(String(args.id), { commitsAs: null }); return undefined;
+    case "github_later": setGithub(String(args.id), { later: true }); return undefined;
     case "ssh_command": return "ssh preview@example.invalid";
     case "sign_in": state = { ...state, signedIn: true }; break;
-    case "sign_out": state = { ...state, signedIn: false }; break;
+    // The next steps belong to the account, as in the app.
+    case "sign_out": state = { ...state, signedIn: false, nextSteps: [], github: [] }; break;
     case "switch_org": {
       const org = state.orgs.find((o) => o.id === args.orgId);
       if (org) state = { ...state, orgId: org.id, tier: org.tier };
@@ -73,17 +138,32 @@ export async function invokePreview(command: string, args: Record<string, unknow
       if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
       // Paradev sets the host up itself, so the app hands the setup over and marks nothing yet.
       if (ade === "paradev") {
-        result = "The SSH address is copied. In Paradev, click Set up a host over SSH and paste it.";
+        showStep({ sandboxId: sandbox.id, ade, alias: null, address: null, seen: null });
         break;
       }
       patchSandbox({ ades: [...new Set<AdeId>([...sandbox.ades, ade])],
         ...(ade === "t3" ? { connected: true, t3Version: state.t3 } : {}) });
-      if (ade === "orca") result = `In Orca, open Settings, then SSH Hosts. Click Import if instabox-${sandbox.name} is not listed, then connect it and open /data/home.`;
-      if (ade === "paseo") result = `In Paseo, finish or skip its setup if it shows one. Then add this sandbox once: open Settings, click Switch host, Add host, then Remote SSH, and enter ssh://instabox-${sandbox.name}.`;
+      const alias = `instabox-${sandbox.name}`;
+      if (ade === "orca") showStep({ sandboxId: sandbox.id, ade, alias, address: null, seen: null });
+      if (ade === "paseo") showStep({ sandboxId: sandbox.id, ade, alias, address: `ssh://${alias}`, seen: null });
       break;
     }
     case "reinstall_t3": patchSandbox({ updatePending: false, t3Version: state.t3 }); break;
-    case "delete": state = { ...state, sandboxes: state.sandboxes.filter((s) => s.id !== args.id) }; break;
+    case "delete":
+      state = {
+        ...state,
+        sandboxes: state.sandboxes.filter((s) => s.id !== args.id),
+        nextSteps: state.nextSteps.filter((n) => n.sandboxId !== args.id),
+        github: state.github.filter((g) => g.sandboxId !== args.id),
+      };
+      break;
+    // The preview has no popover to hide.
+    case "hide_popover":
+    case "set_screen":
+      return undefined;
+    case "dismiss_next_step":
+      state = { ...state, nextSteps: state.nextSteps.filter((n) => !(n.sandboxId === args.id && n.ade === args.ade)) };
+      break;
     case "resize": patchSandbox({ size: `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB` }); break;
     case "set_auto_sleep": {
       const choice = state.sleepChoices.find((c) => c.seconds === args.seconds);
@@ -99,6 +179,6 @@ export async function invokePreview(command: string, args: Record<string, unknow
     default:
       throw { kind: "other", message: "This is a browser preview. Use the InstaADE menu bar app for this action." };
   }
-  for (const cb of listeners) cb(structuredClone(state));
-  return result;
+  emitPreview();
+  return undefined;
 }

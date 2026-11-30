@@ -19,9 +19,6 @@ export type McpClient = "claudeCode" | "codex";
 export const getState = () => invoke<AppState>("get_state");
 export const onState = (cb: (s: AppState) => void) =>
   isBrowserPreview ? preview().then((p) => p.onPreviewState(cb)) : listen<AppState>("state", (e) => cb(e.payload));
-/** A notice the back end hands the popover after a tray action, such as which Orca host to connect. */
-export const onNotice = (cb: (notice: string) => void) =>
-  isBrowserPreview ? Promise.resolve(() => {}) : listen<string>("notice", (e) => cb(e.payload));
 
 export const signIn = (provider: "github" | "google") => invoke<void>("sign_in", { provider });
 export const signOut = () => invoke<void>("sign_out");
@@ -34,14 +31,20 @@ export const createSandbox = (a: {
   autoSuspendAfterSeconds?: number;
   /** The ADE to set up; none: a plain sandbox. */
   ade?: AdeId;
-}) => invoke<string | null>("create_sandbox", a);
-/** Sets the ADE up on the sandbox, then opens it. Resolves to what the user does next in the ADE, if anything. */
-export const connectSandbox = (id: string, ade: AdeId) => invoke<string | null>("connect_sandbox", { id, ade });
+}) => invoke<void>("create_sandbox", a);
+/** Sets the ADE up on the sandbox, then opens it. What the user does next in the ADE, if anything, goes in state.nextSteps. */
+export const connectSandbox = (id: string, ade: AdeId) => invoke<void>("connect_sandbox", { id, ade });
 export const dismissProgress = () => invoke<void>("dismiss_progress");
 /** Looks for every ADE's desktop app on this computer again. */
 export const refreshAdes = () => invoke<void>("refresh_t3");
 /** Opens the sandbox in the ADE; a sandbox without it gets it first. */
-export const openInAde = (id: string, ade: AdeId) => invoke<string | null>("open_in_t3", { id, ade });
+export const openInAde = (id: string, ade: AdeId) => invoke<void>("open_in_t3", { id, ade });
+/** Done on the next step in the ADE on the sandbox: it leaves state.nextSteps. */
+export const dismissNextStep = (id: string, ade: AdeId) => invoke<void>("dismiss_next_step", { id, ade });
+/** Hides the popover, also while a new next step holds it open. The steps stay. */
+export const hidePopover = () => invoke<void>("hide_popover");
+/** Tells the back end which next steps the screen shows: all (the list), a sandbox's own (its details), or none. Only those hold the popover. */
+export const setScreen = (list: boolean, sandbox: string | null) => invoke<void>("set_screen", { list, sandbox });
 export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "t3" });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });
@@ -52,6 +55,17 @@ export const setAutoSleep = (id: string, seconds: number) => invoke<void>("set_a
 export const reinstallT3 = (id: string) => invoke<void>("reinstall_t3", { id, ade: "t3" });
 export const agentSignIn = (id: string, agent: Agent) => invoke<void>("agent_sign_in", { id, agent });
 export const agentStatus = (id: string, agent: Agent) => invoke<boolean>("agent_status", { id, agent });
+/** Checks GitHub on the sandbox once, when it runs. The result goes in state.github. */
+export const githubStatus = (id: string) => invoke<void>("github_status", { id });
+/** Signs GitHub's CLI in on the sandbox. Resolves once gh is signed in, or Cancel ended it. */
+export const githubSignIn = (id: string) => invoke<void>("github_sign_in", { id });
+export const githubCancel = (id: string) => invoke<void>("github_cancel", { id });
+/** Opens GitHub's page of the sign-in that waits on the sandbox again. */
+export const githubOpenPage = (id: string) => invoke<void>("github_open_page", { id });
+/** Done on the block that says GitHub signed in on the sandbox. */
+export const githubDone = (id: string) => invoke<void>("github_done", { id });
+/** Later: the block offers the sign-in on the sandbox no more, also after a restart. */
+export const githubLater = (id: string) => invoke<void>("github_later", { id });
 export const sshCommand = (id: string) => invoke<string>("ssh_command", { id });
 export const openSsh = (id: string) => invoke<void>("open_ssh", { id });
 export const addMcp = (client: McpClient) => invoke<void>("add_mcp", { client });
