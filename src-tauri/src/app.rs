@@ -433,8 +433,9 @@ pub struct Data {
     /// The sandboxes whose GitHub sign-in the user put off (Later): read from the settings at
     /// each full refresh, plus those of this run.
     pub github_later: HashSet<String>,
-    /// The sandboxes whose GitHub sign-in offer came with a connect or create and holds the
-    /// popover open, as a next step that came with one does (`steps_holding`).
+    /// The sandboxes whose GitHub block holds the popover open, as a next step that came with a
+    /// connect does (`steps_holding`): a sign-in offer that came with a connect or create, or
+    /// a sign-in the user started, while it waits.
     pub github_holding: HashSet<String>,
 }
 
@@ -922,6 +923,13 @@ impl Inner {
                 .any(|s| s.id == id && s.state == ViewState::Running)
     }
 
+    /// Whether a GitHub sign-in of the app runs on sandbox `id`, which the list shows: from the
+    /// click until it succeeds, fails, times out or is cancelled.
+    fn signs_in_github(&self, id: &str) -> bool {
+        self.data.github.get(id).is_some_and(Github::signing)
+            && self.state.sandboxes.iter().any(|s| s.id == id)
+    }
+
     /// Whether sandbox `id` can show in the list: the list has it, or the account's list does
     /// not know it yet (a sandbox made just now, which the refresh that ends its create lists).
     fn in_view(&self, id: &str) -> bool {
@@ -1105,6 +1113,9 @@ pub struct Core {
     ordinary_logged: std::sync::atomic::AtomicBool,
     /// The sandboxes and ADEs whose probe an Open installs now (`refresh_probe`).
     probing: Mutex<HashSet<(String, Ade)>>,
+    /// The sandboxes where an Open marked Claude Code's first-run setup done this run, or marks
+    /// it now (`finish_claude_onboarding`).
+    onboarded: Mutex<HashSet<String>>,
     /// The T3 local proxy, with the gate `INSTAADE_T3_PROXY` gave at startup. Set at startup
     /// unless that turns it off.
     t3_proxy: OnceLock<(Arc<t3proxy::Hub>, t3proxy::Gate)>,
@@ -1121,7 +1132,8 @@ pub struct Core {
     /// The GitHub sign-ins that run, by sandbox, with their account and the sender that
     /// cancels them (`github_cancel`).
     github_flows: Mutex<HashMap<String, (u64, watch::Sender<bool>)>>,
-    /// Test only: the probe installs Opens started, so a test can wait for them.
+    /// Test only: the probe installs and Claude Code marks Opens started, so a test can wait
+    /// for them.
     #[cfg(test)]
     probe_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Test only: every line `log` wrote.
@@ -1280,6 +1292,7 @@ impl Core {
             renewing: std::sync::atomic::AtomicBool::new(false),
             ordinary_logged: std::sync::atomic::AtomicBool::new(false),
             probing: Mutex::new(HashSet::new()),
+            onboarded: Mutex::new(HashSet::new()),
             t3_proxy: OnceLock::new(),
             show_popover: OnceLock::new(),
             popover_shown: OnceLock::new(),
@@ -2392,6 +2405,7 @@ impl Core {
         let out = self.act(account, r).await;
         if out.is_ok() {
             self.refresh_probe(ade, id, account);
+            self.finish_claude_onboarding(ade, id, account);
         }
         out
     }
@@ -2471,7 +2485,59 @@ impl Core {
         drop(task);
     }
 
-    /// Test only: waits for every probe install an Open started.
+    /// After an Open or a Connect of sandbox `id` in an ADE whose agents run in a terminal
+    /// (`Ade::agents_in_terminal`), marks Claude Code's first-run setup done there in the
+    /// background when Claude Code is signed in (`agents::finish_onboarding_if_signed_in`). So a
+    /// sandbox signed in by an older release, or with `claude auth login`, also stops asking
+    /// for a login at the first `claude` in a terminal. Once per sandbox while the app runs: one
+    /// where Claude Code is not signed in, or where it failed, is tried again at the next Open.
+    /// Open never waits for it, and a failure is only logged. It runs also while `claude` runs
+    /// there: the merge holds the lock Claude Code saves the file under, and Claude Code reads
+    /// the file again under it, so neither loses the other's change. Waiting for no `claude` to
+    /// run would put it off for good on a sandbox whose agents always run.
+    fn finish_claude_onboarding(self: &Arc<Self>, ade: Ade, id: &str, account: u64) {
+        if !ade.agents_in_terminal() {
+            return;
+        }
+        let Some(client) = self.read_in(account, |i| i.client.clone()).flatten() else {
+            return;
+        };
+        let mut onboarded = self
+            .onboarded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !onboarded.insert(id.to_string()) {
+            return;
+        }
+        drop(onboarded);
+        let core = self.clone();
+        let id = id.to_string();
+        let task = tokio::spawn(async move {
+            let done = agents::finish_onboarding_if_signed_in(&client, &id)
+                .await
+                .unwrap_or_else(|e| {
+                    core.log(format!(
+                        "Claude Code: could not mark its first-run setup done on sandbox {id}: {e:#}"
+                    ));
+                    false
+                });
+            if !done {
+                core.onboarded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+            }
+        });
+        #[cfg(test)]
+        self.probe_tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(task);
+        #[cfg(not(test))]
+        drop(task);
+    }
+
+    /// Test only: waits for every probe install and Claude Code mark an Open started.
     #[cfg(test)]
     async fn probes_settled(&self) {
         let tasks: Vec<_> = self
@@ -3319,7 +3385,7 @@ impl Core {
     }
 
     /// Whether the popover stays when it loses focus: a step that holds it still shows on a
-    /// sandbox of the list, or a GitHub sign-in offer that holds it still shows.
+    /// sandbox of the list, or a GitHub sign-in offer or sign-in that holds it still shows.
     pub fn holds_popover(&self) -> bool {
         let i = self.lock();
         let shows = |(id, ade): &(String, Ade)| {
@@ -3327,7 +3393,10 @@ impl Core {
                 && i.state.sandboxes.iter().any(|m| &m.id == id)
         };
         i.data.steps_holding.iter().any(shows)
-            || i.data.github_holding.iter().any(|id| i.offers_github(id))
+            || i.data
+                .github_holding
+                .iter()
+                .any(|id| i.offers_github(id) || i.signs_in_github(id))
     }
 
     /// The user hid the popover: from now on it hides again when it loses focus. The steps and
@@ -3522,6 +3591,9 @@ impl Core {
                     self.update_in(account, |i| i.state.progress = None);
                 }
                 let out = self.settle_in(account, opened);
+                if out.is_ok() {
+                    self.finish_claude_onboarding(ade, &c.machine_id, account);
+                }
                 // The connected set says a pairing ADE (T3) was paired from here. A link ADE
                 // (cmux) pairs nothing, so it must not add the sandbox: T3 would then count
                 // as paired here when another computer set it up.
@@ -3793,12 +3865,11 @@ impl Core {
         }
     }
 
-    /// What the app knows of GitHub on sandbox `id`, for a flow of `account`. A sign-in offer
-    /// there holds the popover no more. False when the account changed.
+    /// What the app knows of GitHub on sandbox `id`, while a sign-in of `account` runs. False
+    /// when the account changed.
     fn set_github(&self, account: u64, id: &str, g: Github) -> bool {
         self.update_in(account, |i| {
             i.data.github.insert(id.to_string(), g);
-            i.data.github_holding.remove(id);
             i.github_views();
         })
         .is_some()
@@ -3819,7 +3890,18 @@ impl Core {
             }
             flows.insert(id.to_string(), (account, tx));
         }
-        self.set_github(account, id, Github::Starting);
+        // The sign-in holds the popover while it waits, as a new next step does: GitHub's page
+        // takes the focus, and the code and the wait must stay in sight. It starts from the
+        // popover, so the hold only keeps it; it never shows it or takes the focus.
+        self.update_in(account, |i| {
+            i.data.github.insert(id.to_string(), Github::Starting);
+            if i.steps_shown.show(id) && i.in_view(id) {
+                i.data.github_holding.insert(id.to_string());
+            } else {
+                i.data.github_holding.remove(id);
+            }
+            i.github_views();
+        });
         let gate = self.gate(account);
         let (core, sid) = (self.clone(), id.to_string());
         let show =
@@ -3842,7 +3924,13 @@ impl Core {
             },
             _ => Github::SignedOut,
         };
-        self.set_github(account, id, next);
+        // Done waiting: the popover hides on blur again. Signed in, it still shows the account
+        // until the user moves on.
+        self.update_in(account, |i| {
+            i.data.github.insert(id.to_string(), next);
+            i.data.github_holding.remove(id);
+            i.github_views();
+        });
         let out = self.settle_in(account, r.map(drop).map_err(|e| ErrorView::from_anyhow(&e)));
         if out.is_err() && self.account() == account {
             // What gh says now: it may have signed in before git could be set up, or be gone.
@@ -6166,11 +6254,31 @@ mod tests {
         (server, base)
     }
 
-    async fn requests(server: &wiremock::MockServer) -> Vec<String> {
+    /// True for the exec that marks Claude Code's first-run setup done, which an Open or a
+    /// Connect in cmux, Orca, Paradev or Herdr sends in the background
+    /// (`Core::finish_claude_onboarding`).
+    fn is_onboarding(r: &wiremock::Request) -> bool {
+        r.url.path().ends_with("/exec")
+            && serde_json::from_slice::<serde_json::Value>(&r.body).is_ok_and(|b| {
+                b["cmd"].as_str() == Some(agents::onboarding_if_signed_in_command().as_str())
+            })
+    }
+
+    /// The requests `server` got, without the Claude Code mark (`is_onboarding`): a test of
+    /// another flow then does not depend on when that arrives. The mark's own tests look for it.
+    async fn received(server: &wiremock::MockServer) -> Vec<wiremock::Request> {
         server
             .received_requests()
             .await
             .unwrap()
+            .into_iter()
+            .filter(|r| !is_onboarding(r))
+            .collect()
+    }
+
+    async fn requests(server: &wiremock::MockServer) -> Vec<String> {
+        received(server)
+            .await
             .iter()
             .map(|r| format!("{} {}", r.method, r.url.path()))
             .collect()
@@ -6438,7 +6546,7 @@ mod tests {
         core.refresh(false).await;
         core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
         assert_eq!(*opened.lock().unwrap(), [cmux_opened(&app)]);
-        let reqs = server.received_requests().await.unwrap();
+        let reqs = received(&server).await;
         let execs: Vec<String> = reqs
             .iter()
             .filter(|r| r.url.path().ends_with("/exec"))
@@ -7449,7 +7557,7 @@ mod tests {
             [format!("{PARADEV_LINK} in {}", app.display())]
         );
         assert!(copied.lock().unwrap().is_empty(), "nothing to paste");
-        let reqs = server.received_requests().await.unwrap();
+        let reqs = received(&server).await;
         assert!(!reqs.iter().any(|r| r.url.path().ends_with("/ssh-tokens")));
         let patch = reqs.iter().find(|r| r.method.as_str() == "PATCH").unwrap();
         let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
@@ -8424,6 +8532,8 @@ mod tests {
             [format!("{PARADEV_LINK} in {}", app.display())]
         );
         assert!(copied.lock().unwrap().is_empty());
+        core.probes_settled().await;
+        assert_eq!(onboarding_execs(&server).await, 1);
         let r = requests(&server).await;
         let at = |p: &str| {
             r.iter()
@@ -8554,7 +8664,10 @@ mod tests {
         );
         // Only the terminal opens: no link and no app.
         assert_eq!(*opened.lock().unwrap(), [HERDR_TERMINAL]);
-        let reqs = server.received_requests().await.unwrap();
+        // Claude Code's first-run setup is marked done in the background.
+        core.probes_settled().await;
+        assert_eq!(onboarding_execs(&server).await, 1);
+        let reqs = received(&server).await;
         let execs: Vec<String> = reqs
             .iter()
             .filter(|r| r.url.path().ends_with("/exec"))
@@ -9587,7 +9700,7 @@ mod tests {
         assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
         assert_eq!(*o.opened.lock().unwrap(), [o.app.display().to_string()]);
         o.core.probes_settled().await;
-        let reqs = server.received_requests().await.unwrap();
+        let reqs = received(&server).await;
         // Orca installs its own server: the one command is the setup with its activity probe.
         // This Open went through Install, so no install in the background follows it.
         let execs: Vec<_> = reqs
@@ -10155,10 +10268,8 @@ mod tests {
 
     /// The commands the sandbox ran.
     async fn exec_cmds(server: &wiremock::MockServer) -> Vec<String> {
-        server
-            .received_requests()
+        received(server)
             .await
-            .unwrap()
             .iter()
             .filter(|r| r.url.path().ends_with("/exec"))
             .map(|r| {
@@ -10384,6 +10495,110 @@ mod tests {
         p.core.refresh_probe(Ade::Paseo, "m1", account + 1);
         p.core.probes_settled().await;
         assert_eq!(exec_cmds(&server).await.len(), 2);
+    }
+
+    /// How many Claude Code marks (`is_onboarding`) `server` got.
+    async fn onboarding_execs(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| is_onboarding(r))
+            .count()
+    }
+
+    /// Answers the Claude Code mark with the exit code and the delay `answer` holds when it
+    /// arrives.
+    async fn answer_onboarding(server: &wiremock::MockServer, answer: Arc<Mutex<(i32, Duration)>>) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("hasCompletedOnboarding"))
+            .respond_with(move |_: &wiremock::Request| {
+                let (code, delay) = *answer.lock().unwrap();
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!(
+                        {"stdout": "", "stderr": "boom", "exitCode": code}
+                    ))
+                    .set_delay(delay)
+            })
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn opening_cmux_marks_claude_codes_first_run_setup_done_once_per_sandbox() {
+        let (server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3,cmux"}))
+                .await;
+        let c = cmux_core(&base, Arc::new(MemorySshStore::default()), CmuxHere::Real);
+        c.core.refresh(false).await;
+        c.core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        c.core.probes_settled().await;
+        // One exec in the background, which checks the sign-in on the sandbox itself.
+        assert_eq!(onboarding_execs(&server).await, 1);
+        // Done: the next Open sends none while the app runs.
+        c.core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        c.core.probes_settled().await;
+        assert_eq!(onboarding_execs(&server).await, 1);
+        assert!(c.core.logs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_an_ade_whose_agents_run_in_a_terminal_marks_claude_codes_first_run_setup() {
+        // Orca and Paseo both open through an SSH host, but Paseo's daemon runs the agents.
+        let (server, base) = cmux_server(
+            serde_json::json!({"instabox-bridge": "orca", "instabox-ades": "orca,paseo"}),
+        )
+        .await;
+        let p = paseo_core(&base, OrcaHere::Real, true);
+        p.core.refresh(false).await;
+        p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
+        p.core.probes_settled().await;
+        assert_eq!(onboarding_execs(&server).await, 0);
+        let o = orca_core(&base, OrcaHere::Real);
+        o.core.refresh(false).await;
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.probes_settled().await;
+        assert_eq!(onboarding_execs(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_claude_code_mark_never_slows_or_fails_open_and_runs_again_until_done() {
+        let (server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3,cmux"}))
+                .await;
+        let c = cmux_core(&base, Arc::new(MemorySshStore::default()), CmuxHere::Real);
+        c.core.refresh(false).await;
+        // Claude Code is not signed in there: nothing changes and nothing is logged.
+        let answer = Arc::new(Mutex::new((agents::CLAUDE_SIGNED_OUT, Duration::ZERO)));
+        answer_onboarding(&server, answer.clone()).await;
+        c.core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        c.core.probes_settled().await;
+        assert_eq!(onboarding_execs(&server).await, 1);
+        assert!(c.core.logs.lock().unwrap().is_empty());
+        // It fails, slowly: Open neither waits nor fails, and the log says why.
+        *answer.lock().unwrap() = (1, Duration::from_secs(3));
+        let start = Instant::now();
+        c.core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2), "Open waited");
+        assert_eq!(c.core.state().error, None);
+        c.core.probes_settled().await;
+        assert_eq!(onboarding_execs(&server).await, 2);
+        assert_eq!(
+            *c.core.logs.lock().unwrap(),
+            ["Claude Code: could not mark its first-run setup done on sandbox m1: exit 1: boom"]
+        );
+        *answer.lock().unwrap() = (0, Duration::ZERO);
+        // Both are tried again at the next Open, which marks it done.
+        c.core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        c.core.probes_settled().await;
+        c.core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        c.core.probes_settled().await;
+        assert_eq!(onboarding_execs(&server).await, 3);
     }
 
     #[tokio::test]
@@ -11961,6 +12176,8 @@ mod tests {
             base: Url,
             status: Arc<AtomicI32>,
             ends: Arc<AtomicBool>,
+            /// gh fails, as when the user denies the sign-in.
+            fails: Arc<AtomicBool>,
             cmds: Arc<Mutex<Vec<String>>>,
         }
 
@@ -11995,8 +12212,10 @@ mod tests {
             }
             let status = Arc::new(AtomicI32::new(21));
             let ends = Arc::new(AtomicBool::new(true));
+            let fails = Arc::new(AtomicBool::new(false));
             let cmds = Arc::new(Mutex::new(Vec::new()));
             let (st, en, log) = (status.clone(), ends.clone(), cmds.clone());
+            let fa = fails.clone();
             Mock::given(method("POST"))
                 .and(path("/v1/machines/m1/exec"))
                 .respond_with(move |req: &Request| {
@@ -12010,8 +12229,13 @@ mod tests {
                     } else if cmd.contains("mktemp -d") {
                         ("/tmp/instaade-gh.AbCdEf1234\n".to_string(), 0)
                     } else if cmd.starts_with("printf") {
-                        let exit = if en.load(SeqCst) { "0" } else { "" };
-                        (format!("{exit}\n{GH_LOG}"), 0)
+                        if fa.load(SeqCst) {
+                            let denied = "failed to authenticate via web browser: access_denied";
+                            (format!("1\n{GH_LOG}{denied}\n"), 0)
+                        } else {
+                            let exit = if en.load(SeqCst) { "0" } else { "" };
+                            (format!("{exit}\n{GH_LOG}"), 0)
+                        }
                     } else if cmd.starts_with("gh auth setup-git") {
                         let who = "octocat\nThe Octocat\n583231+octocat@users.noreply.github.com\n";
                         (who.to_string(), 0)
@@ -12029,6 +12253,7 @@ mod tests {
                 base,
                 status,
                 ends,
+                fails,
                 cmds,
             }
         }
@@ -12251,6 +12476,90 @@ mod tests {
             c.core.check_github(&client, "m1", account, true).await;
             assert!(!c.core.holds_popover());
             assert_eq!(c.shown.load(SeqCst), 2);
+        }
+
+        /// A sign-in holds the popover from the click until it ends, so the code and the wait stay
+        /// in sight while GitHub's page has the focus. The hold only keeps the popover: it never
+        /// shows it, nor takes the focus.
+        #[tokio::test]
+        async fn a_sign_in_holds_the_popover_while_it_waits_then_lets_go() {
+            for end in ["success", "failure", "time-out", "cancel"] {
+                let s = sandbox().await;
+                s.ends.store(false, SeqCst);
+                let c = core(&s.base, None).await;
+                assert!(!c.core.holds_popover(), "{end}: nothing holds it yet");
+                let flow = c.core.clone();
+                let task = tokio::spawn(async move { flow.github_sign_in("m1").await });
+                view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+                assert!(c.core.holds_popover(), "{end}: held while the code shows");
+                match end {
+                    "success" => s.ends.store(true, SeqCst),
+                    "failure" => s.fails.store(true, SeqCst),
+                    "cancel" => {
+                        c.core.github_cancel("m1");
+                        assert!(c.core.holds_popover(), "held until gh stopped");
+                    }
+                    // The test wait of 500 ms runs out.
+                    _ => {}
+                }
+                let r = task.await.unwrap();
+                assert!(!c.core.holds_popover(), "{end}: let go once it ended");
+                assert_eq!(c.shown.load(SeqCst), 0, "{end}: never shown or focused");
+                match end {
+                    "success" => {
+                        assert_eq!(r, Ok(()));
+                        // The green block stays until Done.
+                        assert!(view(&c.core, "m1").unwrap().commits_as.is_some());
+                    }
+                    "cancel" => assert_eq!(r, Ok(())),
+                    "failure" => assert!(r.unwrap_err().message.contains("access_denied")),
+                    _ => assert_eq!(r.unwrap_err().message, "GitHub sign-in timed out"),
+                }
+            }
+        }
+
+        /// A sign-in's hold follows the rules of a next step's: hiding the popover lets go for
+        /// good, and so does a screen that does not show the sandbox; one started where the
+        /// screen does not show its sandbox holds nothing.
+        #[tokio::test]
+        async fn a_sign_in_s_hold_follows_the_next_step_rules() {
+            let s = sandbox().await;
+            s.ends.store(false, SeqCst);
+            let c = core(&s.base, None).await;
+            let sign_in =
+                |core: Arc<Core>| tokio::spawn(async move { core.github_sign_in("m1").await });
+            let cancel = |core: &Arc<Core>| core.github_cancel("m1");
+
+            // From its details, then Escape or the icon.
+            c.core.set_screen(StepsShown::Of("m1".into()));
+            let task = sign_in(c.core.clone());
+            view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+            assert!(c.core.holds_popover());
+            c.core.release_popover();
+            assert!(!c.core.holds_popover());
+            cancel(&c.core);
+            assert_eq!(task.await.unwrap(), Ok(()));
+
+            // From the list, then Settings.
+            c.core.set_screen(StepsShown::All);
+            let task = sign_in(c.core.clone());
+            view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+            assert!(c.core.holds_popover());
+            c.core.set_screen(StepsShown::None);
+            assert!(!c.core.holds_popover());
+            c.core.set_screen(StepsShown::All);
+            assert!(!c.core.holds_popover(), "a hold that ended stays ended");
+            cancel(&c.core);
+            assert_eq!(task.await.unwrap(), Ok(()));
+
+            // While another sandbox's details show.
+            c.core.set_screen(StepsShown::Of("m2".into()));
+            let task = sign_in(c.core.clone());
+            view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+            assert!(!c.core.holds_popover());
+            cancel(&c.core);
+            assert_eq!(task.await.unwrap(), Ok(()));
+            assert_eq!(c.shown.load(SeqCst), 0);
         }
 
         #[tokio::test]
