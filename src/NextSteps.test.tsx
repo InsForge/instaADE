@@ -73,7 +73,7 @@ test("next steps: Paradev's names the button on this screen and copies nothing, 
   const details = stepText(paradev, "Install Paradev")!;
   expect([details.steps[2], details.note]).toEqual(["Click Install Paradev here again", "Clipboard empty? Click Install Paradev again."]);
   // No ADE without a next step has words for one.
-  for (const ade of ["t3", "cmux", "herdr"] as const) expect(stepText({ ...paradev, ade })).toBeNull();
+  for (const ade of ["t3", "cmux", "herdr", "amp"] as const) expect(stepText({ ...paradev, ade })).toBeNull();
 });
 
 test("next steps: each shows on its own row, in plain short sentences", async () => {

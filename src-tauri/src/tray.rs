@@ -592,6 +592,16 @@ mod tests {
         assert_eq!(open_label(Ade::Herdr, true), "Open in Herdr");
     }
 
+    #[test]
+    fn an_amp_sandbox_opens_in_amp_from_any_computer() {
+        // Like Herdr: any computer opens Amp in a terminal.
+        let mut r = row("a", ViewState::Paused);
+        r.connected = false;
+        r.ades = vec![Ade::Amp];
+        assert_eq!(open_target(&r), (Ade::Amp, true));
+        assert_eq!(open_label(Ade::Amp, true), "Open in Amp");
+    }
+
     const SCREEN: Bounds = Bounds {
         x: 0.0,
         y: 0.0,

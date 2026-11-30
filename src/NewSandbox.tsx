@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import type { FormEvent } from "react";
 import type { createSandbox } from "./api";
-import { adeName } from "./ades";
+import { adeName, inTerminal } from "./ades";
 import type { Mode } from "./ades";
 import { thisComputer } from "./common";
 import type { Run } from "./common";
@@ -27,7 +27,7 @@ function setupText(state: AppState, mode: Mode): string | null {
   const name = adeName(state, mode);
   if (mode === "paradev") return `Copies the SSH address of the new sandbox and opens ${name}, where you set it up as a host.`;
   if (mode === "paseo") return `Installs the ${name} daemon on the sandbox and opens ${name}, where you add the sandbox once.`;
-  if (mode === "herdr") return `Installs ${name} on the sandbox. Then it opens in a terminal on ${thisComputer()}.`;
+  if (inTerminal(mode)) return `Installs ${name} on the sandbox. Then it opens in a terminal on ${thisComputer()}.`;
   return `Sets the sandbox up for ${name}. Then it opens in ${name}.`;
 }
 

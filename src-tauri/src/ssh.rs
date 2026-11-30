@@ -28,8 +28,8 @@ const REUSE_MARGIN_HOURS: i64 = 24;
 /// Which of a sandbox's two SSH tokens. Each is stored apart and renewed by the same rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// For a login the user starts: the SSH command, Open in Terminal, Herdr, Paradev's host
-    /// setup and an agent sign-in. Its connections wake the sandbox and count as activity.
+    /// For a login the user starts: the SSH command, Open in Terminal, Herdr, Amp, Paradev's
+    /// host setup and an agent sign-in. Its connections wake the sandbox and count as activity.
     Ordinary,
     /// For an app that stays connected on its own and sends heartbeats (cmux, Orca, Paseo).
     /// While instabox applies background tokens, its connections neither wake the sandbox nor

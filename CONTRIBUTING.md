@@ -29,7 +29,7 @@ An ADE fits InstaADE when it has a desktop app on macOS or Windows, or runs in a
 | Link | Opens a link from InstaADE and connects to the sandbox over SSH | cmux |
 | SSH host | Reaches the sandbox through a host in `~/.ssh/config`, which it imports or you add by its address | Orca, Paseo |
 | Host | Runs the sandbox as one of its hosts, set up in the ADE | Paradev |
-| Terminal | Runs on the sandbox, and InstaADE opens it in your terminal over SSH | Herdr |
+| Terminal | Runs on the sandbox, and InstaADE opens it in your terminal over SSH | Herdr, Amp |
 
 1. Read [How InstaADE works with each ADE](docs/ades.md) to see how the ADEs differ.
 2. Follow [Adding an ADE](DEVELOPMENT.md#adding-an-ade) for the files to change.

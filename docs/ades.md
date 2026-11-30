@@ -23,7 +23,7 @@ For Orca, Paseo and a first Paradev setup, opening the ADE does not finish the j
 InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each token lasts 30 days. InstaADE uses the stored one while it has more than a day left, else it makes a new one.
 
 - The **background token** is for an app that stays connected by itself and checks the connection every few seconds: cmux, Orca and Paseo. When instabox applies background tokens to the sandbox, the connections of this token do not wake the sandbox and do not count as activity. So an idle app does not keep the sandbox awake. An agent at work still keeps it awake, through the ADE's activity probe and the sandbox's terminals and CPU. InstaADE asks for this token with `background: true`. An instabox that does not know background tokens makes an ordinary token. InstaADE then uses that token in its place, and writes this to its log once.
-- The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Paradev's SSH address and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
+- The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Amp, Paradev's SSH address and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
 
 The SSH host that Orca and Paseo use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
 
@@ -194,6 +194,34 @@ InstaADE never updates Herdr on the sandbox. Run `herdr update` there to update 
 On your computer, InstaADE needs only the OpenSSH client: `/usr/bin/ssh` on macOS, and on Windows `ssh.exe` on the PATH, else in `System32\OpenSSH`. Settings shows its version next to Herdr. Without it, nothing wakes or changes, and InstaADE asks you to install the OpenSSH client.
 
 Herdr has no idle probe yet, so the sandbox sleeps by its terminals and CPU.
+
+## Amp
+
+Amp is a coding agent whose CLI runs in a terminal. Like Herdr, it runs on the sandbox, and InstaADE opens it in your terminal over SSH. Nothing of Amp runs on your computer, and no app gets an SSH token.
+
+**Install Amp** wakes the sandbox and runs one command on it:
+
+- When an SSH command cannot find `amp`, the command runs Amp's install script, `https://ampcode.com/install.sh`. It puts the latest Amp in `~/.amp/bin/amp`, checks its SHA-256 and links it as `~/.local/bin/amp`. Amp is one binary and needs no Node.js. InstaADE runs the script with `~/.local/bin` on its PATH, so the script changes no shell profile. An SSH command's PATH has neither folder, so InstaADE links Amp as `/usr/local/bin/amp`. An Amp the sandbox already has stays as it is.
+- The download stops after 60 seconds and the install script after 5 minutes. When the download fails, the error ends with "Could not download Amp's install script." When the script fails or runs out of time, the error shows its last 3 lines and one line that says which.
+- Then it prints `amp --version`. When the command fails or prints no version, the sandbox does not get `amp` in its mark.
+
+Then Amp opens, as with **Open in Amp**. **Reconnect** runs the same command again, which installs nothing while Amp is there, and opens Amp.
+
+**Open in Amp** opens your terminal as **Open in Herdr** does, with the same checks and the same [ordinary token](#ssh-tokens). The SSH session runs `amp`:
+
+```
+<OpenSSH client> -t -o StrictHostKeyChecking=accept-new -p 2222 <SSH token>@ssh.instabox.sh amp
+```
+
+The first time, Amp is not signed in on the sandbox, and it asks `Would you like to log in to Amp? [(y)es, (n)o]`. Press `y`. Amp shows a link, `https://ampcode.com/auth/cli/device?user_code=…`, and a code, then waits. Open the link in a browser on your computer, sign in to Amp there, and check that the page shows the same code. The sandbox needs no browser. When you press `n`, Amp stops and the terminal session ends. **Open in Amp** asks again.
+
+- Amp keeps its files in the home folder on the sandbox, `/data/home`, which a pause or a stop keeps: the CLI in `~/.amp`, its settings in `~/.config/amp` and its data in `~/.local/share/amp`.
+- Amp keeps each thread at ampcode.com. Closing the terminal ends `amp` on the sandbox, unlike Herdr. `amp threads continue` goes on with a thread.
+- Amp updates itself in the background, in `~/.amp/bin`, so the link follows. `amp update` updates it at once. InstaADE never updates Amp.
+
+On your computer, InstaADE needs only the OpenSSH client, as for Herdr. Settings shows its version next to Amp. Without it, nothing wakes or changes, and InstaADE asks you to install the OpenSSH client.
+
+Amp has no idle probe, so the sandbox sleeps by its terminals and CPU.
 
 ## Several ADEs on one sandbox
 

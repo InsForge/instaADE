@@ -261,6 +261,7 @@ pre {
 .ade-logo[data-ade="paseo"] { background: #171717; }
 .ade-logo[data-ade="cmux"] { background: transparent; }
 .ade-logo[data-ade="herdr"] { overflow: hidden; background: #d9dad8; }
+.ade-logo[data-ade="amp"] { overflow: hidden; background: #061615; }
 
 .ade-picker:focus-visible {
   outline: 2px solid var(--muted);
@@ -277,6 +278,7 @@ pre {
 .ade-logo[data-ade="t3"] img { width: 14px; }
 .ade-logo[data-ade="cmux"] img { width: 22px; height: 22px; }
 .ade-logo[data-ade="herdr"] img { width: 100%; height: 100%; }
+.ade-logo[data-ade="amp"] img { width: 100%; height: 100%; }
 
 .main-view .list-head {
   position: sticky;
@@ -1707,6 +1709,11 @@ ul.group {
   object-fit: cover;
 }
 .card-ade-logo[data-ade="herdr"] img {
+  width: 16px;
+  height: 16px;
+  border-radius: 3.2px;
+}
+.card-ade-logo[data-ade="amp"] img {
   width: 16px;
   height: 16px;
   border-radius: 3.2px;

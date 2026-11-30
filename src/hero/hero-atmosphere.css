@@ -107,6 +107,13 @@
     linear-gradient(#1b1d21 0%, #121315 60%, #0e0f11 100%);
 }
 
+/* Amp's app icon: a deep green, lit from the upper right. */
+.hero-atmosphere[data-theme='amp'] {
+  background:
+    radial-gradient(ellipse 70% 90% at 90% -20%, #52604473 0%, transparent 70%),
+    linear-gradient(#2c3a2a 0%, #13261c 38%, #071c17 68%, #061615 100%);
+}
+
 .paradev-pixels {
   position: relative;
   width: 100%;
