@@ -1199,6 +1199,15 @@ enum AddedHost {
     Failed(ErrorView),
 }
 
+/// The ADE's app fails its check (`Core::checked_app`), or InstaADE cannot tell it is the app
+/// it checked before.
+fn not_verified(ade: Ade) -> ErrorView {
+    ErrorView::other(format!(
+        "Could not verify the {} app. Install it again from its official download.",
+        ade.name()
+    ))
+}
+
 /// A host ADE (Paradev) opens through `open_host`, never by a link.
 fn host_not_link(ade: Ade) -> ErrorView {
     ErrorView::other(format!("{} runs sandboxes as hosts", ade.name()))
@@ -2631,10 +2640,7 @@ impl Core {
         .flatten();
         match checked {
             Some((app, true)) => Ok(app),
-            Some((_, false)) => Err(ErrorView::other(format!(
-                "Could not verify the {} app. Install it again from its official download.",
-                ade.name()
-            ))),
+            Some((_, false)) => Err(not_verified(ade)),
             None => Err(ErrorView::other(ade.missing())),
         }
     }
@@ -2753,11 +2759,12 @@ impl Core {
     /// The CLI can run for a minute or more, so the app is found and checked again after it,
     /// right before any link opens (`checked_app`). With no app, or one that fails the check,
     /// nothing opens and no step shows. The session's link comes from the CLI of `app`, so it
-    /// opens only in that same bundle, at the same version. When another bundle or version is
-    /// the app now, it does not open, and the error asks the user to open the sandbox again:
-    /// the session is on the host by then, so that Open finds it at once, with the new app's
-    /// CLI. A link the CLI did not make (the new-workspace page) opens in the app that passed.
-    /// `connect`: as for `open_host`.
+    /// opens only in that same bundle, at a version read before and after the CLI and found
+    /// equal. When another bundle or version is the app now, it does not open, and the error
+    /// asks the user to open the sandbox again: the session is on the host by then, so that
+    /// Open finds it at once, with the new app's CLI. When a version cannot be read, it does not
+    /// open either, with the error of an app that fails its check. A link the CLI did not make
+    /// (the new-workspace page) opens in the app that passed. `connect`: as for `open_host`.
     async fn open_running_host(
         self: &Arc<Self>,
         ade: Ade,
@@ -2776,7 +2783,18 @@ impl Core {
             .await
             .unwrap_or_else(|_| HostSession::Failed("The CLI run stopped".into()));
         let checked = self.checked_app(ade).await?;
-        let same = checked == app && local_version(ade, &checked).await == version;
+        let after = local_version(ade, &checked).await;
+        // Some(true) only for the same bundle at a version read both times and found equal.
+        // None: the same bundle, but a version could not be read, so it is not known to be
+        // the app whose CLI ran.
+        let same = if checked != app {
+            Some(false)
+        } else {
+            match (version, after) {
+                (Some(before), Some(now)) => Some(before == now),
+                _ => None,
+            }
+        };
         let app = checked.as_path();
         let step = |kind| NextStepView {
             sandbox_id: id.to_string(),
@@ -2787,16 +2805,23 @@ impl Core {
             kind: Some(kind),
         };
         match session {
-            HostSession::Ready { created, .. } if !same => {
+            HostSession::Ready { created, .. } if same != Some(true) => {
+                let why = if same.is_none() {
+                    "its version could not be read"
+                } else {
+                    "the app changed while its CLI ran"
+                };
                 self.log(format!(
-                    "{}: the app changed while its CLI looked for the session of sandbox {id} \
-                     (made now: {created}), so its link does not open",
+                    "{}: the session link of sandbox {id} does not open: {why} (made now: {created})",
                     ade.name()
                 ));
-                Err(ErrorView::other(format!(
-                    "{name} changed while InstaADE opened the sandbox's session. Click Open in {name} again.",
-                    name = ade.name()
-                )))
+                Err(match same {
+                    None => not_verified(ade),
+                    Some(_) => ErrorView::other(format!(
+                        "{name} changed while InstaADE opened the sandbox's session. Click Open in {name} again.",
+                        name = ade.name()
+                    )),
+                })
             }
             HostSession::Ready { link, created } => {
                 if created {
@@ -7826,6 +7851,57 @@ mod tests {
                     assert_eq!(steps, [paradev_step_of(StepKind::GitIdentity)]);
                 }
             }
+        }
+    }
+
+    /// The session's link opens only when the app's version was read before and after the
+    /// session call and found equal. A version that cannot be read, once or both times, means
+    /// InstaADE does not know the app is the one whose CLI ran: nothing opens.
+    #[tokio::test]
+    async fn a_session_link_needs_the_app_version_read_before_and_after_the_cli() {
+        const BAD: &str = "2.0 bad";
+        let id = ade::paradev::BUNDLE_ID;
+        for (before, after) in [(BAD, BAD), (BAD, "2.0.12"), ("2.0.12", BAD)] {
+            let (_server, base) = paradev_marked().await;
+            let dir = tempfile::tempdir().unwrap();
+            let app = ade::paradev::test_bundle_named(dir.path(), "Paradev.app", id, before, false);
+            assert_eq!(
+                Ade::Paradev.local_version(&app).is_ok(),
+                before != BAD,
+                "{before}"
+            );
+            let (core, opened) = recording_core(
+                base.clone(),
+                Arc::new(MemoryKeyStore::default()),
+                Arc::new(MemorySshStore::default()),
+                PathBuf::from("/nonexistent"),
+            );
+            let found = app.clone();
+            let core = core.with_apps(
+                Arc::new(move |ade| (ade == Ade::Paradev).then(|| found.clone())),
+                Arc::new(|ade, path| {
+                    ade == Ade::Paradev && ade::paradev::verify_with(path, |_| true)
+                }),
+            );
+            let folder = dir.path().to_path_buf();
+            let sessions: HostSessions = Arc::new(move |_, _, _, _| {
+                ade::paradev::test_bundle_named(&folder, "Paradev.app", id, after, false);
+                ready(false)
+            });
+            let core = Arc::new(core.with_sessions(sessions));
+            sign_in_as(&core, &base, 7);
+            core.refresh(false).await;
+            let e = core
+                .open_in_ade("m1", Some(Ade::Paradev))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                e.message,
+                "Could not verify the Paradev app. Install it again from its official download.",
+                "{before} then {after}"
+            );
+            assert!(opened.lock().unwrap().is_empty(), "{before} then {after}");
+            assert_eq!(core.state().next_steps, [], "{before} then {after}");
         }
     }
 

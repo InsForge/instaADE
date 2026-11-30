@@ -586,8 +586,9 @@ pub fn open_session_with(cli: &Path, host_id: &str, name: &str, times: CliTimes)
 
 /// Reads what `workspaces list --json` printed: the link of the newest session named `name`, or
 /// None. A session is a row whose `type` is `session`, or, from a host that does not say, one
-/// with no `projectId`. An answer that is no list is an error, so a new form never makes a
-/// second session.
+/// with no `projectId`. A row with an `archivedAt` (Paradev 2.0.12 prints null for one that is
+/// not archived) does not count. An answer that is no list is an error, so a new form never
+/// makes a second session.
 fn find_session(out: &str, name: &str) -> Result<Option<String>, &'static str> {
     const UNKNOWN: &str = "Paradev's CLI listed the workspaces in a form InstaADE does not know";
     let value: serde_json::Value = serde_json::from_str(out).map_err(|_| UNKNOWN)?;
@@ -595,6 +596,7 @@ fn find_session(out: &str, name: &str) -> Result<Option<String>, &'static str> {
     let newest = rows
         .iter()
         .filter(|r| r["name"].as_str() == Some(name))
+        .filter(|r| r["archivedAt"].is_null())
         .filter(|r| match r["type"].as_str() {
             Some(kind) => kind == "session",
             None => r["projectId"].is_null(),
@@ -869,7 +871,11 @@ fi
     fn the_sandbox_session_is_found_by_its_name_or_made() {
         let fake = FakeCli::new();
         let list = format!("cli [workspaces] [list] [--host] [{HOST_ID}] [--json]");
-        // The host's own sessions, a project workspace and an archived one do not count.
+        // The host's own sessions, a project workspace and an archived session of the same
+        // name, the newest row, do not count.
+        let mut archived = row("a3", "dev 1", "session", None, "2026-11-30T23:00:00.000Z");
+        archived["archivedAt"] = "2026-11-30T23:30:00.000Z".into();
+        archived["archiveReason"] = "user".into();
         fake.list(serde_json::json!([
             row(
                 "a1",
@@ -885,6 +891,7 @@ fi
                 Some("p1"),
                 "2026-11-30T22:00:00.000Z"
             ),
+            archived.clone(),
         ]));
         assert_eq!(
             fake.session("dev 1"),
@@ -925,6 +932,11 @@ fi
             }
         );
         assert_eq!(fake.calls().last().unwrap(), &list);
+        // The archived one alone is no session either.
+        assert_eq!(
+            find_session(&serde_json::json!([archived]).to_string(), "dev 1"),
+            Ok(None)
+        );
         // A host that does not say the type: a row with no project is a session.
         let fake = FakeCli::new();
         let mut untyped = row("u1", "dev 1", "session", None, "2026-11-30T10:00:00.000Z");
