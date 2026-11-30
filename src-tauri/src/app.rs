@@ -386,8 +386,9 @@ pub struct Data {
     /// The sandboxes whose GitHub sign-in the user put off (Later): read from the settings at
     /// each full refresh, plus those of this run.
     pub github_later: HashSet<String>,
-    /// The sandboxes whose GitHub sign-in offer came with a connect or create and holds the
-    /// popover open, as a next step that came with one does (`steps_holding`).
+    /// The sandboxes whose GitHub block holds the popover open, as a next step that came with a
+    /// connect does (`steps_holding`): a sign-in offer that came with a connect or create, or
+    /// a sign-in the user started, while it waits.
     pub github_holding: HashSet<String>,
 }
 
@@ -873,6 +874,13 @@ impl Inner {
                 .sandboxes
                 .iter()
                 .any(|s| s.id == id && s.state == ViewState::Running)
+    }
+
+    /// Whether a GitHub sign-in of the app runs on sandbox `id`, which the list shows: from the
+    /// click until it succeeds, fails, times out or is cancelled.
+    fn signs_in_github(&self, id: &str) -> bool {
+        self.data.github.get(id).is_some_and(Github::signing)
+            && self.state.sandboxes.iter().any(|s| s.id == id)
     }
 
     /// Whether sandbox `id` can show in the list: the list has it, or the account's list does
@@ -2971,7 +2979,7 @@ impl Core {
     }
 
     /// Whether the popover stays when it loses focus: a step that holds it still shows on a
-    /// sandbox of the list, or a GitHub sign-in offer that holds it still shows.
+    /// sandbox of the list, or a GitHub sign-in offer or sign-in that holds it still shows.
     pub fn holds_popover(&self) -> bool {
         let i = self.lock();
         let shows = |(id, ade): &(String, Ade)| {
@@ -2979,7 +2987,10 @@ impl Core {
                 && i.state.sandboxes.iter().any(|m| &m.id == id)
         };
         i.data.steps_holding.iter().any(shows)
-            || i.data.github_holding.iter().any(|id| i.offers_github(id))
+            || i.data
+                .github_holding
+                .iter()
+                .any(|id| i.offers_github(id) || i.signs_in_github(id))
     }
 
     /// The user hid the popover: from now on it hides again when it loses focus. The steps and
@@ -3427,12 +3438,11 @@ impl Core {
         }
     }
 
-    /// What the app knows of GitHub on sandbox `id`, for a flow of `account`. A sign-in offer
-    /// there holds the popover no more. False when the account changed.
+    /// What the app knows of GitHub on sandbox `id`, while a sign-in of `account` runs. False
+    /// when the account changed.
     fn set_github(&self, account: u64, id: &str, g: Github) -> bool {
         self.update_in(account, |i| {
             i.data.github.insert(id.to_string(), g);
-            i.data.github_holding.remove(id);
             i.github_views();
         })
         .is_some()
@@ -3453,7 +3463,18 @@ impl Core {
             }
             flows.insert(id.to_string(), (account, tx));
         }
-        self.set_github(account, id, Github::Starting);
+        // The sign-in holds the popover while it waits, as a new next step does: GitHub's page
+        // takes the focus, and the code and the wait must stay in sight. It starts from the
+        // popover, so the hold only keeps it; it never shows it or takes the focus.
+        self.update_in(account, |i| {
+            i.data.github.insert(id.to_string(), Github::Starting);
+            if i.steps_shown.show(id) && i.in_view(id) {
+                i.data.github_holding.insert(id.to_string());
+            } else {
+                i.data.github_holding.remove(id);
+            }
+            i.github_views();
+        });
         let gate = self.gate(account);
         let (core, sid) = (self.clone(), id.to_string());
         let show =
@@ -3476,7 +3497,13 @@ impl Core {
             },
             _ => Github::SignedOut,
         };
-        self.set_github(account, id, next);
+        // Done waiting: the popover hides on blur again. Signed in, it still shows the account
+        // until the user moves on.
+        self.update_in(account, |i| {
+            i.data.github.insert(id.to_string(), next);
+            i.data.github_holding.remove(id);
+            i.github_views();
+        });
         let out = self.settle_in(account, r.map(drop).map_err(|e| ErrorView::from_anyhow(&e)));
         if out.is_err() && self.account() == account {
             // What gh says now: it may have signed in before git could be set up, or be gone.
@@ -10686,6 +10713,8 @@ mod tests {
             base: Url,
             status: Arc<AtomicI32>,
             ends: Arc<AtomicBool>,
+            /// gh fails, as when the user denies the sign-in.
+            fails: Arc<AtomicBool>,
             cmds: Arc<Mutex<Vec<String>>>,
         }
 
@@ -10720,8 +10749,10 @@ mod tests {
             }
             let status = Arc::new(AtomicI32::new(21));
             let ends = Arc::new(AtomicBool::new(true));
+            let fails = Arc::new(AtomicBool::new(false));
             let cmds = Arc::new(Mutex::new(Vec::new()));
             let (st, en, log) = (status.clone(), ends.clone(), cmds.clone());
+            let fa = fails.clone();
             Mock::given(method("POST"))
                 .and(path("/v1/machines/m1/exec"))
                 .respond_with(move |req: &Request| {
@@ -10735,8 +10766,13 @@ mod tests {
                     } else if cmd.contains("mktemp -d") {
                         ("/tmp/instaade-gh.AbCdEf1234\n".to_string(), 0)
                     } else if cmd.starts_with("printf") {
-                        let exit = if en.load(SeqCst) { "0" } else { "" };
-                        (format!("{exit}\n{GH_LOG}"), 0)
+                        if fa.load(SeqCst) {
+                            let denied = "failed to authenticate via web browser: access_denied";
+                            (format!("1\n{GH_LOG}{denied}\n"), 0)
+                        } else {
+                            let exit = if en.load(SeqCst) { "0" } else { "" };
+                            (format!("{exit}\n{GH_LOG}"), 0)
+                        }
                     } else if cmd.starts_with("gh auth setup-git") {
                         let who = "octocat\nThe Octocat\n583231+octocat@users.noreply.github.com\n";
                         (who.to_string(), 0)
@@ -10754,6 +10790,7 @@ mod tests {
                 base,
                 status,
                 ends,
+                fails,
                 cmds,
             }
         }
@@ -10976,6 +11013,90 @@ mod tests {
             c.core.check_github(&client, "m1", account, true).await;
             assert!(!c.core.holds_popover());
             assert_eq!(c.shown.load(SeqCst), 2);
+        }
+
+        /// A sign-in holds the popover from the click until it ends, so the code and the wait stay
+        /// in sight while GitHub's page has the focus. The hold only keeps the popover: it never
+        /// shows it, nor takes the focus.
+        #[tokio::test]
+        async fn a_sign_in_holds_the_popover_while_it_waits_then_lets_go() {
+            for end in ["success", "failure", "time-out", "cancel"] {
+                let s = sandbox().await;
+                s.ends.store(false, SeqCst);
+                let c = core(&s.base, None).await;
+                assert!(!c.core.holds_popover(), "{end}: nothing holds it yet");
+                let flow = c.core.clone();
+                let task = tokio::spawn(async move { flow.github_sign_in("m1").await });
+                view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+                assert!(c.core.holds_popover(), "{end}: held while the code shows");
+                match end {
+                    "success" => s.ends.store(true, SeqCst),
+                    "failure" => s.fails.store(true, SeqCst),
+                    "cancel" => {
+                        c.core.github_cancel("m1");
+                        assert!(c.core.holds_popover(), "held until gh stopped");
+                    }
+                    // The test wait of 500 ms runs out.
+                    _ => {}
+                }
+                let r = task.await.unwrap();
+                assert!(!c.core.holds_popover(), "{end}: let go once it ended");
+                assert_eq!(c.shown.load(SeqCst), 0, "{end}: never shown or focused");
+                match end {
+                    "success" => {
+                        assert_eq!(r, Ok(()));
+                        // The green block stays until Done.
+                        assert!(view(&c.core, "m1").unwrap().commits_as.is_some());
+                    }
+                    "cancel" => assert_eq!(r, Ok(())),
+                    "failure" => assert!(r.unwrap_err().message.contains("access_denied")),
+                    _ => assert_eq!(r.unwrap_err().message, "GitHub sign-in timed out"),
+                }
+            }
+        }
+
+        /// A sign-in's hold follows the rules of a next step's: hiding the popover lets go for
+        /// good, and so does a screen that does not show the sandbox; one started where the
+        /// screen does not show its sandbox holds nothing.
+        #[tokio::test]
+        async fn a_sign_in_s_hold_follows_the_next_step_rules() {
+            let s = sandbox().await;
+            s.ends.store(false, SeqCst);
+            let c = core(&s.base, None).await;
+            let sign_in =
+                |core: Arc<Core>| tokio::spawn(async move { core.github_sign_in("m1").await });
+            let cancel = |core: &Arc<Core>| core.github_cancel("m1");
+
+            // From its details, then Escape or the icon.
+            c.core.set_screen(StepsShown::Of("m1".into()));
+            let task = sign_in(c.core.clone());
+            view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+            assert!(c.core.holds_popover());
+            c.core.release_popover();
+            assert!(!c.core.holds_popover());
+            cancel(&c.core);
+            assert_eq!(task.await.unwrap(), Ok(()));
+
+            // From the list, then Settings.
+            c.core.set_screen(StepsShown::All);
+            let task = sign_in(c.core.clone());
+            view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+            assert!(c.core.holds_popover());
+            c.core.set_screen(StepsShown::None);
+            assert!(!c.core.holds_popover());
+            c.core.set_screen(StepsShown::All);
+            assert!(!c.core.holds_popover(), "a hold that ended stays ended");
+            cancel(&c.core);
+            assert_eq!(task.await.unwrap(), Ok(()));
+
+            // While another sandbox's details show.
+            c.core.set_screen(StepsShown::Of("m2".into()));
+            let task = sign_in(c.core.clone());
+            view_when(&c.core, "m1", |v| v.status == GithubStatus::Signing).await;
+            assert!(!c.core.holds_popover());
+            cancel(&c.core);
+            assert_eq!(task.await.unwrap(), Ok(()));
+            assert_eq!(c.shown.load(SeqCst), 0);
         }
 
         #[tokio::test]
