@@ -1761,8 +1761,8 @@ test("a v0.1.x user, with T3 on a sandbox and no pick, counts as having picked T
   await screen.findByText("dev-1");
   expect(picker()).toBeNull();
   expect(popover().dataset.mode).toBe("t3");
-  // Saved, so it holds once those sandboxes are gone.
-  expect(localStorage.getItem(modeKey("alex"))).toBe("t3");
+  // Saved, so it holds once those sandboxes are gone. The save runs in an effect after the render.
+  await waitFor(() => expect(localStorage.getItem(modeKey("alex"))).toBe("t3"));
   act(() => emit({ ...state, sandboxes: [] }));
   expect(await screen.findByRole("heading", { name: "Create your first sandbox" })).toBeTruthy();
   expect(picker()).toBeNull();
