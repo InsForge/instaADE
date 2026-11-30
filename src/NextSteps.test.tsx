@@ -139,3 +139,52 @@ test("next steps: a new one scrolls into view once it is on the screen, and only
     Element.prototype.scrollIntoView = original;
   }
 });
+
+
+test("next steps: Escape hides the popover, unless an open menu takes it first", async () => {
+  show([paseo]);
+  await screen.findByText("name-a");
+  await userEvent.keyboard("{Escape}");
+  expect(invoke.mock.calls.filter((c) => c[0] === "hide_popover")).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: "More actions for name-a" }));
+  await userEvent.keyboard("{Escape}");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(invoke.mock.calls.filter((c) => c[0] === "hide_popover")).toHaveLength(1);
+});
+
+test("next steps: each screen tells the back end which steps it shows, so only those hold the popover", async () => {
+  show([paseo, paradev]);
+  const screens = () => invoke.mock.calls.filter((c) => c[0] === "set_screen").map((c) => c[1]);
+  await screen.findByText("name-a");
+  // The list shows every step.
+  expect(screens().at(-1)).toEqual({ list: true, sandbox: null });
+  // A sandbox's details show its own step only.
+  await userEvent.click(screen.getByText("name-a"));
+  expect(screens().at(-1)).toEqual({ list: false, sandbox: "a" });
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  expect(screens().at(-1)).toEqual({ list: true, sandbox: null });
+  // Settings shows none.
+  await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+  expect(screens().at(-1)).toEqual({ list: false, sandbox: null });
+});
+
+test("next steps: signed out, Escape hides the popover though a menu was open at sign-out", async () => {
+  const state = show([]);
+  await screen.findByText("name-a");
+  await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
+  act(() => emit({ ...state, signedIn: false }));
+  expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeTruthy();
+  await userEvent.keyboard("{Escape}");
+  expect(invoke.mock.calls.filter((c) => c[0] === "hide_popover")).toHaveLength(1);
+});
+
+test("next steps: an ended session shows the sign-in screen, and Escape hides the popover there too", async () => {
+  const state = show([]);
+  await screen.findByText("name-a");
+  await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
+  // Still signed in on paper, but the session ended: the sign-in screen shows.
+  act(() => emit({ ...state, error: { kind: "signedOut", message: "Signed out" } }));
+  expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeTruthy();
+  await userEvent.keyboard("{Escape}");
+  expect(invoke.mock.calls.filter((c) => c[0] === "hide_popover")).toHaveLength(1);
+});

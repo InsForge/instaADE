@@ -11,7 +11,7 @@ use tauri::{AppHandle, State};
 
 use crate::ade::Ade;
 use crate::agents::Agent;
-use crate::app::{AppState, Core, CreateArgs, parse_mcp_client, parse_provider};
+use crate::app::{AppState, Core, CreateArgs, StepsShown, parse_mcp_client, parse_provider};
 use crate::errors::ErrorView;
 use crate::login;
 use crate::old_app;
@@ -100,6 +100,23 @@ pub async fn open_in_t3(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<(
 #[tauri::command]
 pub fn dismiss_next_step(core: Shared<'_>, id: String, ade: Ade) {
     core.dismiss_next_step(&id, ade);
+}
+
+/// Hides the popover at Escape, also while a next step holds it.
+#[tauri::command]
+pub fn hide_popover(app: AppHandle) {
+    crate::tray::hide_popover(&app);
+}
+
+/// The popover's screen changed: the list (`list`) shows every next step, a sandbox's details
+/// (`sandbox`) its own, any other screen none. Only a step it shows holds the popover.
+#[tauri::command]
+pub fn set_screen(core: Shared<'_>, list: bool, sandbox: Option<String>) {
+    core.set_screen(match (list, sandbox) {
+        (true, _) => StepsShown::All,
+        (false, Some(id)) => StepsShown::Of(id),
+        (false, None) => StepsShown::None,
+    });
 }
 
 /// A new pairing link for a connected sandbox, opened in the ADE's app.
