@@ -482,8 +482,8 @@ pub fn open_session(app: &Path, host_id: &str, name: &str) -> HostSession {
 ///    host commits once in the new folder, which fails without git's name and email on the
 ///    sandbox (`HostSession::NoGitIdentity`).
 ///
-/// The link is the one the CLI prints for the session, `superset://v2-workspace/<id>`, so it is
-/// the form the app the CLI came with takes. Each run gets the bare environment of `add_host`.
+/// The link is `superset://v2-workspace/<id>`, made from the session's id in the form the CLI
+/// makes it (`session_link`). Each run gets the bare environment of `add_host`.
 pub fn open_session_with(cli: &Path, host_id: &str, name: &str, times: CliTimes) -> HostSession {
     let name = name.trim();
     if !cli.is_file() {
@@ -556,7 +556,7 @@ pub fn open_session_with(cli: &Path, host_id: &str, name: &str, times: CliTimes)
     match run(&create, times.host) {
         Ok((Some(0), out, _)) => serde_json::from_slice::<serde_json::Value>(&out)
             .ok()
-            .and_then(|v| session_link(&v).or_else(|| session_link(&v["workspace"])))
+            .and_then(|v| session_link(&v["workspace"]))
             .map_or_else(
                 || HostSession::Failed("Paradev's CLI made the session but gave no link".into()),
                 |link| HostSession::Ready {
@@ -586,46 +586,52 @@ pub fn open_session_with(cli: &Path, host_id: &str, name: &str, times: CliTimes)
 
 /// Reads what `workspaces list --json` printed: the link of the newest session named `name`, or
 /// None. A session is a row whose `type` is `session`, or, from a host that does not say, one
-/// with no `projectId`. A row with an `archivedAt` (Paradev 2.0.12 prints null for one that is
-/// not archived) does not count. An answer that is no list is an error, so a new form never
-/// makes a second session.
+/// with no `projectId`. It counts only while its `archivedAt` is there and null, as Paradev
+/// 2.0.12 prints a row that is not archived. A session of that name without the field is an
+/// error, as is an answer that is no list: a form InstaADE does not know never opens a session
+/// that may be archived, and never makes a second one.
 fn find_session(out: &str, name: &str) -> Result<Option<String>, &'static str> {
     const UNKNOWN: &str = "Paradev's CLI listed the workspaces in a form InstaADE does not know";
     let value: serde_json::Value = serde_json::from_str(out).map_err(|_| UNKNOWN)?;
     let rows = value.as_array().ok_or(UNKNOWN)?;
-    let newest = rows
+    let sessions: Vec<&serde_json::Value> = rows
         .iter()
         .filter(|r| r["name"].as_str() == Some(name))
-        .filter(|r| r["archivedAt"].is_null())
         .filter(|r| match r["type"].as_str() {
             Some(kind) => kind == "session",
             None => r["projectId"].is_null(),
         })
+        .collect();
+    fn archived_at(r: &serde_json::Value) -> Option<&serde_json::Value> {
+        r.as_object().and_then(|o| o.get("archivedAt"))
+    }
+    if sessions.iter().any(|r| archived_at(r).is_none()) {
+        return Err(UNKNOWN);
+    }
+    let newest = sessions
+        .into_iter()
+        .filter(|r| archived_at(r).is_some_and(serde_json::Value::is_null))
         .max_by_key(|r| r["createdAt"].as_str().unwrap_or("").to_string());
     match newest {
         None => Ok(None),
         Some(row) => session_link(row)
             .map(Some)
-            .ok_or("Paradev's CLI listed the session without a link"),
+            .ok_or("Paradev's CLI listed the session with an id InstaADE does not know"),
     }
 }
 
-/// The link of a workspace in the CLI's JSON: its `url` when it is a `superset://` link of
-/// plain characters, else one made from its `id` as the CLI makes it.
+/// The link that opens a workspace of the CLI's JSON in Paradev, `superset://v2-workspace/<id>`,
+/// the form the CLI makes (apps after the route's rename take it too). It is made from the
+/// row's `id` only, and only when the id is a UUID in lowercase hex, the form the host gives.
+/// The row's own `url` is never opened.
 fn session_link(row: &serde_json::Value) -> Option<String> {
-    let plain = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?=&%".contains(&b))
-    };
-    if let Some(url) = row["url"].as_str()
-        && url.starts_with(&format!("{URL_SCHEME}://"))
-        && plain(url)
-    {
-        return Some(url.to_string());
-    }
     let id = row["id"].as_str()?;
-    let ok = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    ok.then(|| format!("{URL_SCHEME}://v2-workspace/{id}"))
+    let groups: Vec<&str> = id.split('-').collect();
+    let uuid = groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    uuid.then(|| format!("{URL_SCHEME}://v2-workspace/{id}"))
 }
 
 /// True when what the CLI said means git on the sandbox has no name or email: the host's
@@ -855,6 +861,23 @@ fi
         })
     }
 
+    /// A workspace id in the form the host gives, numbered `n`.
+    #[cfg(unix)]
+    fn uuid(n: u8) -> &'static str {
+        const IDS: [&str; 9] = [
+            "00000000-0000-4000-8000-000000000000",
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+            "00000000-0000-4000-8000-000000000003",
+            "00000000-0000-4000-8000-000000000004",
+            "00000000-0000-4000-8000-000000000005",
+            "00000000-0000-4000-8000-000000000006",
+            "00000000-0000-4000-8000-000000000007",
+            "00000000-0000-4000-8000-000000000008",
+        ];
+        IDS[n as usize]
+    }
+
     #[cfg(unix)]
     impl FakeCli {
         fn list(&self, rows: serde_json::Value) {
@@ -873,19 +896,25 @@ fi
         let list = format!("cli [workspaces] [list] [--host] [{HOST_ID}] [--json]");
         // The host's own sessions, a project workspace and an archived session of the same
         // name, the newest row, do not count.
-        let mut archived = row("a3", "dev 1", "session", None, "2026-11-30T23:00:00.000Z");
+        let mut archived = row(
+            uuid(3),
+            "dev 1",
+            "session",
+            None,
+            "2026-11-30T23:00:00.000Z",
+        );
         archived["archivedAt"] = "2026-11-30T23:30:00.000Z".into();
         archived["archiveReason"] = "user".into();
         fake.list(serde_json::json!([
             row(
-                "a1",
+                uuid(1),
                 "first-prompt",
                 "session",
                 None,
                 "2026-11-30T21:04:23.996Z"
             ),
             row(
-                "a2",
+                uuid(2),
                 "dev 1",
                 "worktree",
                 Some("p1"),
@@ -914,10 +943,22 @@ fi
         // Once it is there, it is found, the newest of the same name, and nothing is made.
         let fake = FakeCli::new();
         fake.list(serde_json::json!([
-            row("old", "dev 1", "session", None, "2026-11-01T10:00:00.000Z"),
-            row("new", "dev 1", "session", None, "2026-11-30T10:00:00.000Z"),
             row(
-                "a2",
+                uuid(4),
+                "dev 1",
+                "session",
+                None,
+                "2026-11-01T10:00:00.000Z"
+            ),
+            row(
+                uuid(5),
+                "dev 1",
+                "session",
+                None,
+                "2026-11-30T10:00:00.000Z"
+            ),
+            row(
+                uuid(2),
                 "dev 1",
                 "worktree",
                 Some("p1"),
@@ -927,7 +968,7 @@ fi
         assert_eq!(
             fake.session(" dev 1 "),
             HostSession::Ready {
-                link: "superset://v2-workspace/new".into(),
+                link: format!("superset://v2-workspace/{}", uuid(5)),
                 created: false
             }
         );
@@ -937,19 +978,66 @@ fi
             find_session(&serde_json::json!([archived]).to_string(), "dev 1"),
             Ok(None)
         );
-        // A host that does not say the type: a row with no project is a session.
+        // A host that does not say the type: a row with no project is a session. Its url
+        // does not matter: the link is made from the id.
         let fake = FakeCli::new();
-        let mut untyped = row("u1", "dev 1", "session", None, "2026-11-30T10:00:00.000Z");
+        let mut untyped = row(
+            uuid(6),
+            "dev 1",
+            "session",
+            None,
+            "2026-11-30T10:00:00.000Z",
+        );
         untyped.as_object_mut().unwrap().remove("type");
         untyped["url"] = serde_json::Value::Null;
         fake.list(serde_json::json!([untyped]));
         assert_eq!(
             fake.session("dev 1"),
             HostSession::Ready {
-                link: "superset://v2-workspace/u1".into(),
+                link: format!("superset://v2-workspace/{}", uuid(6)),
                 created: false
             }
         );
+    }
+
+    /// A row counts as not archived only when its `archivedAt` is there and null. A session of
+    /// the sandbox's name without the field is a form InstaADE does not know: it is neither
+    /// opened nor made again.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_without_archived_at_is_no_known_session() {
+        let mut bare = row(
+            uuid(7),
+            "dev 1",
+            "session",
+            None,
+            "2026-11-30T10:00:00.000Z",
+        );
+        bare.as_object_mut().unwrap().remove("archivedAt");
+        let list = |rows: serde_json::Value| find_session(&rows.to_string(), "dev 1");
+        assert!(list(serde_json::json!([bare.clone()])).is_err());
+        // Next to a good row of the same name, too.
+        let good = row(
+            uuid(8),
+            "dev 1",
+            "session",
+            None,
+            "2026-11-01T10:00:00.000Z",
+        );
+        assert!(list(serde_json::json!([good.clone(), bare.clone()])).is_err());
+        assert_eq!(
+            list(serde_json::json!([good])),
+            Ok(Some(format!("superset://v2-workspace/{}", uuid(8))))
+        );
+        // A row of another name without it does not matter.
+        let mut other = bare.clone();
+        other["name"] = "first-prompt".into();
+        assert_eq!(list(serde_json::json!([other])), Ok(None));
+        // Through the CLI: it fails, and makes nothing.
+        let fake = FakeCli::new();
+        fake.list(serde_json::json!([bare]));
+        assert!(matches!(fake.session("dev 1"), HostSession::Failed(_)));
+        assert!(!fake.calls().iter().any(|c| c.contains("[--session]")));
     }
 
     #[cfg(unix)]
@@ -1045,26 +1133,42 @@ fi
     }
 
     #[test]
-    fn a_session_link_is_a_plain_superset_link() {
+    fn a_session_link_is_made_from_its_id_only() {
+        const ID: &str = "a331cbbf-65ea-4a7d-a3be-5325400003e3";
         let link = |v: serde_json::Value| session_link(&v);
-        assert_eq!(
-            link(serde_json::json!({"id": "x", "url": "superset://v2-workspace/abc-1"})).as_deref(),
-            Some("superset://v2-workspace/abc-1")
-        );
-        // Another scheme, or odd characters, and the link is made from the id.
+        let want = format!("superset://v2-workspace/{ID}");
+        assert_eq!(link(serde_json::json!({"id": ID})), Some(want.clone()));
+        // The row's own url never opens, whatever it holds, also another superset:// link.
         for url in [
+            "superset://settings/hosts",
+            "superset://v2-workspace/other",
+            "superset://evil.test/v2-workspace/x",
             "https://evil.test/x",
-            "superset://v2-workspace/a b",
             "file:///etc",
         ] {
             assert_eq!(
-                link(serde_json::json!({"id": "abc-1", "url": url})).as_deref(),
-                Some("superset://v2-workspace/abc-1"),
+                link(serde_json::json!({"id": ID, "url": url})),
+                Some(want.clone()),
                 "{url}"
             );
+            assert_eq!(link(serde_json::json!({"url": url})), None, "{url}");
         }
-        assert_eq!(link(serde_json::json!({"id": "../x"})), None);
-        assert_eq!(link(serde_json::json!({})), None);
+        // Only a UUID in lowercase hex is an id.
+        for id in [
+            "",
+            "abc-1",
+            "../x",
+            "a331cbbf-65ea-4a7d-a3be-5325400003e",
+            "a331cbbf-65ea-4a7d-a3be-5325400003e33",
+            "A331CBBF-65EA-4A7D-A3BE-5325400003E3",
+            "a331cbbf-65ea-4a7d-a3be-5325400003eg",
+            "a331cbbf65ea-4a7d-a3be-5325400003e3-",
+            "a331cbbf-65ea-4a7d-a3be-5325400003e3/../x",
+            "a331cbbf-65ea-4a7d-a3be-5325400003e3?x=1",
+        ] {
+            assert_eq!(link(serde_json::json!({"id": id})), None, "{id}");
+        }
+        assert_eq!(link(serde_json::json!({"id": 7})), None);
     }
 
     #[cfg(unix)]

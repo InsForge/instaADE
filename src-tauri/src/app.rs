@@ -2699,17 +2699,21 @@ impl Core {
             .flatten()
             .ok_or_else(account_changed)?;
         let t = self.ade_token(ade, &client, id, account).await?;
-        let (app, failed) = match self.add_host(ade, &client, id, &app, &t, account).await? {
-            AddedHost::NotTried => (app, None),
-            // The CLI ran for minutes: the app is checked again before its links open.
+        let added = self.add_host(ade, &client, id, &app, &t, account).await?;
+        // The CLI ran, for seconds even when it did not try (its checks) and for minutes when it
+        // added the host: the app is found and checked again before the address is copied or
+        // any link opens. The address and the links do not come from the CLI, so they go to the
+        // app that passes now.
+        let app = self.checked_app(ade).await?;
+        let failed = match added {
+            AddedHost::NotTried => None,
             AddedHost::Runs(host) => {
-                let app = self.checked_app(ade).await?;
                 self.drop_next_step(account, id, ade);
                 return self
                     .open_running_host(ade, id, &app, &host, account, true)
                     .await;
             }
-            AddedHost::Failed(e) => (self.checked_app(ade).await?, Some(e)),
+            AddedHost::Failed(e) => Some(e),
         };
         let address = (h.ssh_address)(&SshLogin {
             host: &t.host,
@@ -7746,7 +7750,7 @@ mod tests {
         );
     }
 
-    /// How the Paradev app changes while its CLI looks for the session.
+    /// How the Paradev app changes while its CLI runs, or the sandbox answers.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum AppChange {
         /// The bundle fails the check now.
@@ -7755,6 +7759,226 @@ mod tests {
         Moves,
         /// The same bundle has another version now.
         Updates,
+    }
+
+    /// What a test's opener or clipboard got, in order.
+    type Recorded = Arc<Mutex<Vec<String>>>;
+
+    /// A Paradev app that a test changes during a call: two real-looking bundles, the one the
+    /// app is found at, and whether it passes its check.
+    struct Switch {
+        found: Arc<Mutex<PathBuf>>,
+        passes: Arc<std::sync::atomic::AtomicBool>,
+        first: PathBuf,
+        second: PathBuf,
+        _dirs: [tempfile::TempDir; 2],
+    }
+
+    impl Switch {
+        fn new() -> Switch {
+            let id = ade::paradev::BUNDLE_ID;
+            let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let first =
+                ade::paradev::test_bundle_named(a.path(), "Paradev.app", id, "2.0.12", false);
+            let second =
+                ade::paradev::test_bundle_named(b.path(), "Paradev.app", id, "2.0.13", false);
+            Switch {
+                found: Arc::new(Mutex::new(first.clone())),
+                passes: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                first,
+                second,
+                _dirs: [a, b],
+            }
+        }
+
+        /// What makes `change` happen, for a stand-in to call during its call.
+        fn change(&self, change: AppChange) -> Arc<dyn Fn() + Send + Sync> {
+            let (found, passes) = (self.found.clone(), self.passes.clone());
+            let (first, second) = (self.first.clone(), self.second.clone());
+            Arc::new(move || match change {
+                AppChange::Fails => passes.store(false, std::sync::atomic::Ordering::SeqCst),
+                AppChange::Moves => *found.lock().unwrap() = second.clone(),
+                AppChange::Updates => {
+                    let folder = first.parent().unwrap();
+                    let id = ade::paradev::BUNDLE_ID;
+                    ade::paradev::test_bundle_named(folder, "Paradev.app", id, "2.0.13", false);
+                }
+            })
+        }
+
+        /// The app found now.
+        fn now(&self) -> PathBuf {
+            self.found.lock().unwrap().clone()
+        }
+
+        /// A signed-in core that finds and checks the app as this says, with a recording
+        /// opener and clipboard (what opened, what was copied), and the stand-ins given.
+        fn core(
+            &self,
+            base: &Url,
+            adder: Option<HostAdder>,
+            sessions: Option<HostSessions>,
+        ) -> (Arc<Core>, Recorded, Recorded) {
+            let (core, opened) = recording_core(
+                base.clone(),
+                Arc::new(MemoryKeyStore::default()),
+                Arc::new(MemorySshStore::default()),
+                PathBuf::from("/nonexistent"),
+            );
+            let copied = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (found, passes) = (self.found.clone(), self.passes.clone());
+            let mut core = core
+                .with_apps(
+                    Arc::new(move |ade| {
+                        (ade == Ade::Paradev).then(|| found.lock().unwrap().clone())
+                    }),
+                    Arc::new(move |ade, path| {
+                        ade == Ade::Paradev
+                            && passes.load(std::sync::atomic::Ordering::SeqCst)
+                            && ade::paradev::verify_with(path, |_| true)
+                    }),
+                )
+                .with_clipboard(SecretClipboard::new(
+                    Arc::new(RecordingClipboard(copied.clone())),
+                    Arc::new(|_| Box::pin(std::future::pending())),
+                ));
+            if let Some(adder) = adder {
+                core = core.with_adder(adder);
+            }
+            if let Some(sessions) = sessions {
+                core = core.with_sessions(sessions);
+            }
+            let core = Arc::new(core);
+            sign_in_as(&core, base, 7);
+            core.update(|i| i.state.set_desktop(Ade::Paradev, Some("2.0.12".into())));
+            (core, opened, copied)
+        }
+    }
+
+    /// Install's CLI call (`hosts add`, with its checks) runs for seconds when it does not try
+    /// and for minutes when it does. After it, whatever it said, the app is checked again
+    /// before the address is copied or a link opens. With none that passes, nothing is copied
+    /// and nothing opens. Neither the address nor the links come from the CLI, so they go to
+    /// the app that passes now.
+    #[tokio::test]
+    async fn after_installs_cli_call_the_app_is_checked_again_before_anything_goes_to_it() {
+        let failed = HostAdded::Failed("Could not connect to the sandbox over SSH".into());
+        for answer in [
+            HostAdded::NotTried("Paradev's CLI is not signed in"),
+            HostAdded::Added,
+            failed,
+        ] {
+            for change in [AppChange::Fails, AppChange::Moves] {
+                let case = format!("{answer:?} {change:?}");
+                let (_server, base) = match answer {
+                    HostAdded::Added => paradev_server_then("inactive", "active").await,
+                    _ => paradev_server(serde_json::json!({}), "inactive").await,
+                };
+                let switch = Switch::new();
+                let (flip, says) = (switch.change(change), answer.clone());
+                let adder: HostAdder = Arc::new(move |_, _, _, started| {
+                    if !matches!(says, HostAdded::NotTried(_)) {
+                        started();
+                    }
+                    flip();
+                    says.clone()
+                });
+                let (core, opened, copied) = switch.core(&base, Some(adder), None);
+                core.refresh(false).await;
+                let r = core.connect_sandbox("m1", Some(Ade::Paradev)).await;
+                let (opened, copied) = (
+                    opened.lock().unwrap().clone(),
+                    copied.lock().unwrap().clone(),
+                );
+                let steps = core.state().next_steps;
+                if change == AppChange::Fails {
+                    assert_eq!(
+                        r.unwrap_err().message,
+                        "Could not verify the Paradev app. Install it again from its official download.",
+                        "{case}"
+                    );
+                    assert!(copied.is_empty(), "{case}: no token on the clipboard");
+                    assert!(opened.is_empty(), "{case}: {opened:?}");
+                    assert_eq!(steps, [], "{case}");
+                    continue;
+                }
+                let new = switch.now();
+                assert_eq!(new, switch.second, "{case}");
+                match answer {
+                    HostAdded::Added => {
+                        assert_eq!(r, Ok(()), "{case}");
+                        assert!(copied.is_empty(), "{case}");
+                        assert_eq!(opened, [format!("{PARADEV_LINK} in {}", new.display())]);
+                    }
+                    _ => {
+                        let address = "ssh://ibssh_new@ssh.example.test:2222";
+                        assert_eq!(copied, [address], "{case}");
+                        assert_eq!(
+                            opened,
+                            [format!("superset://settings/hosts in {}", new.display())],
+                            "{case}"
+                        );
+                        assert_eq!(steps, [paradev_step()], "{case}");
+                        assert_eq!(
+                            r.is_ok(),
+                            matches!(answer, HostAdded::NotTried(_)),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Open's host check on the sandbox runs after the app's first check, and the wake before
+    /// it can take minutes: the app is checked again before anything opens.
+    #[tokio::test]
+    async fn after_opens_host_check_the_app_is_checked_again() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        for change in [AppChange::Fails, AppChange::Moves] {
+            let md = serde_json::json!({"instabox-bridge": "paradev", "instabox-ades": "paradev"});
+            let (server, base) = cmux_server(md).await;
+            let switch = Switch::new();
+            let flip = switch.change(change);
+            let stdout = "service=active\nmachineid=0123456789abcdef0123456789abcdef\n";
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains("superset-host"))
+                .respond_with(move |_: &wiremock::Request| {
+                    flip();
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"stdout": stdout, "stderr": "", "exitCode": 0}),
+                    )
+                })
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let (sessions, asked) = paradev_sessions(ready(false));
+            let (core, opened, _) = switch.core(&base, None, Some(sessions));
+            core.refresh(false).await;
+            let r = core.open_in_ade("m1", Some(Ade::Paradev)).await;
+            let opened = opened.lock().unwrap().clone();
+            if change == AppChange::Fails {
+                assert_eq!(
+                    r.unwrap_err().message,
+                    "Could not verify the Paradev app. Install it again from its official download."
+                );
+                assert!(opened.is_empty(), "{opened:?}");
+                assert!(
+                    asked.lock().unwrap().is_empty(),
+                    "no CLI of an app that fails"
+                );
+            } else {
+                // The CLI of the app checked after the host check runs, and its link opens there.
+                assert_eq!(r, Ok(()));
+                assert_eq!(asked.lock().unwrap()[0].0, switch.second);
+                assert_eq!(
+                    opened,
+                    [format!("{SESSION_LINK} in {}", switch.second.display())]
+                );
+            }
+        }
     }
 
     /// The app is found and checked again after the session call, right before a link opens.
