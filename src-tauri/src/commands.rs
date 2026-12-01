@@ -299,8 +299,6 @@ pub fn set_start_at_login(app: AppHandle, core: Shared<'_>, on: bool) -> Res<()>
             }
             login::TurnOn::Failed(e) => return core.settle(Err(ErrorView::other(e))),
         }
-        #[cfg(windows)]
-        login::quote_windows_run_entry(&app.package_info().name);
     } else if let Err(e) = login::disable(&app) {
         return core.settle(Err(ErrorView::other(e)));
     }

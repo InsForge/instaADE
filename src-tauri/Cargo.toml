@@ -14,7 +14,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
-tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
@@ -46,6 +45,14 @@ base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
+# Start at login: the current user's Run entry, which `login` writes itself (see
+# `login::windows`). The autostart plugin uses this crate too.
+auto-launch = "0.6"
+
+# The login item before macOS 13. On Windows it would write the machine's Run entry when the
+# app runs as administrator, so `login` does not use it there.
+[target.'cfg(not(windows))'.dependencies]
+tauri-plugin-autostart = "2"
 
 # Start at login through SMAppService on macOS 13 and later, and the old app: asking it to
 # quit (NSRunningApplication) and moving it to the Trash (NSFileManager, libc). Tauri and the

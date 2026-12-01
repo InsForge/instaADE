@@ -58,17 +58,19 @@ pub fn run() {
     // Before the single-instance plugin, which hands this launch to a running copy and exits:
     // a running old copy (Instabox.app) is asked to quit first, so this app takes over.
     old_app::quit_running(&context.config().identifier, !cfg!(debug_assertions));
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Single instance first: a second launch opens the running popover.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_popover(app, None);
         }))
         .plugin(tauri_plugin_opener::init())
         // Only Rust uses it (`updater`): the popover gets no updater permissions.
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        // The login item on Windows and before macOS 13. `login` uses SMAppService instead on
-        // macOS 13 and later.
-        .plugin(autostart(&context.config().identifier))
+        .plugin(tauri_plugin_updater::Builder::new().build());
+    // The login item before macOS 13. `login` uses SMAppService instead on macOS 13 and later,
+    // and on Windows the current user's Run entry.
+    #[cfg(not(windows))]
+    let builder = builder.plugin(autostart(&context.config().identifier));
+    let app = builder
         .manage(tray::TrayMemo::default())
         .manage(tray::HiddenAt::default())
         .setup(|app| {
@@ -165,12 +167,7 @@ pub fn run() {
                     }
                 }
             }
-            let starts_at_login = login::is_enabled(&handle);
-            #[cfg(windows)]
-            if starts_at_login {
-                login::quote_windows_run_entry(&handle.package_info().name);
-            }
-            core.set_start_at_login(starts_at_login);
+            core.set_start_at_login(login::is_enabled(&handle));
             // The T3 local proxy: on unless INSTAADE_T3_PROXY turns it off.
             let gate = t3proxy::Gate::from_env();
             if gate.on() {
@@ -325,8 +322,9 @@ pub fn run() {
     });
 }
 
-/// The autostart plugin: the login item on Windows and before macOS 13. On macOS its
-/// LaunchAgent keeps the label older releases gave it (see `login::agent_label`).
+/// The autostart plugin: the login item before macOS 13. On macOS its LaunchAgent keeps the
+/// label older releases gave it (see `login::agent_label`).
+#[cfg(not(windows))]
 fn autostart<R: tauri::Runtime>(identifier: &str) -> tauri::plugin::TauriPlugin<R> {
     let builder = tauri_plugin_autostart::Builder::new().args([login::AT_LOGIN]);
     #[cfg(target_os = "macos")]
