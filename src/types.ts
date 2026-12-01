@@ -80,10 +80,22 @@ export interface AdeView {
    * runs on the sandbox, the OpenSSH client's, such as "OpenSSH 10.3p1". */
   version: string | null;
   downloadUrl: string;
-  /** The version of the ADE's own app that opens its sandboxes in place of the terminal (Herdr
-   * Desktop), when it is on this computer and passes its check. null otherwise, and for every
-   * ADE without one. */
-  appVersion: string | null;
+  /** The ADE's own app that Open uses in place of the terminal (Herdr Desktop), when a copy with
+   * its identifier is on this computer, whether or not it passes its check. null when it is
+   * not, and for every ADE without one. */
+  app: AppView | null;
+}
+
+/** A terminal ADE's own app on this computer, as the back end last found it (Rust:
+ * `app::AppView`). Being here and passing the check are apart: Open uses only a verified app,
+ * and one that is not makes Open fail, so the terminal must stay one click away. */
+export interface AppView {
+  /** Such as "Herdr Desktop". */
+  name: string;
+  /** The version its bundle names; null when it does not read. */
+  version: string | null;
+  /** It passes its check (identifier and signature), so Open uses it. */
+  verified: boolean;
 }
 
 export interface SnapshotView {

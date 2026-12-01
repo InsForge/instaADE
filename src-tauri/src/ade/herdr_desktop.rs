@@ -198,8 +198,10 @@ fn core_link() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(CORE_LINK))
 }
 
-/// Why a herdr-core that fails its check is not used.
-const CORE_NOT_VERIFIED: &str = "Could not verify herdr-core in ~/.local/bin. Update it in Herdr Desktop's Settings, or install it again";
+/// Why a herdr-core that fails its check is not used. It names no control of Herdr Desktop:
+/// which one fixes a core that fails its signature was not checked.
+const CORE_NOT_VERIFIED: &str =
+    "Could not verify herdr-core in ~/.local/bin. Install herdr-core again";
 
 /// Has herdr-core add the sandbox's SSH host as one of its machines (`TerminalApp::add`). The
 /// app at the path is not used: herdr-core is not in its bundle. See `add_machine_with`.

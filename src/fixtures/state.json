@@ -26,7 +26,7 @@
       "shortName": "T3",
       "version": "0.1.10",
       "downloadUrl": "https://github.com/pingdotgg/t3code/releases/latest",
-      "appVersion": null
+      "app": null
     },
     {
       "id": "cmux",
@@ -34,7 +34,7 @@
       "shortName": "cmux",
       "version": "0.64.25",
       "downloadUrl": "https://github.com/manaflow-ai/cmux/releases/latest",
-      "appVersion": null
+      "app": null
     },
     {
       "id": "orca",
@@ -42,7 +42,7 @@
       "shortName": "Orca",
       "version": "1.4.269",
       "downloadUrl": "https://github.com/stablyai/orca/releases/latest",
-      "appVersion": null
+      "app": null
     }
   ],
   "sandboxes": [

@@ -51,7 +51,7 @@ export default function Settings({ state, run }: { state: AppState; run: Run }) 
                     </span>
                     <span className="small muted">
                       {a.version ?? "Not found"}
-                      {app && ` · ${app.name} ${app.version}`}
+                      {app && ` · ${[app.name, app.version].filter(Boolean).join(" ")}${app.verified ? "" : ", not verified"}`}
                     </span>
                   </li>
                 );

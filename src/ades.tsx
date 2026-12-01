@@ -1,6 +1,6 @@
 import { adeLogoUrl } from "./hero/ade-logo";
 import { MarkTile } from "./icons";
-import type { AdeId, AppState, SandboxView } from "./types";
+import type { AdeId, AppState, AppView, SandboxView } from "./types";
 
 /** What the popover is for: plain Instabox (sandboxes only) or opening sandboxes in an ADE. */
 export type Mode = "instabox" | AdeId;
@@ -53,16 +53,10 @@ export const pairs = (id: AdeId) => id === "t3";
  * OpenSSH client, which the back end reports as the ADE's version. */
 export const inTerminal = (id: AdeId) => id === "herdr";
 
-/** The own app of a terminal ADE, which Open uses in place of the terminal when it is here. */
-const TERMINAL_APPS: Partial<Record<AdeId, string>> = { herdr: "Herdr Desktop" };
-
-/** The name and version of the ADE's own app when Open uses it in place of the terminal (Herdr
- * Desktop on this computer); null when Open uses the terminal. */
-export function terminalApp(state: AppState, id: AdeId): { name: string; version: string } | null {
-  const name = TERMINAL_APPS[id];
-  const version = localAde(state, id)?.appVersion;
-  return name && version ? { name, version } : null;
-}
+/** The ADE's own app on this computer (Herdr Desktop), verified or not; null when Open uses the
+ * terminal. While it is here, Open goes to it, or fails with the reason when it is not verified,
+ * so the terminal must stay one click away in both cases. */
+export const terminalApp = (state: AppState, id: AdeId): AppView | null => localAde(state, id)?.app ?? null;
 
 /** True when the ADE's app is on this computer, so it can open sandboxes here. */
 export const onThisComputer = (state: AppState, id: AdeId) => localAde(state, id)?.version != null;

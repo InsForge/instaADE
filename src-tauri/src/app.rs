@@ -238,10 +238,10 @@ pub struct AdeView {
     /// The desktop app's version; None when it is not found on this computer.
     pub version: Option<String>,
     pub download_url: &'static str,
-    /// The version of the ADE's own app that opens its sandboxes in place of the terminal
-    /// (Herdr Desktop), when it is on this computer and passes its check. None otherwise, and
-    /// for every ADE without one.
-    pub app_version: Option<String>,
+    /// The ADE's own app that Open uses in place of the terminal (Herdr Desktop), when a copy
+    /// with its identifier is on this computer, whether or not it passes its check. None when
+    /// it is not, and for every ADE without one.
+    pub app: Option<AppView>,
 }
 
 impl AdeView {
@@ -252,9 +252,23 @@ impl AdeView {
             short_name: ade.short_name(),
             version,
             download_url: ade.download_url(),
-            app_version: None,
+            app: None,
         }
     }
+}
+
+/// A terminal ADE's own app on this computer (`AdeView::app`), as InstaADE last found it. Being
+/// here and passing the check are kept apart: Open uses only an app that passes, and one that
+/// fails makes Open fail with the reason, so the UI must still offer the terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppView {
+    /// Such as "Herdr Desktop".
+    pub name: &'static str,
+    /// The version its bundle names; None when it does not read.
+    pub version: Option<String>,
+    /// It passes its check (identifier and signature), so Open uses it.
+    pub verified: bool,
 }
 
 /// A sandbox T3 Code saved with its published port, which it should reach through the T3 proxy
@@ -932,11 +946,11 @@ impl AppState {
         }
     }
 
-    /// Records the version of `ade`'s own app found and checked on this computer (Herdr
-    /// Desktop); None: not found, or it failed its check. Only for an ADE listed already.
-    pub fn set_app_version(&mut self, ade: Ade, version: Option<String>) {
+    /// Records `ade`'s own app as found on this computer (Herdr Desktop), checked or not; None:
+    /// not found. Only for an ADE listed already.
+    pub fn set_app(&mut self, ade: Ade, app: Option<AppView>) {
         if let Some(a) = self.ades.iter_mut().find(|a| a.id == ade) {
-            a.app_version = version;
+            a.app = app;
         }
     }
 
@@ -1369,6 +1383,23 @@ fn app_not_verified(ade: Ade) -> ErrorView {
         app_name(ade),
         terminal_way(ade)
     ))
+}
+
+/// A terminal ADE's own app (Herdr Desktop) was here when the Open began and is gone now. The
+/// next Open uses the terminal, so the error points to Open, not to the Terminal button, which
+/// shows no more.
+fn app_gone(ade: Ade) -> ErrorView {
+    ErrorView::other(format!(
+        "{} is no longer on this computer. Click Open in {} again to use the terminal.",
+        app_name(ade),
+        ade.name()
+    ))
+}
+
+/// A terminal ADE's own app, where it is and what the UI shows of it (`Core::terminal_app`).
+struct FoundApp {
+    path: PathBuf,
+    view: AppView,
 }
 
 /// A terminal ADE's own app (Herdr Desktop) could not `what`, for the reason `why`.
@@ -1944,7 +1975,7 @@ impl Core {
                 i.state.set_desktop(ade, v);
             }
             for (ade, v) in apps {
-                i.state.set_app_version(ade, v);
+                i.state.set_app(ade, v);
             }
         });
         let since = self.account();
@@ -2035,7 +2066,7 @@ impl Core {
             let mut found = Vec::new();
             if let Some((me, orgs, templates, snapshots, desktop, apps)) = account_reads {
                 for (ade, v) in apps {
-                    i.state.set_app_version(ade, v);
+                    i.state.set_app(ade, v);
                 }
                 match me {
                     Ok(v) => i.data.me = Some(v),
@@ -2112,7 +2143,7 @@ impl Core {
         let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
         let jobs = self.update(|i| {
             for (ade, v) in apps {
-                i.state.set_app_version(ade, v);
+                i.state.set_app(ade, v);
             }
             i.set_desktop_versions(found)
         });
@@ -2120,22 +2151,15 @@ impl Core {
         Ok(())
     }
 
-    /// The version of each terminal ADE's own app on this computer (Herdr Desktop), found and
-    /// checked off the async runtime. None: not found, or it fails its check.
-    async fn detect_apps(&self) -> Vec<(Ade, Option<String>)> {
+    /// Each terminal ADE's own app on this computer (Herdr Desktop), found and checked off the
+    /// async runtime. None: not found. An app that fails its check is still listed, unverified.
+    async fn detect_apps(&self) -> Vec<(Ade, Option<AppView>)> {
         let mut found = Vec::new();
         for ade in ade::local() {
-            let Some(app) = ade.terminal_app() else {
-                continue;
-            };
-            let version = match self.terminal_app(ade).await {
-                Some((at, true)) => tokio::task::spawn_blocking(move || (app.version)(&at).ok())
-                    .await
-                    .ok()
-                    .flatten(),
-                _ => None,
-            };
-            found.push((ade, version));
+            if ade.terminal_app().is_some() {
+                let app = self.terminal_app(ade).await.map(|f| f.view);
+                found.push((ade, app));
+            }
         }
         found
     }
@@ -3333,21 +3357,27 @@ impl Core {
         account: u64,
         connect: bool,
     ) -> Res<()> {
-        match self.terminal_app(ade).await {
+        let found = self.seen_terminal_app(ade).await;
+        match found {
             None => self.open_terminal_login(ade, id, account).await,
-            Some((_, true)) => self.open_terminal_app(ade, id, account, connect).await,
-            Some((_, false)) => Err(app_not_verified(ade)),
+            Some(f) if f.view.verified => self.open_terminal_app(ade, id, account, connect).await,
+            Some(_) => Err(app_not_verified(ade)),
         }
     }
 
-    /// The terminal ADE's own app on this computer, and whether it passes its check, found and
-    /// checked now, off the async runtime. None: not installed.
-    async fn terminal_app(&self, ade: Ade) -> Option<(PathBuf, bool)> {
+    /// The terminal ADE's own app on this computer, whether it passes its check, and its
+    /// version, found and read now, off the async runtime. None: not installed.
+    async fn terminal_app(&self, ade: Ade) -> Option<FoundApp> {
         let (locate, verify) = (self.app_locate.clone(), self.app_verify.clone());
         tokio::task::spawn_blocking(move || {
-            locate(ade).map(|app| {
-                let ok = verify(ade, &app);
-                (app, ok)
+            let app = ade.terminal_app()?;
+            locate(ade).map(|path| {
+                let view = AppView {
+                    name: app.name,
+                    version: (app.version)(&path).ok(),
+                    verified: verify(ade, &path),
+                };
+                FoundApp { path, view }
             })
         })
         .await
@@ -3355,12 +3385,23 @@ impl Core {
         .flatten()
     }
 
+    /// `terminal_app`, also put in the state, so the UI shows what this Open found: an app found
+    /// since the last look, or one that fails its check now, still gets its Terminal button,
+    /// which the error names.
+    async fn seen_terminal_app(&self, ade: Ade) -> Option<FoundApp> {
+        let found = self.terminal_app(ade).await;
+        let view = found.as_ref().map(|f| f.view.clone());
+        self.update(|i| i.state.set_app(ade, view));
+        found
+    }
+
     /// The terminal ADE's own app, found and checked now. An error when it is gone or fails
     /// its check: the Open started in the app, so it does not turn to the terminal.
     async fn checked_terminal_app(&self, ade: Ade) -> Res<PathBuf> {
-        match self.terminal_app(ade).await {
-            Some((app, true)) => Ok(app),
-            _ => Err(app_not_verified(ade)),
+        match self.seen_terminal_app(ade).await {
+            Some(f) if f.view.verified => Ok(f.path),
+            Some(_) => Err(app_not_verified(ade)),
+            None => Err(app_gone(ade)),
         }
     }
 
@@ -6065,7 +6106,7 @@ mod tests {
             serde_json::json!([{
                 "id": "t3", "name": "T3 Code", "shortName": "T3", "version": "0.1.10",
                 "downloadUrl": "https://github.com/pingdotgg/t3code/releases/latest",
-                "appVersion": null
+                "app": null
             }])
         );
         s.set_desktop(Ade::T3, None);
@@ -10691,29 +10732,127 @@ mod tests {
         assert_eq!((holds(&d.core), holds(&other.core)), (1, 0));
     }
 
+    /// Herdr Desktop as the UI gets it.
+    fn herdr_desktop(verified: bool) -> Option<AppView> {
+        Some(AppView {
+            name: "Herdr Desktop",
+            version: Some("0.1.18".into()),
+            verified,
+        })
+    }
+
+    fn app_in_state(core: &Core) -> Option<AppView> {
+        core.state()
+            .ades
+            .into_iter()
+            .find(|a| a.id == Ade::Herdr)
+            .and_then(|a| a.app)
+    }
+
     #[tokio::test]
-    async fn herdr_desktop_shows_its_version_only_when_it_passes_its_check() {
+    async fn herdr_desktop_is_listed_when_it_is_here_and_marked_when_it_passes_its_check() {
         let (_server, base) = cmux_server(serde_json::json!({})).await;
         let d = desktop_core(&base, vec![true]);
-        let found = d.core.detect_apps().await;
         // Herdr is the one ADE with an app of its own.
-        assert_eq!(found, [(Ade::Herdr, Some("0.1.18".to_string()))]);
+        assert_eq!(
+            d.core.detect_apps().await,
+            [(Ade::Herdr, herdr_desktop(true))]
+        );
+        // One that fails its check is still here: Open fails with the reason, and the UI must
+        // still offer the terminal that the error names.
         let failing = desktop_core(&base, vec![false]);
-        assert_eq!(failing.core.detect_apps().await, [(Ade::Herdr, None)]);
+        assert_eq!(
+            failing.core.detect_apps().await,
+            [(Ade::Herdr, herdr_desktop(false))]
+        );
         // A computer without it: Herdr opens in the terminal.
         let (core, _) = herdr_core(&base, true);
         assert_eq!(core.detect_apps().await, [(Ade::Herdr, None)]);
         let mut s = AppState::default();
         s.set_desktop(Ade::Herdr, Some("OpenSSH 10.3p1".into()));
-        s.set_app_version(Ade::Herdr, Some("0.1.18".into()));
-        s.set_app_version(Ade::Orca, Some("1.0.0".into()));
+        s.set_app(Ade::Herdr, herdr_desktop(false));
+        s.set_app(Ade::Orca, herdr_desktop(true));
         let j = serde_json::to_value(&s).unwrap();
-        assert_eq!(j["ades"][0]["appVersion"], "0.1.18");
+        assert_eq!(
+            j["ades"][0]["app"],
+            serde_json::json!({"name": "Herdr Desktop", "version": "0.1.18", "verified": false})
+        );
         assert_eq!(
             j["ades"].as_array().unwrap().len(),
             1,
             "no entry for an unlisted ADE"
         );
+    }
+
+    #[tokio::test]
+    async fn an_open_shows_the_herdr_desktop_it_found_so_the_terminal_button_is_there() {
+        let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
+        let (_server, base) = herdr_server(md, herdr_installed()).await;
+        // Installed since the last look, with a signature that fails: the state did not know it.
+        let d = desktop_core(&base, vec![false]);
+        d.core.refresh(false).await;
+        assert_eq!(app_in_state(&d.core), None);
+        let e = d
+            .core
+            .open_in_ade("m1", Some(Ade::Herdr))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("click Terminal next to Herdr"), "{e:?}");
+        // The error names the Terminal button, so the UI gets the app and shows the button.
+        assert_eq!(app_in_state(&d.core), herdr_desktop(false));
+        // It passes again: the next Open records that.
+        let d = desktop_core(&base, vec![true]);
+        d.core.refresh(false).await;
+        d.core.open_in_ade("m1", Some(Ade::Herdr)).await.unwrap();
+        assert_eq!(app_in_state(&d.core), herdr_desktop(true));
+    }
+
+    #[tokio::test]
+    async fn a_herdr_desktop_gone_while_the_sandbox_wakes_points_to_open_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
+        let (_server, base) = herdr_server(md, herdr_installed()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app =
+            ade::herdr_desktop::test_bundle(dir.path(), ade::herdr_desktop::BUNDLE_ID, "0.1.18");
+        let home = tempfile::tempdir().unwrap();
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(ssh_config::SyncedStore::new(
+                MemorySshStore::default(),
+                home.path().to_path_buf(),
+            )),
+            home.path().to_path_buf(),
+        );
+        // Here at the first look, gone at the next.
+        let looks = Arc::new(AtomicUsize::new(0));
+        let core = Arc::new(
+            core.with_apps(
+                Arc::new(|ade| (ade == Ade::Herdr).then(|| PathBuf::from(HERDR_SSH))),
+                Arc::new(|ade, path| ade.verify(path)),
+            )
+            .with_terminal_app(
+                Arc::new(move |_| (looks.fetch_add(1, SeqCst) == 0).then(|| app.clone())),
+                Arc::new(|_, _| true),
+                Arc::new(|_, _, _| panic!("herdr-core runs only for an app that is here")),
+                Arc::new(|_, _, _, _| panic!("nothing to show")),
+            ),
+        );
+        sign_in_as(&core, &base, 7);
+        core.update(|i| {
+            i.state
+                .set_desktop(Ade::Herdr, Some("OpenSSH 10.3p1".into()))
+        });
+        core.refresh(false).await;
+        let e = core.open_in_ade("m1", Some(Ade::Herdr)).await.unwrap_err();
+        assert_eq!(
+            e.message,
+            "Herdr Desktop is no longer on this computer. Click Open in Herdr again to use the terminal."
+        );
+        // The UI drops it too, so its Open uses the terminal and no Terminal button is left.
+        assert_eq!(app_in_state(&core), None);
+        assert!(opened.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

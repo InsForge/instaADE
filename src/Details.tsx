@@ -266,7 +266,9 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                           {needsUpdate && <span className="small amber">Needs update</span>}
                         </span>
                         {id === "t3" && s.t3Version && <span className="small muted">{s.t3Version}</span>}
-                        {app && <span className="small muted">Opens in {app.name}</span>}
+                        {app && (app.verified
+                          ? <span className="small muted">Opens in {app.name}</span>
+                          : <span className="small amber">{app.name} could not be verified</span>)}
                       </div>
                     </div>
                     <div className="connected-ade-state">
