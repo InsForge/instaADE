@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import type { KeyboardEvent } from "react";
-import { AdeBadge, COMING_SOON, modeName } from "./ades";
+import { AdeBadge, COMING_SOON, modeName, NO_ADE, NO_ADE_LINE } from "./ades";
 import type { Mode } from "./ades";
 import { thisComputer } from "./common";
 import unfold from "./assets/main-view/unfold.svg";
@@ -97,18 +97,18 @@ export default function AdeSwitcher({ state, mode, open, onOpenChange, onChoose 
       <button
         ref={button}
         className="ade-picker"
-        title={name}
         aria-label={`ADE: ${name}. Switch ADE`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => onOpenChange(!open)}
       >
         <AdeBadge id={mode} />
+        <span className="strong ade-picker-name">{name}</span>
         <img src={unfold} alt="" />
       </button>
       {open && container && createPortal(
         <div ref={menu} role="menu" aria-label="Open sandboxes in" className="menu ade-menu" onKeyDown={onKeyDown}>
-          {item("instabox", "InstaBox", "Sandboxes only, no ADE")}
+          {item("instabox", NO_ADE, NO_ADE_LINE)}
           <div className="menu-sep" role="separator" />
           <span className="ade-menu-label">Open sandboxes in an ADE</span>
           {state.ades.map((a) => item(a.id, a.name, adeLine(a, state)))}

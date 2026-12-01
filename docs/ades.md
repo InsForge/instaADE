@@ -8,6 +8,15 @@ Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which t
 
 After Claude Code signs in on a sandbox, and in the background at each Open in cmux, Orca, Paradev or Herdr while it is signed in, InstaADE sets `hasCompletedOnboarding` in `~/.claude.json` there, so `claude` in a terminal does not ask to log in again.
 
+## Picking an ADE
+
+The menu at the top picks the ADE your sandboxes open in. InstaADE keeps the pick on this computer, for each instabox account.
+
+- When an account has no pick on this computer, InstaADE asks where you code before it shows the list, such as right after the first sign-in. The ADEs on this computer come first. An ADE that is not here has **Get it**, which opens its download page and does not pick it. **No ADE**, picked at first, shows sandboxes only, with SSH.
+- An account with no pick that has a sandbox with T3 (set up by Instabox 0.1.x) is not asked: InstaADE picks T3 Code for it. T3 Code on this computer alone picks nothing.
+- When the app of the picked ADE is not on this computer, the list says so and offers its download. A pick of an ADE this computer does not run, such as cmux on Windows, shows No ADE.
+- A tip left of the menu points at it once. **Got it**, or opening the menu, ends it on this computer.
+
 ## Next steps
 
 For Orca, Paseo and a first Paradev setup, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.

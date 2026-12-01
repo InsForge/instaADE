@@ -37,7 +37,7 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
    - Had Instabox, its old name? InstaADE replaces it and keeps your sign-in and data.
 3. Click the InstaADE icon in the menu bar or the system tray (on Windows, maybe under the **^** arrow). Can't find it? See [Troubleshooting](#troubleshooting).
 4. Sign in with GitHub or Google.
-5. Pick your ADE in the menu at the top. **InstaBox** shows sandboxes only.
+5. Pick where you code: your ADE, or **No ADE** for sandboxes only. Change it anytime in the menu at the top.
 6. Click **New sandbox**, pick a size, then click **Create sandbox**.
 7. Confirm the sandbox in your ADE if it asks. Orca, Paradev and Paseo need one more step the first time, below. InstaADE shows it on the sandbox until you click **Done**; Paradev's goes by itself once its host runs.
 
@@ -117,6 +117,7 @@ bun install
 
 - For browser-only UI development, run `bun run dev` and open `http://localhost:1420`. It shows labeled sample data; refresh to reset. Use the menu bar app for real sandbox and desktop actions.
 - The default layout removes the hero and uses its colors as the app background, fading to black over the top 200px. Open `http://localhost:1420/?layout=hero` to compare the original hero layout.
+- `?firstRun=picker` shows the first-run picker, `?firstRun=empty` and `?firstRun=empty-no-ade` an empty list with the tip, and `?firstRun=tip` the sample list with the tip. They show again at each refresh.
 - The browser preview never calls the app or the instabox API. Actions that need them, such as Open or Install, show an error there.
 - Set `INSTABOX_API_URL` to point the app at another API.
 - Set `INSTABOX_API_KEY` to sign in with an API key instead of the browser.
