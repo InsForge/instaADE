@@ -257,6 +257,8 @@ export async function invokePreview(command: string, args: Record<string, unknow
     }
     case "set_start_at_login": state = { ...state, startAtLogin: Boolean(args.on) }; break;
     case "dismiss_progress": state = { ...state, progress: null }; break;
+    // The preview's errors live only in the screen that showed them, which a switch clears.
+    case "ade_switched": return undefined;
     case "dismiss_old_app": state = { ...state, oldApp: null }; break;
     // Nothing is copied: there is no T3 proxy here.
     case "copy_t3_switch_url": return undefined;
