@@ -383,7 +383,8 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
           onClose={closeMenu}
         />
       )}
-      {state.t3Switch && !needSetup && <T3SwitchGuide key={state.t3Switch.id} guide={state.t3Switch} run={run} />}
+      {/* Not keyed by the bare id: Details, a sibling, is, and React duplicates siblings with one key. */}
+      {state.t3Switch && !needSetup && <T3SwitchGuide key={`t3-switch-${state.t3Switch.id}`} guide={state.t3Switch} run={run} />}
     </main>
   );
 }

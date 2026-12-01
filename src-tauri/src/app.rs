@@ -3317,9 +3317,9 @@ impl Core {
 
     /// Copies the address the user adds an SSH host by in `ade`'s app (Paseo's `ssh://<alias>`).
     /// It holds no token, so it stays on the clipboard. The next step names it and copies it
-    /// too, so a copy that fails (no clipboard here yet, as on Windows) is only logged.
+    /// too, so a copy that fails (no clipboard here yet, as on Linux) is only logged.
     async fn copy_address(self: &Arc<Self>, ade: Ade, address: String) {
-        // pbcopy blocks for a moment, so off the async runtime.
+        // The clipboard command blocks for a moment, so off the async runtime.
         let core = self.clone();
         let copied = tokio::task::spawn_blocking(move || core.clipboard.copy_plain(&address))
             .await

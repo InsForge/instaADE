@@ -23,12 +23,53 @@ pub trait Clipboard: Send + Sync {
     fn write(&self, text: &str) -> Result<(), String>;
 }
 
-/// `pbpaste` and `pbcopy` on macOS. No other platform has a clipboard here yet: Paradev, a
-/// macOS app, needs it, and Paseo on Windows shows its address without copying it.
+/// `pbpaste` and `pbcopy` on macOS, Windows PowerShell's `Get-Clipboard` and Windows Forms'
+/// clipboard on Windows. Other platforms have no clipboard here yet.
 pub struct SystemClipboard;
+
+/// Windows PowerShell, by its path, so no other `powershell.exe` on PATH runs.
+#[cfg(windows)]
+fn powershell() -> std::process::Command {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let mut cmd = command(
+        std::path::Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command"]);
+    cmd
+}
+
+/// The text Windows PowerShell's `Get-Clipboard -Raw` printed: it ends the text with a line
+/// break of its own.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_clipboard_text(out: &[u8]) -> Option<String> {
+    let s = String::from_utf8(out.to_vec()).ok()?;
+    Some(s.strip_suffix("\r\n").unwrap_or(&s).to_string())
+}
+
+fn write_result(tool: &str, r: Result<crate::process::Captured, RunError>) -> Result<(), String> {
+    match r {
+        Ok((Some(0), _, _)) => Ok(()),
+        Ok((code, _, err)) => Err(format!(
+            "Could not copy to the clipboard ({tool} exited with {code:?}): {}",
+            String::from_utf8_lossy(&err).trim()
+        )),
+        Err(RunError::Spawn(e)) => Err(format!("Could not copy to the clipboard: {e}")),
+        Err(RunError::TimedOut) => Err("Copying to the clipboard took too long".to_string()),
+    }
+}
 
 impl Clipboard for SystemClipboard {
     fn read(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            let mut cmd = powershell();
+            cmd.arg("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw");
+            return match run_bounded(cmd, TIMEOUT) {
+                Ok((Some(0), out, _)) => windows_clipboard_text(&out),
+                _ => None,
+            };
+        }
+        #[allow(unreachable_code)]
         if !cfg!(target_os = "macos") {
             return None;
         }
@@ -39,18 +80,36 @@ impl Clipboard for SystemClipboard {
     }
 
     fn write(&self, text: &str) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            // The text comes on stdin, never on the command line, which other programs can read.
+            // It is kept out of Windows' clipboard history and cloud clipboard, which would keep
+            // a pairing link past its clearing.
+            let mut cmd = powershell();
+            cmd.arg(
+                "[Console]::InputEncoding = [Text.Encoding]::UTF8; \
+                 Add-Type -AssemblyName System.Windows.Forms; \
+                 $t = [Console]::In.ReadToEnd(); \
+                 if ($t.Length -eq 0) { [Windows.Forms.Clipboard]::Clear(); exit 0 }; \
+                 $no = [BitConverter]::GetBytes([int32]0); \
+                 $d = New-Object Windows.Forms.DataObject; \
+                 $d.SetText($t); \
+                 $d.SetData('CanIncludeInClipboardHistory', [IO.MemoryStream]::new($no)); \
+                 $d.SetData('CanUploadToCloudClipboard', [IO.MemoryStream]::new($no)); \
+                 [Windows.Forms.Clipboard]::SetDataObject($d, $true)",
+            );
+            return write_result("PowerShell", run_with_input(cmd, text.as_bytes(), TIMEOUT));
+        }
+        #[allow(unreachable_code)]
         if !cfg!(target_os = "macos") {
-            return Err("Copying to the clipboard is only on macOS for now".to_string());
+            return Err(
+                "Copying to the clipboard is only on macOS and Windows for now".to_string(),
+            );
         }
-        match run_with_input(command("/usr/bin/pbcopy"), text.as_bytes(), TIMEOUT) {
-            Ok((Some(0), _, _)) => Ok(()),
-            Ok((code, _, err)) => Err(format!(
-                "Could not copy to the clipboard (pbcopy exited with {code:?}): {}",
-                String::from_utf8_lossy(&err).trim()
-            )),
-            Err(RunError::Spawn(e)) => Err(format!("Could not copy to the clipboard: {e}")),
-            Err(RunError::TimedOut) => Err("Copying to the clipboard took too long".to_string()),
-        }
+        write_result(
+            "pbcopy",
+            run_with_input(command("/usr/bin/pbcopy"), text.as_bytes(), TIMEOUT),
+        )
     }
 }
 
@@ -477,8 +536,22 @@ mod tests {
     }
 
     #[test]
-    fn the_system_clipboard_is_macos_only() {
-        if !cfg!(target_os = "macos") {
+    fn windows_clipboard_text_drops_the_line_break_powershell_adds() {
+        assert_eq!(
+            windows_clipboard_text(b"http://localhost:37801/pair#token=x\r\n").as_deref(),
+            Some("http://localhost:37801/pair#token=x")
+        );
+        assert_eq!(
+            windows_clipboard_text(b"a\r\n\r\n").as_deref(),
+            Some("a\r\n")
+        );
+        assert_eq!(windows_clipboard_text(b"").as_deref(), Some(""));
+        assert_eq!(windows_clipboard_text(&[0xff]), None);
+    }
+
+    #[test]
+    fn the_system_clipboard_is_macos_and_windows_only() {
+        if !cfg!(any(target_os = "macos", windows)) {
             assert_eq!(SystemClipboard.read(), None);
             assert!(SystemClipboard.write("x").is_err());
         }

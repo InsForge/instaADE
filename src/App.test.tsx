@@ -230,6 +230,20 @@ test("clicking a row opens its details and Back returns to the list", async () =
   expect(screen.queryByText("dev-1")).toBeNull();
 });
 
+test("the T3 switch guide over a sandbox's details leaves one details view after Done", async () => {
+  const { state } = show({}, [{}]);
+  await userEvent.click(await screen.findByText("dev-1"));
+  const guide = { ...state, t3Switch: { id: "a", name: "dev-1", oldAddress: "http://dev-1.instabox.sh", newAddress: "http://localhost:37801" } };
+  for (let i = 0; i < 3; i++) act(() => emit(structuredClone(guide)));
+  await screen.findByRole("dialog", { name: "Switch dev-1 to the local connection" });
+  expect(popover().querySelectorAll(":scope > .scroll")).toHaveLength(1);
+  act(() => emit({ ...state }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(popover().querySelectorAll(":scope > .scroll")).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  expect(popover().querySelectorAll(":scope > .scroll:not(.main-scroll)")).toHaveLength(0);
+});
+
 test("details of a sandbox that disappears go back to the list", async () => {
   show({}, [{}]);
   await userEvent.click(await screen.findByText("dev-1"));

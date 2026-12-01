@@ -4,7 +4,7 @@
 //! Upstream, the proxy uses a DPoP session of its own (`dpop`): a P-256 key per sandbox, a
 //! pairing credential from `t3 auth pairing create` run through the instabox exec API, and the
 //! one-hour token T3 trades it for. Key and token are kept together in the keychain
-//! (`t3-proxy-tokens`). A T3 without DPoP (older than 0.1.11) gets the earlier bearer session
+//! (`t3-proxy-token-<id>`). A T3 without DPoP (older than 0.1.11) gets the earlier bearer session
 //! (`t3 auth session issue`) only with `INSTAADE_T3_PROXY=any`.
 
 use super::dpop::{self, Credential, DpopKey};
@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -24,6 +24,8 @@ use tokio::task::JoinHandle;
 /// The first port a proxy may take. Each sandbox keeps the one it got: T3 Code saves it.
 pub const BASE_PORT: u16 = 37800;
 const PORT_RANGE: u16 = 1000;
+/// The file in the hub's folder that lists the ports of deleted sandboxes.
+const RETIRED_PORTS: &str = "retired-ports.json";
 
 /// Issues a bearer session for the proxy on a T3 without DPoP, printed alone on stdout. The base
 /// directory is the `t3-instabox` service's (see `t3::PAIR_SCRIPT`).
@@ -97,36 +99,48 @@ pub trait TokenStore: Send + Sync {
     fn remove(&self, id: &str) -> Result<(), String>;
 }
 
-/// The OS keychain, next to the app's other secrets: one entry, account `t3-proxy-tokens`,
-/// holding a JSON map from sandbox id to token.
+/// The OS keychain, next to the app's other secrets: one entry per sandbox, account
+/// `t3-proxy-token-<id>`. One entry for all of them would pass Windows Credential Manager's
+/// limit of 2560 UTF-16 characters with the second sandbox. Earlier versions kept that one
+/// entry, account `t3-proxy-tokens`, a JSON map from sandbox id to token: a token still in it
+/// is read from there and moves out when saved again or removed.
 pub struct KeyringTokenStore;
 
-const KEYCHAIN_ACCOUNT: &str = "t3-proxy-tokens";
-/// Serializes read-change-write of the one entry.
+const LEGACY_ACCOUNT: &str = "t3-proxy-tokens";
+/// Serializes read-change-write of the legacy entry.
 static KEYCHAIN_LOCK: Mutex<()> = Mutex::new(());
 
+fn token_account(id: &str) -> String {
+    format!("t3-proxy-token-{id}")
+}
+
 impl KeyringTokenStore {
-    fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new(crate::keychain_service(), KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())
+    fn entry(account: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(crate::keychain_service(), account).map_err(|e| e.to_string())
     }
 
-    fn read() -> Result<HashMap<String, String>, String> {
-        match Self::entry()?.get_password() {
+    fn legacy() -> Result<HashMap<String, String>, String> {
+        match Self::entry(LEGACY_ACCOUNT)?.get_password() {
             Ok(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
             Err(keyring::Error::NoEntry) => Ok(HashMap::new()),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    fn write(all: &HashMap<String, String>) -> Result<(), String> {
+    /// Takes `id` out of the legacy entry, deleting the entry once it is empty.
+    fn drop_legacy(id: &str) -> Result<(), String> {
+        let mut all = Self::legacy()?;
+        if all.remove(id).is_none() {
+            return Ok(());
+        }
         if all.is_empty() {
-            return match Self::entry()?.delete_credential() {
+            return match Self::entry(LEGACY_ACCOUNT)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(e) => Err(e.to_string()),
             };
         }
-        let json = serde_json::to_string(all).map_err(|e| e.to_string())?;
-        Self::entry()?
+        let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+        Self::entry(LEGACY_ACCOUNT)?
             .set_password(&json)
             .map_err(|e| e.to_string())
     }
@@ -135,23 +149,28 @@ impl KeyringTokenStore {
 impl TokenStore for KeyringTokenStore {
     fn load(&self, id: &str) -> Result<Option<String>, String> {
         let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(Self::read()?.remove(id))
+        match Self::entry(&token_account(id))?.get_password() {
+            Ok(t) => Ok(Some(t)),
+            Err(keyring::Error::NoEntry) => Ok(Self::legacy()?.remove(id)),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn save(&self, id: &str, token: &str) -> Result<(), String> {
         let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = Self::read()?;
-        all.insert(id.to_string(), token.to_string());
-        Self::write(&all)
+        Self::entry(&token_account(id))?
+            .set_password(token)
+            .map_err(|e| e.to_string())?;
+        Self::drop_legacy(id)
     }
 
     fn remove(&self, id: &str) -> Result<(), String> {
         let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = Self::read()?;
-        if all.remove(id).is_some() {
-            Self::write(&all)?;
+        match Self::entry(&token_account(id))?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(e.to_string()),
         }
-        Ok(())
+        Self::drop_legacy(id)
     }
 }
 
@@ -225,6 +244,8 @@ pub struct Hub {
     running: tokio::sync::Mutex<HashMap<String, Running>>,
     /// Held from the check for a running proxy to its start, so a sandbox gets one proxy.
     starting: tokio::sync::Mutex<()>,
+    /// Held while `retire_port` rewrites the list, so two deletions keep both ports.
+    retiring: Mutex<()>,
     /// Test only: a pause after that check, so two pairings meet there.
     #[cfg(test)]
     pub(super) pause_after_check: std::sync::Mutex<Option<Duration>>,
@@ -247,6 +268,7 @@ impl Hub {
             http: reqwest::Client::new(),
             running: tokio::sync::Mutex::new(HashMap::new()),
             starting: tokio::sync::Mutex::new(()),
+            retiring: Mutex::new(()),
             #[cfg(test)]
             pause_after_check: std::sync::Mutex::new(None),
         })
@@ -361,11 +383,29 @@ impl Hub {
 
     /// Stops the proxy of a deleted sandbox and removes what it kept: its record, cache, chats,
     /// images and upstream token.
+    /// Its port is retired, never given to another sandbox: T3 Code keeps the deleted sandbox's
+    /// environment under that address and refuses a new sandbox's pairing there.
     async fn forget(&self, id: &str) {
-        if let Some(r) = self.running.lock().await.remove(id) {
-            r.server.abort();
+        let port = match self.running.lock().await.remove(id) {
+            Some(r) => {
+                r.server.abort();
+                Some(r.runtime.record().port)
+            }
+            None => std::fs::read(runtime::record_path(&self.dir.join(id)))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
+                .map(|r| r.port),
+        };
+        let retired = match port.map(|p| self.retire_port(p)) {
+            Some(Err(e)) => {
+                log_warn!("{id}: retiring its port: {e:#}; its record stays to hold the port");
+                false
+            }
+            _ => true,
+        };
+        if retired {
+            let _ = std::fs::remove_dir_all(self.dir.join(id));
         }
-        let _ = std::fs::remove_dir_all(self.dir.join(id));
         if let Err(e) = self.tokens.remove(id) {
             log_warn!("{id}: removing its token: {e}");
         }
@@ -375,7 +415,8 @@ impl Hub {
     /// A free port for a new sandbox, the first in the range no record has. It stays bound, so
     /// no other proxy takes it before this one serves on it.
     async fn free_port(&self) -> Result<TcpListener> {
-        let taken: Vec<u16> = self.records().iter().map(|r| r.port).collect();
+        let mut taken: Vec<u16> = self.records().iter().map(|r| r.port).collect();
+        taken.extend(self.retired_ports()?);
         for port in BASE_PORT..BASE_PORT + PORT_RANGE {
             if taken.contains(&port) {
                 continue;
@@ -385,6 +426,38 @@ impl Hub {
             }
         }
         bail!("no free port from {BASE_PORT}")
+    }
+
+    fn retired_path(&self) -> PathBuf {
+        self.dir.join(RETIRED_PORTS)
+    }
+
+    /// The ports of deleted sandboxes (`forget`). A file that cannot be read is an error, not
+    /// an empty list, so no port in it is given out again.
+    fn retired_ports(&self) -> Result<Vec<u16>> {
+        let path = self.retired_path();
+        match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("{}", path.display()))),
+        }
+    }
+
+    /// Adds the port to the retired ports. It writes a new file and renames it over the old
+    /// one, so a failed write leaves the old list whole.
+    fn retire_port(&self, port: u16) -> Result<()> {
+        let _retiring = self.retiring.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ports = self.retired_ports()?;
+        if ports.contains(&port) {
+            return Ok(());
+        }
+        ports.push(port);
+        let path = self.retired_path();
+        let partial = path.with_extension("json.partial");
+        std::fs::write(&partial, serde_json::to_vec(&ports)?)
+            .with_context(|| format!("{}", partial.display()))?;
+        std::fs::rename(&partial, &path).with_context(|| format!("{}", path.display()))?;
+        Ok(())
     }
 
     async fn environment_id(&self, upstream: &str) -> Result<String> {
@@ -743,6 +816,94 @@ mod tests {
         let second = hub.free_port().await.unwrap();
         assert_ne!(second.local_addr().unwrap().port(), port);
         assert!(bind(port).await.is_err(), "still held for its proxy");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_sandboxs_port_is_never_given_to_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        );
+        let first = hub.free_port().await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        drop(first);
+        let d = dir.path().join("m_gone");
+        std::fs::create_dir_all(&d).unwrap();
+        let r = Record {
+            id: "m_gone".into(),
+            port,
+            ..Record::default()
+        };
+        std::fs::write(runtime::record_path(&d), serde_json::to_vec(&r).unwrap()).unwrap();
+        hub.forget("m_gone").await;
+        hub.forget("m_gone").await;
+        assert!(!d.exists());
+        assert_eq!(hub.retired_ports().unwrap(), [port], "listed once");
+        let next = hub.free_port().await.unwrap();
+        assert_ne!(next.local_addr().unwrap().port(), port);
+    }
+
+    #[tokio::test]
+    async fn sandboxes_deleted_together_each_keep_their_port_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        ));
+        let threads: Vec<_> = (0..16u16)
+            .map(|n| {
+                let hub = hub.clone();
+                std::thread::spawn(move || hub.retire_port(BASE_PORT + n).unwrap())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut ports = hub.retired_ports().unwrap();
+        ports.sort_unstable();
+        assert_eq!(ports, (0..16).map(|n| BASE_PORT + n).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_retired_list_gives_out_no_port_and_keeps_the_deleted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        );
+        std::fs::write(dir.path().join(RETIRED_PORTS), b"[37800, 378").unwrap();
+        assert!(
+            hub.free_port().await.is_err(),
+            "a cut-off list is not an empty one"
+        );
+        let d = dir.path().join("m_gone");
+        std::fs::create_dir_all(&d).unwrap();
+        let r = Record {
+            id: "m_gone".into(),
+            port: BASE_PORT + 1,
+            ..Record::default()
+        };
+        std::fs::write(runtime::record_path(&d), serde_json::to_vec(&r).unwrap()).unwrap();
+        hub.forget("m_gone").await;
+        assert!(
+            runtime::record_path(&d).exists(),
+            "the record holds the port"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(RETIRED_PORTS)).unwrap(),
+            b"[37800, 378",
+            "the list is not overwritten"
+        );
     }
 
     #[tokio::test]
