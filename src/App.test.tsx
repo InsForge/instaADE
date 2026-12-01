@@ -1189,6 +1189,36 @@ test("picking an ADE switches the background and the row actions, and is remembe
   expect(localStorage.getItem(modeKey("alex"))).toBe("instabox");
 });
 
+test("switching the ADE drops the error of the ADE it leaves, and keeps one about the sandbox", async () => {
+  const paradev = { kind: "other" as const, message: "Paradev needs git's name and email on dev-1 for a session. Click Sign in to GitHub first. It sets them." };
+  // The back end drops the error of an ADE's action at the switch, as app.rs tests.
+  show({ ...mac, error: paradev }, [{}], {
+    ade_switched: () => act(() => emit({ ...shown, error: null })),
+  });
+  expect((await screen.findByRole("alert")).textContent).toBe(paradev.message);
+  await userEvent.click(switcher());
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /cmux/ }));
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "ade_switched")).toHaveLength(1);
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  // Picking the ADE that shows already is no switch.
+  await userEvent.click(switcher());
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /cmux/ }));
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "ade_switched")).toHaveLength(1);
+  cleanup();
+  invoke.mockReset();
+
+  // An error about the sandbox or the connection is no ADE's: the back end keeps it, and the
+  // banner stays after the switch.
+  const offline = { kind: "api" as const, message: "Can't reach instabox. Check your connection.", code: "network" };
+  picked("cmux");
+  show({ ...mac, error: offline }, [{}]);
+  expect((await screen.findByRole("alert")).textContent).toBe(offline.message);
+  await userEvent.click(switcher());
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /T3 Code/ }));
+  expect(invoke).toHaveBeenCalledWith("ade_switched");
+  expect(screen.getByRole("alert").textContent).toBe(offline.message);
+});
+
 test("cmux rows: Open runs open_in_t3 with cmux, Install sets it up, neither adds a notice", async () => {
   picked("cmux");
   show(mac, [
