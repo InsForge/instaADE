@@ -210,7 +210,7 @@ pub const NOT_PLAIN: &str =
 /// it is: ASCII letters, digits, `.`, `_` and `-`, starting with a letter or digit. So it holds
 /// no shell syntax (`;`, `$()`, backticks, quotes, spaces, newlines) and never reads as an ssh
 /// option.
-fn plain_field(s: &str) -> bool {
+pub(crate) fn plain_field(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphanumeric())
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))

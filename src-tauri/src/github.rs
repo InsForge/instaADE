@@ -27,10 +27,10 @@ pub const DEVICE_URL: &str = "https://github.com/login/device";
 /// `start_command` makes sure of that).
 const LOGIN: &str = "gh auth login --hostname github.com --git-protocol https --web";
 
-/// Exit code of `STATUS` and `start_command` when the sandbox has no gh.
-const NO_GH: i32 = 20;
-/// Exit code of `STATUS` when gh is not signed in to github.com.
-const SIGNED_OUT: i32 = 21;
+/// Exit code of `STATUS` and `start_command` when the sandbox has no gh. `repos::list` uses it too.
+pub(crate) const NO_GH: i32 = 20;
+/// Exit code of `STATUS` when gh is not signed in to github.com. `repos::list` uses it too.
+pub(crate) const SIGNED_OUT: i32 = 21;
 
 /// Exits `NO_GH` without gh, `SIGNED_OUT` when `gh auth status` fails, else prints the login.
 fn status_command() -> String {

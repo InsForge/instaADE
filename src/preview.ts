@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, GithubView, NextStepView, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, GitHubRepo, GithubView, NextStepView, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -48,6 +48,26 @@ const ADES = [
   { id: "herdr", name: "Herdr", shortName: "Herdr", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse" },
 ] as AdeView[];
 
+/** `?step=paradev-repo` shows Paradev's repo step on dev-workspace (with `?github=signedIn`, its
+ * Choose a repo). */
+function seededSteps(): NextStepView[] {
+  if (query?.get("step") !== "paradev-repo") return [];
+  return [{ sandboxId: fixture.sandboxes[0].id, ade: "paradev", alias: null, address: null, seen: null, kind: "addRepo", repo: null }];
+}
+
+/** Sample repos for the repo picker, newest first: more than its list shows at once. */
+const hoursAgo = (n: number) => new Date(Date.now() - n * 3_600_000).toISOString();
+const SAMPLE_REPOS: GitHubRepo[] = [
+  { fullName: "octocat/insforge-templates", private: true, fork: false, updatedAt: hoursAgo(2) },
+  { fullName: "octocat/instaADE", private: false, fork: false, updatedAt: hoursAgo(5) },
+  { fullName: "octocat/a-repo-with-a-rather-long-name-that-does-not-fit", private: true, fork: false, updatedAt: hoursAgo(20) },
+  { fullName: "octocat/Paradev", private: false, fork: true, updatedAt: hoursAgo(30) },
+  { fullName: "octocat/Hello-World", private: false, fork: false, updatedAt: hoursAgo(72) },
+  { fullName: "octocat/Spoon-Knife", private: false, fork: false, updatedAt: hoursAgo(200) },
+  { fullName: "octocat/linguist", private: false, fork: true, updatedAt: hoursAgo(900) },
+  { fullName: "octocat/docs", private: true, fork: false, updatedAt: hoursAgo(3000) },
+];
+
 // In-memory sample data only. This module never calls the native or cloud APIs.
 let state: AppState = {
   ...(structuredClone(fixture) as AppState),
@@ -58,7 +78,7 @@ let state: AppState = {
   t3Switch: query?.get("guide") === "t3-switch"
     ? { ...fixture.t3Switch, id: fixture.sandboxes[0].id, name: "dev-workspace" }
     : null,
-  nextSteps: [],
+  nextSteps: seededSteps(),
   // Filled by the fake GitHub check when a sandbox's details open, or by `?github=`.
   github: seededGithub(),
   error: null,
@@ -148,6 +168,23 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "github_open_page": return undefined;
     case "github_done": setGithub(String(args.id), { commitsAs: null }); return undefined;
     case "github_later": setGithub(String(args.id), { later: true }); return undefined;
+    // The repo picker: sample repos, then a fake clone that is ready a few seconds later.
+    case "github_repos": await new Promise((r) => setTimeout(r, 400)); return SAMPLE_REPOS;
+    case "open_repo": {
+      const id = String(args.id);
+      const setRepo = (repo: NextStepView["repo"]) => {
+        state = { ...state, nextSteps: state.nextSteps.map((n) => (n.sandboxId === id && n.kind === "addRepo" ? { ...n, repo } : n)) };
+        emitPreview();
+      };
+      const fullName = String(args.repo);
+      setRepo({ fullName, status: "cloning", error: null });
+      await new Promise((r) => setTimeout(r, 4000));
+      if (state.nextSteps.some((n) => n.sandboxId === id && n.repo?.status === "cloning")) setRepo({ fullName, status: "ready", error: null });
+      return undefined;
+    }
+    case "cancel_repo":
+      state = { ...state, nextSteps: state.nextSteps.map((n) => (n.sandboxId === args.id && n.repo?.status === "cloning" ? { ...n, repo: null } : n)) };
+      break;
     case "ssh_command": return "ssh preview@example.invalid";
     case "sign_in": state = { ...state, signedIn: true }; break;
     // The next steps belong to the account, as in the app.
@@ -165,14 +202,14 @@ export async function invokePreview(command: string, args: Record<string, unknow
       if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
       // Paradev sets the host up itself, so the app hands the setup over and marks nothing yet.
       if (ade === "paradev") {
-        showStep({ sandboxId: sandbox.id, ade, alias: null, address: null, seen: null });
+        showStep({ sandboxId: sandbox.id, ade, alias: null, address: null, seen: null, kind: null, repo: null });
         break;
       }
       patchSandbox({ ades: [...new Set<AdeId>([...sandbox.ades, ade])],
         ...(ade === "t3" ? { connected: true, t3Version: state.t3 } : {}) });
       const alias = `instabox-${sandbox.name}`;
-      if (ade === "orca") showStep({ sandboxId: sandbox.id, ade, alias, address: null, seen: null });
-      if (ade === "paseo") showStep({ sandboxId: sandbox.id, ade, alias, address: `ssh://${alias}`, seen: null });
+      if (ade === "orca") showStep({ sandboxId: sandbox.id, ade, alias, address: null, seen: null, kind: null, repo: null });
+      if (ade === "paseo") showStep({ sandboxId: sandbox.id, ade, alias, address: `ssh://${alias}`, seen: null, kind: null, repo: null });
       break;
     }
     case "reinstall_t3": patchSandbox({ updatePending: false, t3Version: state.t3 }); break;

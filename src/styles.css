@@ -974,6 +974,26 @@ pre.banner-text {
   background: var(--accent);
   transition: width 0.4s ease;
 }
+/* Work whose end nobody knows: a short piece slides across while it runs */
+.bar.indeterminate > span {
+  width: 30%;
+  animation: bar-slide 1.4s ease-in-out infinite;
+}
+@keyframes bar-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bar.indeterminate > span {
+    width: 100%;
+    opacity: 0.5;
+    animation: none;
+  }
+}
 
 /* The "…" menu */
 .menu {
@@ -1987,6 +2007,51 @@ ul.group {
   min-height: 48px;
   padding-top: 6px;
   padding-bottom: 6px;
+}
+
+/* The repo picker of Paradev's repo step: the repos in a box like the ADE menu's */
+.stack.repo-picker {
+  gap: 10px;
+}
+.repo-list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  background: var(--menu);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+}
+/* Only the rows scroll, four at a time: the description, the search box and the label stay */
+.repo-rows {
+  --repo-row: 50px;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(4 * var(--repo-row));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #333 transparent;
+}
+.repo-rows .ade-item {
+  height: var(--repo-row);
+  min-width: 0;
+}
+/* GitHub's mark alone, in the row's text color, the same size in every row */
+.repo-item .github-mark {
+  width: 16px;
+  height: 16px;
+  margin: 0 4px;
+  color: inherit;
+}
+.repo-list .ade-item-text .strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-loading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .spinner {
   animation: spinner-turn 0.9s linear infinite;
