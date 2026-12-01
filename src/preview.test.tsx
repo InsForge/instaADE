@@ -16,6 +16,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 import App from "./App";
 import {
   connectSandbox,
+  createSandbox,
   deleteSandbox,
   dismissNextStep,
   getState,
@@ -150,6 +151,33 @@ test("preview: a fake GitHub sign-in shows a sample code, then a sample account 
     expect((await github(id))?.later).toBe(true);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+test("preview: ?sandboxes= fills the list, and a fake create lists the new sandbox last, then sets it up", async () => {
+  window.history.replaceState(null, "", "/?sandboxes=12");
+  vi.useFakeTimers();
+  try {
+    expect((await getState()).sandboxes).toHaveLength(12);
+    const made = createSandbox({ name: "dev-1", vcpus: 4, memMiB: 8192, ade: "orca" });
+    expect((await getState()).progress).toEqual({ kind: "create", step: "creating", machineId: null, ade: "orca", error: null });
+    await vi.advanceTimersByTimeAsync(1500);
+    let state = await getState();
+    const last = state.sandboxes.at(-1)!;
+    expect(state.sandboxes).toHaveLength(13);
+    expect(last).toMatchObject({ name: "dev-1", state: "creating", size: "4 vCPU / 8 GB", ades: [] });
+    expect(state.progress?.machineId).toBe(last.id);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect((await getState()).progress?.step).toBe("installing");
+    await vi.advanceTimersByTimeAsync(1500);
+    await made;
+    state = await getState();
+    expect(state.progress).toBeNull();
+    expect(state.sandboxes.at(-1)).toMatchObject({ name: "dev-1", state: "running", ades: ["orca"] });
+    expect(state.nextSteps).toEqual([expect.objectContaining({ sandboxId: last.id, ade: "orca", alias: "instabox-dev-1" })]);
+  } finally {
+    vi.useRealTimers();
+    window.history.replaceState(null, "", "/");
   }
 });
 

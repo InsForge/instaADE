@@ -92,7 +92,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
     onDetails(s.id);
   };
   return (
-    <li className="row machine-card" onClick={open}>
+    <li className="row machine-card" data-sandbox={s.id} onClick={open}>
       <div className="row-top">
         <button className="row-open" onClick={() => onDetails(s.id)}>
           {s.state === "running" ? <img className="machine-state-dot" src={runningIcon} alt="" /> : <StateDot state={s.state} />}

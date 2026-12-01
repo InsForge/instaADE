@@ -87,6 +87,37 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     setScreen(view.name === "list", view.name === "details" ? view.id : null, pickedAde).catch(() => {});
   }, [view, pickedAde]);
 
+  // The sandbox a create makes scrolls into view, since the list keeps the API's order, which
+  // puts it last: its pending row at once, its own row once listed, and again each time the
+  // list shows while the create runs. A step of the progress does not scroll, so the user can
+  // scroll away. A create with no ADE can end before its sandbox is listed: its id waits for
+  // the row. This runs before the next step's scroll below, so a new step on the row wins.
+  const made = useRef<string | null>(null);
+  const madeShown = useRef<string | null>(null);
+  useEffect(() => {
+    if (!state) return;
+    const p = state.progress?.kind === "create" ? state.progress : null;
+    if (p?.machineId) made.current = p.machineId;
+    const rows = root.current?.querySelector(".rows");
+    if (!rows) {
+      madeShown.current = null;
+      return;
+    }
+    const id = p ? p.machineId : made.current;
+    const listed = !!id && state.sandboxes.some((s) => s.id === id);
+    const key = listed ? `row:${id}` : p ? "pending" : null;
+    if (!key) return;
+    if (key !== madeShown.current) {
+      const row = listed
+        ? [...rows.querySelectorAll<HTMLElement>("[data-sandbox]")].find((r) => r.dataset.sandbox === id)
+        : rows.querySelector(".row.pending");
+      if (!row) return;
+      madeShown.current = key;
+      row.scrollIntoView?.({ block: "nearest" });
+    }
+    if (!p) made.current = null;
+  }, [state, view, mode]);
+
   // A next step that just came scrolls into view, such as one on a row far down the list,
   // once it is on the screen: a step that came while another screen showed waits for the
   // list. Steps that were there already do not, so going back from a sandbox's details, or
@@ -202,6 +233,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     void run(() => openInAde(id, ade));
   };
   const create = (args: CreateArgs, size: string) => {
+    made.current = null;
     setPending({ name: args.name, size });
     go({ name: "list" });
     void run(() => createSandbox(args));

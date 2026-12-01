@@ -581,6 +581,89 @@ test("a create returns to the list at once and shows the new row while it runs",
   expect(screen.queryByText(/Confirm the/)).toBeNull();
 });
 
+/** Calls to scrollIntoView while `f` runs; `this` of each is in `scroll.mock.contexts`. */
+async function withScroll(f: (scroll: ReturnType<typeof vi.fn>) => Promise<void>) {
+  const original = Element.prototype.scrollIntoView;
+  const scroll = vi.fn();
+  Element.prototype.scrollIntoView = scroll;
+  try {
+    await f(scroll);
+  } finally {
+    Element.prototype.scrollIntoView = original;
+  }
+}
+
+test("a create's sandbox scrolls into view: its pending row, its own row last in the list, and again when the list shows while it runs", () =>
+  withScroll(async (scroll) => {
+    show({ tier: "pro" }, [{}], { create_sandbox: () => new Promise<void>(() => {}) });
+    await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+    await userEvent.type(screen.getByLabelText("Name"), "dev-2");
+    await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+    const creating = { kind: "create" as const, step: "creating", machineId: null, ade: "t3" as const, error: null };
+    act(() => emit({ ...sample, tier: "pro", sandboxes: [box], progress: creating }));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    expect(scroll.mock.contexts[0]).toBe(rowOf("dev-2"));
+    expect(rowOf("dev-2").classList.contains("pending")).toBe(true);
+    // The API lists the new sandbox last: the row there takes the pending row's place.
+    const made = { ...box, id: "n", name: "dev-2", connected: false, ades: [] };
+    act(() => emit({ ...sample, tier: "pro", sandboxes: [box, made], progress: { ...creating, machineId: "n" } }));
+    expect(scroll).toHaveBeenCalledTimes(2);
+    expect(scroll.mock.contexts[1]).toBe(rowOf("dev-2"));
+    expect(screen.getAllByRole("listitem").at(-1)).toBe(rowOf("dev-2"));
+    expect(within(rowOf("dev-2")).getByText("Creating sandbox")).toBeTruthy();
+    // A step of the progress leaves the list where the user scrolled it.
+    act(() => emit({ ...sample, tier: "pro", sandboxes: [box, made], progress: { ...creating, step: "installing", machineId: "n" } }));
+    expect(scroll).toHaveBeenCalledTimes(2);
+    // Back from another sandbox's details while it runs: the row comes into view again.
+    await userEvent.click(screen.getByText("dev-1"));
+    await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+    expect(scroll).toHaveBeenCalledTimes(3);
+    expect(scroll.mock.contexts[2]).toBe(rowOf("dev-2"));
+    // Once it is done, the list keeps where the user scrolled it.
+    act(() => emit({ ...sample, tier: "pro", sandboxes: [box, made], progress: null }));
+    await userEvent.click(screen.getByText("dev-1"));
+    await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+    expect(scroll).toHaveBeenCalledTimes(3);
+  }));
+
+test("a create with no ADE that ends before its sandbox is listed scrolls to the row once the API lists it", () =>
+  withScroll(async (scroll) => {
+    picked("instabox");
+    show({ tier: "pro" }, [{}], { create_sandbox: () => new Promise<void>(() => {}) });
+    await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+    await userEvent.type(screen.getByLabelText("Name"), "dev-2");
+    await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+    act(() =>
+      emit({ ...sample, tier: "pro", sandboxes: [box], progress: { kind: "create", step: "creating", machineId: "n", ade: null, error: null } }),
+    );
+    expect(scroll).toHaveBeenCalledTimes(1);
+    act(() => emit({ ...sample, tier: "pro", sandboxes: [box], progress: null }));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    act(() => emit({ ...sample, tier: "pro", sandboxes: [box, { ...box, id: "n", name: "dev-2", ades: [] }], progress: null }));
+    expect(scroll).toHaveBeenCalledTimes(2);
+    expect(scroll.mock.contexts[1]).toBe(rowOf("dev-2"));
+  }));
+
+test("an empty Name creates the name it shows in grey: the first dev-N no sandbox has", async () => {
+  show({ tier: "pro" }, [{}, { id: "b", name: "Dev-2" }], { create_sandbox: () => new Promise<void>(() => {}) });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  const field = screen.getByLabelText("Name") as HTMLInputElement;
+  const create = screen.getByRole("button", { name: "Create sandbox" }) as HTMLButtonElement;
+  expect(field.value).toBe("");
+  expect(field.placeholder).toBe("dev-3");
+  expect(create.disabled).toBe(false);
+  // Spaces hide the grey name, so they create none.
+  await userEvent.type(field, "  ");
+  expect(create.disabled).toBe(true);
+  await userEvent.clear(field);
+  await userEvent.click(create);
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ name: "dev-3" }));
+  act(() =>
+    emit({ ...shown, progress: { kind: "create", step: "creating", machineId: null, ade: "t3", error: null } }),
+  );
+  expect(rowOf("dev-3").classList.contains("pending")).toBe(true);
+});
+
 test("a successful create adds no notice", async () => {
   show({ tier: "pro" }, [{}]);
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
