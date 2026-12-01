@@ -24,6 +24,8 @@ use tokio::task::JoinHandle;
 /// The first port a proxy may take. Each sandbox keeps the one it got: T3 Code saves it.
 pub const BASE_PORT: u16 = 37800;
 const PORT_RANGE: u16 = 1000;
+/// The file in the hub's folder that lists the ports of deleted sandboxes.
+const RETIRED_PORTS: &str = "retired-ports.json";
 
 /// Issues a bearer session for the proxy on a T3 without DPoP, printed alone on stdout. The base
 /// directory is the `t3-instabox` service's (see `t3::PAIR_SCRIPT`).
@@ -361,9 +363,21 @@ impl Hub {
 
     /// Stops the proxy of a deleted sandbox and removes what it kept: its record, cache, chats,
     /// images and upstream token.
+    /// Its port is retired, never given to another sandbox: T3 Code keeps the deleted sandbox's
+    /// environment under that address and refuses a new sandbox's pairing there.
     async fn forget(&self, id: &str) {
-        if let Some(r) = self.running.lock().await.remove(id) {
-            r.server.abort();
+        let port = match self.running.lock().await.remove(id) {
+            Some(r) => {
+                r.server.abort();
+                Some(r.runtime.record().port)
+            }
+            None => std::fs::read(runtime::record_path(&self.dir.join(id)))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
+                .map(|r| r.port),
+        };
+        if let Some(port) = port {
+            self.retire_port(port);
         }
         let _ = std::fs::remove_dir_all(self.dir.join(id));
         if let Err(e) = self.tokens.remove(id) {
@@ -375,7 +389,8 @@ impl Hub {
     /// A free port for a new sandbox, the first in the range no record has. It stays bound, so
     /// no other proxy takes it before this one serves on it.
     async fn free_port(&self) -> Result<TcpListener> {
-        let taken: Vec<u16> = self.records().iter().map(|r| r.port).collect();
+        let mut taken: Vec<u16> = self.records().iter().map(|r| r.port).collect();
+        taken.extend(self.retired_ports());
         for port in BASE_PORT..BASE_PORT + PORT_RANGE {
             if taken.contains(&port) {
                 continue;
@@ -385,6 +400,32 @@ impl Hub {
             }
         }
         bail!("no free port from {BASE_PORT}")
+    }
+
+    fn retired_path(&self) -> PathBuf {
+        self.dir.join(RETIRED_PORTS)
+    }
+
+    /// The ports of deleted sandboxes (`forget`).
+    fn retired_ports(&self) -> Vec<u16> {
+        std::fs::read(self.retired_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn retire_port(&self, port: u16) {
+        let mut ports = self.retired_ports();
+        if ports.contains(&port) {
+            return;
+        }
+        ports.push(port);
+        let write = serde_json::to_vec(&ports)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(std::fs::write(self.retired_path(), b)?));
+        if let Err(e) = write {
+            log_warn!("retiring port {port}: {e:#}");
+        }
     }
 
     async fn environment_id(&self, upstream: &str) -> Result<String> {
@@ -743,6 +784,35 @@ mod tests {
         let second = hub.free_port().await.unwrap();
         assert_ne!(second.local_addr().unwrap().port(), port);
         assert!(bind(port).await.is_err(), "still held for its proxy");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_sandboxs_port_is_never_given_to_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        );
+        let first = hub.free_port().await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        drop(first);
+        let d = dir.path().join("m_gone");
+        std::fs::create_dir_all(&d).unwrap();
+        let r = Record {
+            id: "m_gone".into(),
+            port,
+            ..Record::default()
+        };
+        std::fs::write(runtime::record_path(&d), serde_json::to_vec(&r).unwrap()).unwrap();
+        hub.forget("m_gone").await;
+        hub.forget("m_gone").await;
+        assert!(!d.exists());
+        assert_eq!(hub.retired_ports(), [port], "listed once");
+        let next = hub.free_port().await.unwrap();
+        assert_ne!(next.local_addr().unwrap().port(), port);
     }
 
     #[tokio::test]

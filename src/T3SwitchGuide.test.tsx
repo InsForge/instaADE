@@ -125,3 +125,13 @@ test("t3 switch guide: hidden while signed out", async () => {
   act(() => emit({ ...(structuredClone(fixture) as AppState), signedIn: false, error: null, progress: null, t3Switch: guide }));
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+test("the guide takes focus without scrolling the popover, so Done leaves no blank gap", async () => {
+  const focus = vi.spyOn(HTMLElement.prototype, "focus");
+  show(guide);
+  await screen.findByRole("dialog", { name: title });
+  const calls = focus.mock.calls.filter((_, i) => (focus.mock.contexts[i] as HTMLElement).getAttribute("role") === "dialog");
+  expect(calls.length).toBeGreaterThan(0);
+  for (const c of calls) expect(c[0]).toEqual({ preventScroll: true });
+  focus.mockRestore();
+});

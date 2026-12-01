@@ -20,7 +20,9 @@ export default function T3SwitchGuide({ guide, run }: { guide: T3SwitchView; run
   const close = (done: boolean) => void run(() => closeT3Switch(guide.id, done));
 
   useEffect(() => {
-    box.current?.focus();
+    // Focusing scrolls the popover, which clips but still scrolls, and Done would leave it
+    // scrolled with a blank gap.
+    box.current?.focus({ preventScroll: true });
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
