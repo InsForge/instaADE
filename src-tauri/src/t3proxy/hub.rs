@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -227,6 +227,8 @@ pub struct Hub {
     running: tokio::sync::Mutex<HashMap<String, Running>>,
     /// Held from the check for a running proxy to its start, so a sandbox gets one proxy.
     starting: tokio::sync::Mutex<()>,
+    /// Held while `retire_port` rewrites the list, so two deletions keep both ports.
+    retiring: Mutex<()>,
     /// Test only: a pause after that check, so two pairings meet there.
     #[cfg(test)]
     pub(super) pause_after_check: std::sync::Mutex<Option<Duration>>,
@@ -249,6 +251,7 @@ impl Hub {
             http: reqwest::Client::new(),
             running: tokio::sync::Mutex::new(HashMap::new()),
             starting: tokio::sync::Mutex::new(()),
+            retiring: Mutex::new(()),
             #[cfg(test)]
             pause_after_check: std::sync::Mutex::new(None),
         })
@@ -415,6 +418,7 @@ impl Hub {
     }
 
     fn retire_port(&self, port: u16) {
+        let _retiring = self.retiring.lock().unwrap_or_else(PoisonError::into_inner);
         let mut ports = self.retired_ports();
         if ports.contains(&port) {
             return;
@@ -813,6 +817,30 @@ mod tests {
         assert_eq!(hub.retired_ports(), [port], "listed once");
         let next = hub.free_port().await.unwrap();
         assert_ne!(next.local_addr().unwrap().port(), port);
+    }
+
+    #[tokio::test]
+    async fn sandboxes_deleted_together_each_keep_their_port_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        ));
+        let threads: Vec<_> = (0..16u16)
+            .map(|n| {
+                let hub = hub.clone();
+                std::thread::spawn(move || hub.retire_port(BASE_PORT + n))
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut ports = hub.retired_ports();
+        ports.sort_unstable();
+        assert_eq!(ports, (0..16).map(|n| BASE_PORT + n).collect::<Vec<_>>());
     }
 
     #[tokio::test]
