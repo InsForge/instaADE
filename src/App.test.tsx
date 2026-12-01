@@ -1833,7 +1833,7 @@ test("signing in asks where you code, and Continue lands on the empty list with 
   expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Continue" }));
   expect(await screen.findByRole("heading", { name: "Create your first sandbox" })).toBeTruthy();
-  expect(tip()?.textContent).toBe("Switch ADE, or use No ADE" + "Got it");
+  expect(tip()?.textContent).toBe("Switch ADE or use No ADE" + "Got it");
 });
 
 test("the picker lists the ADEs here, then the ones to get, then No ADE, like the switcher's menu", async () => {
@@ -1943,18 +1943,21 @@ test("on Windows the picker says this PC", async () => {
   }
 });
 
-test("the tip shows once next to the switcher, and Got it ends it for good", async () => {
+test("the tip shows once under the switcher, and Got it ends it for good", async () => {
   show({}, [{}]);
   await screen.findByText("dev-1");
-  expect(tip()?.textContent).toBe("Switch ADE, or use No ADE" + "Got it");
-  // Beside the switcher in the bar, never under it, where New sandbox is. Its text does not
-  // drag the window.
-  expect(tip()?.parentElement).toBe(switcher().parentElement);
-  expect(tip()?.closest("header")?.getAttribute("data-tauri-drag-region")).toBe("deep");
-  expect(tip()?.getAttribute("data-tauri-drag-region")).toBe("false");
-  expect(tip()?.closest(".list-head")).toBeNull();
+  expect(tip()?.textContent).toBe("Switch ADE or use No ADE" + "Got it");
+  // Right after the bar, out of it, so its text does not drag the window, and before the list
+  // heading, which it floats over.
+  const bar = popover().querySelector("header")!;
+  expect(bar.getAttribute("data-tauri-drag-region")).toBe("deep");
+  expect(bar.nextElementSibling).toBe(tip());
+  expect(tip()?.closest("[data-tauri-drag-region]")).toBeNull();
+  expect(tip()?.nextElementSibling?.className).toBe("list-head");
   await userEvent.click(within(tip()!).getByRole("button", { name: "Got it" }));
   expect(tip()).toBeNull();
+  // The list heading is where it was: right after the bar.
+  expect(bar.nextElementSibling?.className).toBe("list-head");
   expect(localStorage.getItem(tipKey("alex"))).toBe("seen");
   cleanup();
   show({}, [{}]);
