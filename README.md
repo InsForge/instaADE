@@ -70,7 +70,7 @@ Every **Open in** wakes the sandbox first.
   - Without a signed-in CLI, **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings. Click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
 - **[Paseo](docs/ades.md#paseo)** · macOS, Windows
   - Installs the Paseo daemon on the sandbox, adds it as an SSH host and starts Paseo. On macOS it copies the address; on Windows, click **Copy** on the sandbox's next step in InstaADE.
-  - First time: finish or skip Paseo's setup, then open **Settings** → **Switch host** → **Add host** → **Remote SSH** and paste the address.
+  - First time: finish or skip Paseo's setup, then open **Settings** → **Hosts** (**Switch host** in older Paseo) → **Add host** → **Remote SSH** and paste the address.
 - **[Herdr](docs/ades.md#herdr)** · runs in your terminal, or in Herdr Desktop (macOS)
   - Installs Herdr on the sandbox and opens it in your terminal over SSH.
   - Closing the terminal leaves Herdr and its agents running. The next **Open in Herdr** attaches again.
