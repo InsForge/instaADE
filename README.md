@@ -16,9 +16,9 @@
 
 <p align="center">
   <img src="docs/images/list.png" alt="Sandbox list in cmux mode" width="200">
-  <img src="docs/images/switcher.png" alt="ADE switcher with T3 Code, cmux, Orca, Paradev, Paseo and Herdr" width="200">
+  <img src="docs/images/switcher.png" alt="ADE switcher with No ADE, T3 Code, cmux, Orca, Paradev, Paseo, Herdr and Amp" width="200">
   <img src="docs/images/menu.png" alt="Sandbox actions in Paradev mode" width="200">
-  <img src="docs/images/details.png" alt="Sandbox details with T3 Code and cmux connected, and Orca, Paradev, Paseo and Herdr to add" width="200">
+  <img src="docs/images/details.png" alt="Sandbox details with the GitHub sign-in offer, and T3 Code and cmux connected" width="200">
 </p>
 
 ## Getting Started
@@ -66,15 +66,15 @@ Every **Open in** wakes the sandbox first.
   - First time: in Orca, open **Settings** → **SSH Hosts**, connect the host InstaADE names, and open `/data/home`. Not listed? Click **Sync ~/.ssh/config** (**Import** in older Orca). Removed it in Orca before? **…** → **Restore removed hosts**. On macOS, InstaADE ticks the steps as Orca reports them.
 - **[Paradev](docs/ades.md#paradev-macos)** · macOS, not the Canary build
   - **Install Paradev** has Paradev's CLI set the sandbox up as a host, then opens it in Paradev. This needs the CLI signed in once: run `paradev auth login` in a Paradev terminal.
-  - Then the sandbox shows **Bring your repo to Paradev**: **Sign in to GitHub**, then **Choose a repo**. InstaADE clones the repo you pick on the sandbox and opens it in Paradev. **No repo? Open a session** opens a session to prompt in without a repo.
-  - Without that, **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings. Click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
+  - Then follow **Bring your repo to Paradev** on the sandbox: click **Sign in to GitHub** in it if GitHub is not signed in there, then **Choose a repo**. InstaADE clones the repo on the sandbox and opens it in Paradev. To send a prompt without a repo, click **No repo? Open a session**.
+  - Without a signed-in CLI, **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings. Click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
 - **[Paseo](docs/ades.md#paseo)** · macOS, Windows
   - Installs the Paseo daemon on the sandbox, adds it as an SSH host and starts Paseo. On macOS it copies the address; on Windows, click **Copy** on the sandbox's next step in InstaADE.
   - First time: finish or skip Paseo's setup, then open **Settings** → **Switch host** → **Add host** → **Remote SSH** and paste the address.
 - **[Herdr](docs/ades.md#herdr)** · runs in your terminal, or in Herdr Desktop (macOS)
   - Installs Herdr on the sandbox and opens it in your terminal over SSH.
   - Closing the terminal leaves Herdr and its agents running. The next **Open in Herdr** attaches again.
-  - With [Herdr Desktop](docs/ades.md#herdr-desktop) on your Mac, **Open in Herdr** adds the sandbox as a machine there and opens its space. **Terminal** in the sandbox's details still opens Herdr in your terminal.
+  - With [Herdr Desktop](docs/ades.md#herdr-desktop) on your Mac, **Open in Herdr** adds the sandbox as a machine there and opens its space. **Terminal** in the sandbox's details still opens Herdr in your terminal. The two keep separate sessions, each with its own agents.
 - **[Amp](docs/ades.md#amp)** · no app, runs in your terminal
   - Installs Amp on the sandbox and opens it in your terminal over SSH.
   - First time: press `y` when Amp asks to log in, open the link it shows on your computer, sign in and check the code.
@@ -88,7 +88,7 @@ Is your favorite ADE missing? Add it, or ask for it in an issue. See [CONTRIBUTI
 ## Troubleshooting
 
 - **No InstaADE icon in the macOS menu bar.** When the menu bar is crowded, the icon can hide behind the notch. Hold Command and drag the icon to the right to bring it back. You can also open InstaADE again from Applications, which shows the popover.
-- **The popover is in the way.** Drag it by its top bar.
+- **The popover is in the way.** After **Open**, it stays open so you can read the sandbox's next step. Click the InstaADE icon to hide it, or drag it by its top bar.
 
 ## Roadmap
 
