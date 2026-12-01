@@ -87,6 +87,8 @@ cmux connects over SSH by itself and uploads its own remote part, at the version
 
 The link holds the token, so InstaADE opens it only in the real cmux app in `/Applications` or `~/Applications`. Its bundle identifier must be `com.cmuxterm.app`, and `codesign` must find it signed with the Developer ID of Manaflow, Inc. (team `7WLXT3NR37`). InstaADE checks this when it looks for cmux, again before it wakes, creates or marks a sandbox for cmux, and again right before it makes or loads the token. It never opens the link in another handler of `cmux://` links or through cmux.com. Without that app, nothing opens and no token is made.
 
+InstaADE opens the link with macOS's `open -a <cmux.app> -- <link>`, which returns once macOS has the link. It does not wait for cmux to start or for cmux's own **Open SSH Workspace in cmux?** dialog. At the first Open on a Mac, `open` can still report an error while macOS starts cmux with the link, and cmux then connects. So when cmux did not run before the Open and runs within 20 seconds after the error, the Open counts as done: no error shows, and the reason goes to the log. When cmux already ran, or does not start, the error shows, since nothing shows that the link reached cmux. The error and the log say what `open` printed, without the link or its token.
+
 cmux has no idle probe yet, so the sandbox sleeps by its terminals and CPU.
 
 ## Orca

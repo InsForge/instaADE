@@ -93,11 +93,14 @@ pub enum Open {
 }
 
 /// An ADE opened by a link. `prep` readies the sandbox before the first link (over exec, so
-/// the sandbox must run); `link` builds the link from an SSH login of the sandbox.
+/// the sandbox must run); `link` builds the link from an SSH login of the sandbox. `running`
+/// says whether the app runs on this computer now, any copy with its identifier, so Open can
+/// tell whether macOS started the app with the link (`Core::open_link_in_app`).
 #[derive(Debug, Clone, Copy)]
 pub struct Link {
     pub prep: &'static str,
     pub link: fn(&SshLogin<'_>) -> String,
+    pub running: fn() -> bool,
 }
 
 /// An ADE that reaches a sandbox through a host in the user's SSH config (`ssh_config`). The

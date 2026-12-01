@@ -75,6 +75,8 @@ pub type TerminalOpener = Arc<dyn Fn(&Path, &[String]) -> Result<(), String> + S
 pub type Locator = Arc<dyn Fn(Ade) -> Option<PathBuf> + Send + Sync>;
 /// Checks that the app at a path is the ADE's own (`Ade::verify`).
 pub type Verifier = Arc<dyn Fn(Ade, &Path) -> bool + Send + Sync>;
+/// Says whether a link ADE's app runs on this computer now (`ade::Link::running`).
+pub type AppRunning = Arc<dyn Fn(Ade) -> bool + Send + Sync>;
 /// Asks an ADE's app at a path about the host with an alias (`ade::SshHost::watch`).
 pub type HostSeer = Arc<dyn Fn(Ade, &Path, &str) -> HostSeen + Send + Sync>;
 /// Has an ADE's app at a path add the sandbox as a host over an SSH login (`ade::Host::add`).
@@ -105,6 +107,12 @@ const WATCH_FOR: Duration = Duration::from_secs(600);
 /// How long a watch asks again an app that does not answer yet (it starts, or the user quit
 /// it) before it ends.
 const WATCH_GRACE: Duration = Duration::from_secs(60);
+/// How long an Open waits for a link ADE's app to start after macOS reported an error while
+/// starting it with the link (`Core::open_link_in_app`). macOS may first ask the user whether
+/// to open an app downloaded from the internet.
+const LAUNCH_WAIT: Duration = Duration::from_secs(20);
+/// How often it looks whether the app started. The check stays on this computer.
+const LAUNCH_EVERY: Duration = Duration::from_millis(250);
 
 /// Asks the ADE's own app, for an ADE that can be asked (Orca).
 fn host_seen(ade: Ade, app: &Path, alias: &str) -> HostSeen {
@@ -1257,6 +1265,10 @@ pub struct Core {
     /// `Ade::locate` and `Ade::verify`; a test puts its own in place.
     locate: Locator,
     verify: Verifier,
+    /// Whether a link ADE's app runs (`ade::Link::running`), and how long an Open waits for it
+    /// to start after macOS reported an error (`open_link_in_app`); a test puts its own in place.
+    running: AppRunning,
+    launch_wait: Duration,
     /// Asks an ADE's app about a host, and how often, how long and how patiently a watch
     /// asks (`watch_host`); a test puts its own in place.
     seer: HostSeer,
@@ -1430,6 +1442,22 @@ fn about_ade(e: &ErrorView) -> bool {
     )
 }
 
+/// Why a link ADE's link did not open (`Core::open_link_in_app`): the opener's error with the
+/// link as "the link" and the SSH token as "***", in at most 200 characters. The opener
+/// plugin's error names the whole command, link and token included.
+fn link_failure(e: &str, link: &str, token: &str) -> String {
+    let mut why = e.replace(link, "the link");
+    if !token.is_empty() {
+        why = why.replace(token, "***");
+    }
+    let why = why.trim().trim_end_matches('.');
+    let mut out: String = why.chars().take(200).collect();
+    if out.chars().count() < why.chars().count() {
+        out.push('…');
+    }
+    out
+}
+
 /// The ADE's app fails its check (`Core::checked_app`), or InstaADE cannot tell it is the app
 /// it checked before.
 fn not_verified(ade: Ade) -> ErrorView {
@@ -1559,6 +1587,11 @@ impl Core {
             terminal: Arc::new(|ssh: &Path, args: &[String]| ssh::open_in_terminal(ssh, args)),
             locate: Arc::new(Ade::locate),
             verify: Arc::new(|ade: Ade, app: &Path| ade.verify(app)),
+            running: Arc::new(|ade: Ade| match ade.open() {
+                Open::Link(l) => (l.running)(),
+                _ => false,
+            }),
+            launch_wait: LAUNCH_WAIT,
             seer: Arc::new(host_seen),
             watch_every: WATCH_EVERY,
             watch_for: WATCH_FOR,
@@ -1613,6 +1646,9 @@ impl Core {
     fn with_apps(mut self, locate: Locator, verify: Verifier) -> Core {
         self.locate = locate;
         self.verify = verify;
+        // A test computer runs no ADE's app, and none starts.
+        self.running = Arc::new(|_| false);
+        self.launch_wait = Duration::from_millis(100);
         // A test's app cannot be asked about a host, and has no CLI to add one.
         self.seer = Arc::new(|_, _, _| HostSeen::CannotSay);
         self.adder = Arc::new(|_, _, _, _| HostAdded::NotTried("a test app has no CLI"));
@@ -1687,6 +1723,16 @@ impl Core {
         self.watch_every = every;
         self.watch_for = total;
         self.watch_grace = grace;
+        self
+    }
+
+    /// Test only: opens URLs with `open`, and asks `running` whether a link ADE's app runs,
+    /// waiting `wait` for it to start after an error, instead of this computer.
+    #[cfg(test)]
+    fn with_opener(mut self, open: Opener, running: AppRunning, wait: Duration) -> Core {
+        self.open = open;
+        self.running = running;
+        self.launch_wait = wait;
         self
     }
 
@@ -3073,7 +3119,9 @@ impl Core {
     /// token is made or loaded, since the wake can take minutes: with no app, or one that fails
     /// the check, no token is made and nothing opens. A wake that fails is the error, and
     /// nothing opens. The token is the sandbox's background one (`ade_token`): the app stays
-    /// connected on its own, and its connections must not keep the sandbox awake.
+    /// connected on its own, and its connections must not keep the sandbox awake. An error that
+    /// macOS reports while it starts the app with the link counts as opened when the app then
+    /// runs (`open_link_in_app`).
     ///
     /// An SSH host ADE (Orca, Paseo) goes the same way. It checks the app, wakes the sandbox,
     /// checks the app again, makes or loads the background token, writes it into the sandbox's
@@ -3134,7 +3182,8 @@ impl Core {
                     user: &t.token,
                     title: &title,
                 });
-                self.open_with(account, &link, Some(&app))
+                self.open_link_in_app(ade, account, &link, &app, &t.token)
+                    .await
             }
             Open::SshHost(h) => {
                 // Written only while the account is current, so a sign-out leaves no token. The
@@ -3188,6 +3237,67 @@ impl Core {
             Open::Pair(_) => Err(ErrorView::other(format!("{} opens by pairing", ade.name()))),
             Open::Host(_) => Err(host_not_link(ade)),
             Open::Terminal(_) => Err(terminal_not_link(ade)),
+        }
+    }
+
+    /// Opens a link ADE's link, which holds the SSH token `token`, in its app at `app`.
+    ///
+    /// macOS's `open` returns once macOS took the link. It never waits for the app to start, or
+    /// for the app's own confirm dialog (cmux asks "Open SSH Workspace in cmux?"). So an error
+    /// from it is a failure macOS reported itself. One came at the first Open in cmux on a Mac,
+    /// where cmux still started with the link and connected. A failed `open` counts as opened, as
+    /// a success does, only when the app did not run right before it and runs within
+    /// `launch_wait` after it: macOS started the app for this link, and an app macOS starts for
+    /// a link gets the link. When the app already ran, or does not start, nothing shows that
+    /// the link reached it, so the error stays. Neither the error nor the log holds the link or
+    /// the token.
+    async fn open_link_in_app(
+        self: &Arc<Self>,
+        ade: Ade,
+        account: u64,
+        link: &str,
+        app: &Path,
+        token: &str,
+    ) -> Res<()> {
+        // A check that did not finish counts as running, so an error then always shows.
+        let ran = self.app_running(ade).await.unwrap_or(true);
+        let why = match guarded(&self.gate(account), || (self.open)(link, Some(app))) {
+            None => return Err(account_changed()),
+            Some(Ok(())) => return Ok(()),
+            Some(Err(e)) => link_failure(&e, link, token),
+        };
+        if !ran && self.app_started(ade).await {
+            self.log(format!(
+                "{}: macOS reported an error, but started the app with the link: {why}",
+                ade.name()
+            ));
+            return Ok(());
+        }
+        Err(ErrorView::other(format!(
+            "{} did not open the sandbox: {why}",
+            ade.name()
+        )))
+    }
+
+    /// Whether `ade`'s app runs now (`ade::Link::running`), checked off the async runtime.
+    /// None when the check did not finish.
+    async fn app_running(&self, ade: Ade) -> Option<bool> {
+        let running = self.running.clone();
+        tokio::task::spawn_blocking(move || running(ade)).await.ok()
+    }
+
+    /// Whether `ade`'s app runs now or starts within `launch_wait`.
+    async fn app_started(&self, ade: Ade) -> bool {
+        let deadline = tokio::time::Instant::now() + self.launch_wait;
+        loop {
+            if self.app_running(ade).await == Some(true) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep(LAUNCH_EVERY.min(deadline - now)).await;
         }
     }
 
@@ -7616,6 +7726,16 @@ mod tests {
     }
 
     fn cmux_core(base: &Url, ssh: Arc<MemorySshStore>, here: CmuxHere) -> CmuxCore {
+        cmux_core_with(base, ssh, here, |core| core)
+    }
+
+    /// `cmux_core`, with `adjust` applied to the core before it signs in.
+    fn cmux_core_with(
+        base: &Url,
+        ssh: Arc<MemorySshStore>,
+        here: CmuxHere,
+        adjust: impl FnOnce(Core) -> Core,
+    ) -> CmuxCore {
         let dir = tempfile::tempdir().unwrap();
         let id = if here == CmuxHere::OtherId {
             "com.example.cmux"
@@ -7630,14 +7750,14 @@ mod tests {
             PathBuf::from("/nonexistent"),
         );
         let found = app.clone();
-        let core = Arc::new(core.with_apps(
+        let core = Arc::new(adjust(core.with_apps(
             Arc::new(move |ade| {
                 (here != CmuxHere::Missing && ade == Ade::Cmux).then(|| found.clone())
             }),
             Arc::new(move |ade, path| {
                 ade == Ade::Cmux && ade::cmux::verify_with(path, |_| here != CmuxHere::BadSignature)
             }),
-        ));
+        )));
         sign_in_as(&core, base, 7);
         CmuxCore {
             core,
@@ -7687,6 +7807,182 @@ mod tests {
         );
         let r = requests(&server).await;
         assert_eq!(r.iter().filter(|x| x.ends_with("/ssh-tokens")).count(), 1);
+    }
+
+    /// The error of the opener plugin when macOS's `open -a <app> -- <link>` exited with 1, as
+    /// a QA run saw it at its first Open in cmux. It names the whole command, token included.
+    fn launcher_failed(link: &str, app: Option<&Path>) -> String {
+        format!(
+            "Launcher \"/usr/bin/open\" \"-a\" \"{}\" \"--\" \"{link}\" failed with ExitStatus(unix_wait_status(256))",
+            app.map(|a| a.display().to_string()).unwrap_or_default()
+        )
+    }
+
+    /// An opener for cmux's link that writes each link down as `recording_core`'s does, fails as
+    /// `open` did at the calls `fails` says (counted from 0), and sets `running` when `starts`
+    /// says the call started cmux.
+    fn cmux_opener(
+        opened: Arc<Mutex<Vec<String>>>,
+        running: Arc<AtomicBool>,
+        fails: fn(usize) -> bool,
+        starts: fn(usize) -> bool,
+    ) -> Opener {
+        Arc::new(move |u: &str, app: Option<&Path>| {
+            let mut opened = opened.lock().unwrap();
+            let call = opened.len();
+            opened.push(opened_as(u, app));
+            if starts(call) {
+                running.store(true, Ordering::SeqCst);
+            }
+            if fails(call) {
+                Err(launcher_failed(u, app))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// `running` as the core's check whether cmux runs.
+    fn cmux_running(running: &Arc<AtomicBool>) -> AppRunning {
+        let running = running.clone();
+        Arc::new(move |ade| ade == Ade::Cmux && running.load(Ordering::SeqCst))
+    }
+
+    /// The first Open in cmux on a Mac: cmux does not run, macOS's `open` exits with 1, and yet
+    /// macOS starts cmux with the link, which connects. The next Open, with cmux running, has
+    /// no error. Both count as opened: no error, and each holds the popover.
+    #[tokio::test]
+    async fn a_first_open_that_starts_cmux_counts_as_opened_despite_an_error_from_open() {
+        let (_server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3,cmux"}))
+                .await;
+        let running = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let opener = cmux_opener(opened.clone(), running.clone(), |n| n == 0, |_| true);
+        let check = cmux_running(&running);
+        let CmuxCore {
+            core, app, _dir, ..
+        } = cmux_core_with(
+            &base,
+            Arc::new(MemorySshStore::default()),
+            CmuxHere::Real,
+            |c| c.with_opener(opener, check, Duration::from_secs(5)),
+        );
+        core.refresh(false).await;
+        core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        assert_eq!(core.state().error, None);
+        assert_eq!(core.lock().data.open_holds.len(), 1, "held as a success is");
+        let logs = core.logs.lock().unwrap().clone();
+        let line = logs
+            .iter()
+            .find(|l| l.starts_with("cmux: macOS reported an error"))
+            .unwrap_or_else(|| panic!("{logs:?}"));
+        assert!(line.contains("unix_wait_status(256)"), "{line}");
+        assert!(line.contains("\"the link\""), "{line}");
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.contains("ibssh_new") || l.contains("cmux://")),
+            "{logs:?}"
+        );
+        core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        assert_eq!(core.state().error, None);
+        assert_eq!(core.lock().data.open_holds.len(), 2);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [cmux_opened(&app), cmux_opened(&app)]
+        );
+    }
+
+    /// cmux already runs, so an error from `open` means the link may not have reached it: the
+    /// error shows at once, without the link or its token, and the failed Open ends only its
+    /// own hold.
+    #[tokio::test]
+    async fn an_error_from_open_while_cmux_runs_shows_without_the_token() {
+        let (_server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3,cmux"}))
+                .await;
+        let running = Arc::new(AtomicBool::new(true));
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let opener = cmux_opener(opened.clone(), running.clone(), |n| n == 1, |_| true);
+        let check = cmux_running(&running);
+        let CmuxCore { core, _dir, .. } = cmux_core_with(
+            &base,
+            Arc::new(MemorySshStore::default()),
+            CmuxHere::Real,
+            |c| c.with_opener(opener, check, Duration::from_secs(30)),
+        );
+        core.refresh(false).await;
+        core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+        assert_eq!(core.lock().data.open_holds.len(), 1);
+        let start = Instant::now();
+        let e = core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no wait for a start"
+        );
+        assert!(
+            e.message
+                .starts_with("cmux did not open the sandbox: Launcher"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("unix_wait_status(256)"), "{}", e.message);
+        assert!(!e.message.contains("ibssh_new"), "{}", e.message);
+        assert!(!e.message.contains("cmux://"), "{}", e.message);
+        assert_eq!(core.state().error, Some(e));
+        assert_eq!(
+            core.lock().data.open_holds.len(),
+            1,
+            "the first Open's hold"
+        );
+        assert_eq!(opened.lock().unwrap().len(), 2);
+    }
+
+    /// cmux does not run, `open` fails, and cmux does not start within the wait (macOS did not
+    /// start it, or the user declined to open it): the error shows, and the Open holds nothing.
+    #[tokio::test]
+    async fn an_error_from_open_shows_when_cmux_does_not_start() {
+        let (_server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3,cmux"}))
+                .await;
+        let running = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let opener = cmux_opener(opened.clone(), running.clone(), |_| true, |_| false);
+        let check = cmux_running(&running);
+        let wait = Duration::from_millis(300);
+        let CmuxCore { core, _dir, .. } = cmux_core_with(
+            &base,
+            Arc::new(MemorySshStore::default()),
+            CmuxHere::Real,
+            |c| c.with_opener(opener, check, wait),
+        );
+        core.refresh(false).await;
+        let start = Instant::now();
+        let e = core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap_err();
+        assert!(start.elapsed() >= wait, "it waited for cmux to start");
+        assert!(
+            e.message.starts_with("cmux did not open the sandbox: "),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("ibssh_new"), "{}", e.message);
+        assert_eq!(core.state().error, Some(e));
+        assert!(core.lock().data.open_holds.is_empty());
+        assert_eq!(opened.lock().unwrap().len(), 1, "opened once, never again");
+    }
+
+    #[test]
+    fn a_link_failure_names_neither_the_link_nor_the_token() {
+        let why = link_failure(
+            &format!("could not open {CMUX_LINK} for ibssh_new."),
+            CMUX_LINK,
+            "ibssh_new",
+        );
+        assert_eq!(why, "could not open the link for ***");
+        let long = link_failure(&"x".repeat(300), CMUX_LINK, "ibssh_new");
+        assert_eq!(long.chars().count(), 201);
+        assert!(long.ends_with('…'));
     }
 
     /// Mounts a sandbox m1 in `state` for the next read of it, before the ones `cmux_server`
