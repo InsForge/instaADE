@@ -39,7 +39,7 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 4. Sign in with GitHub or Google.
 5. Pick where you code: your ADE, or **No ADE** for sandboxes only. Change it anytime in the menu at the top.
 6. Click **New sandbox**, pick a size, then click **Create sandbox**.
-7. Confirm the sandbox in your ADE if it asks. Orca and Paseo need one more step the first time, below, and so does Paradev when its CLI is not signed in. InstaADE shows it on the sandbox until you click **Done**. Paradev's goes by itself once its host runs.
+7. Confirm the sandbox in your ADE if it asks. Orca and Paseo need one more step the first time, below, and so does Paradev when its CLI is not signed in. InstaADE shows it on the sandbox while that ADE is picked, until you click **Done**. Paradev's goes by itself once its host runs.
 
 ## Features
 

@@ -80,15 +80,17 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   }, [escapeTaken]);
 
   // A new step holds the popover open only while the screen shows it: the list every step, a
-  // sandbox's details its own, other screens none. The back end hears of each screen.
+  // sandbox's details its own, other screens none, and each only in the picked ADE or the one
+  // it came in (`ades.stepShows`). The back end hears of each screen and pick.
+  const pickedAde = mode === "instabox" ? null : mode;
   useEffect(() => {
-    setScreen(view.name === "list", view.name === "details" ? view.id : null).catch(() => {});
-  }, [view]);
+    setScreen(view.name === "list", view.name === "details" ? view.id : null, pickedAde).catch(() => {});
+  }, [view, pickedAde]);
 
   // A next step that just came scrolls into view, such as one on a row far down the list,
   // once it is on the screen: a step that came while another screen showed waits for the
-  // list. Steps that were there already do not, so going back from a sandbox's details keeps
-  // the list where it was.
+  // list. Steps that were there already do not, so going back from a sandbox's details, or
+  // picking an ADE again, keeps the list where it was.
   const stepsSeen = useRef<Set<string> | null>(null);
   useEffect(() => {
     if (!state) return;
@@ -106,7 +108,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     });
     for (const { k } of shown) seen.add(k);
     shown[0]?.block.scrollIntoView?.({ block: "nearest" });
-  }, [state, view]);
+  }, [state, view, mode]);
 
   const run = useCallback((f: () => Promise<unknown>) => {
     setFailure(null);

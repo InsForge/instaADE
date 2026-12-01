@@ -49,8 +49,9 @@ export const openAdeInTerminal = (id: string, ade: AdeId) => invoke<void>("open_
 export const dismissNextStep = (id: string, ade: AdeId) => invoke<void>("dismiss_next_step", { id, ade });
 /** Hides the popover, also while a new next step holds it open. The steps stay. */
 export const hidePopover = () => invoke<void>("hide_popover");
-/** Tells the back end which next steps the screen shows: all (the list), a sandbox's own (its details), or none. Only those hold the popover. */
-export const setScreen = (list: boolean, sandbox: string | null) => invoke<void>("set_screen", { list, sandbox });
+/** Tells the back end which next steps the screen shows: all (the list), a sandbox's own (its details), or none, each only in the
+ * ADE the switcher picks (`ade`; null: No ADE) or the one it came in. Only those hold the popover. */
+export const setScreen = (list: boolean, sandbox: string | null, ade: AdeId | null) => invoke<void>("set_screen", { list, sandbox, ade });
 export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "t3" });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });

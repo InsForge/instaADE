@@ -1,5 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { githubCancel, githubDone, githubLater, githubOpenPage, githubSignIn, githubStatus, toErrorView } from "./api";
+import { stepShows } from "./ades";
+import type { Mode } from "./ades";
 import { copyText } from "./common";
 import type { Run } from "./common";
 import { Check, Copy, GitHubMark, Spinner } from "./icons";
@@ -11,18 +13,19 @@ const STEP_2 = "In the browser, paste the code and click Authorize";
 /** What the app knows of GitHub on sandbox `id`, if anything. */
 export const githubOf = (state: AppState, id: string) => state.github.find((g) => g.sandboxId === id);
 
-/** Paradev's repo step shows on sandbox `id`. It is the one Paradev block there: its first step
- * offers the GitHub sign-in, shows it while it runs and names the account it ended with
- * (`ParadevRepoStep`). */
-export function repoStepShows(state: AppState, id: string): boolean {
-  return state.nextSteps.some((n) => n.sandboxId === id && n.ade === "paradev" && n.kind === "addRepo");
+/** Paradev's repo step shows on sandbox `id` in `mode` (`stepShows`). It is the one Paradev
+ * block there: its first step offers the GitHub sign-in, shows it while it runs and names the
+ * account it ended with (`ParadevRepoStep`). */
+export function repoStepShows(state: AppState, id: string, mode: Mode): boolean {
+  return state.nextSteps.some((n) => n.sandboxId === id && n.ade === "paradev" && n.kind === "addRepo" && stepShows(n, mode));
 }
 
 /** The block shows an offer while gh is known to be signed out on a running sandbox and the user
  * did not click Later; a sign-in while it runs; and the account it ended with, until Done. None
- * of it while Paradev's repo step shows on the sandbox, which does all of this itself. */
-function blockShows(state: AppState, g: GithubView | undefined, s: SandboxView): g is GithubView {
-  if (repoStepShows(state, s.id)) return false;
+ * of it while Paradev's repo step shows on the sandbox, which does all of this itself. A pick
+ * that hides the repo step shows this block in its place: the sign-in is for every ADE. */
+function blockShows(state: AppState, g: GithubView | undefined, s: SandboxView, mode: Mode): g is GithubView {
+  if (repoStepShows(state, s.id, mode)) return false;
   switch (g?.status) {
     case "signedOut":
       return s.state === "running" && !g.later;
@@ -195,10 +198,10 @@ function SignedIn({ g, name, run }: { g: GithubView; name: string; run: Run }) {
 
 /** Signing GitHub in on sandbox `id`, under its row and at the top of its details, after the ADE
  * next steps: the offer, the sign-in while it runs, then the account until Done. */
-export function GitHubStep({ state, id, run }: { state: AppState; id: string; run: Run }) {
+export function GitHubStep({ state, id, run, mode }: { state: AppState; id: string; run: Run; mode: Mode }) {
   const s = state.sandboxes.find((x) => x.id === id);
   const g = githubOf(state, id);
-  if (!s || !blockShows(state, g, s)) return null;
+  if (!s || !blockShows(state, g, s, mode)) return null;
   if (g.status === "signing") return <Signing key={g.code} g={g} name={s.name} run={run} />;
   if (g.status === "signedIn") return <SignedIn g={g} name={s.name} run={run} />;
   return <Offer g={g} name={s.name} run={run} />;

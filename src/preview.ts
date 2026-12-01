@@ -41,6 +41,13 @@ if (firstRun !== null) {
     // Storage is off: the app asks and tips anyway.
   }
 }
+if (query?.get("step") === "paradev-repo") {
+  try {
+    localStorage.setItem(modeKey(login), "paradev");
+  } catch {
+    // Storage is off: pick Paradev in the switcher to see the step.
+  }
+}
 
 /** Every ADE a Mac can have. The shared fixture has no Paradev, Paseo, Herdr or Amp. */
 const ADES = [
@@ -53,10 +60,11 @@ const ADES = [
 
 /** `?step=paradev-repo` shows Paradev's repo step on dev-workspace, as on a new sandbox: Sign in
  * to GitHub first, whose fake sign-in then moves the step to Choose a repo. With
- * `?github=signing` it shows the code, and with `?github=signedIn` Choose a repo. */
+ * `?github=signing` it shows the code, and with `?github=signedIn` Choose a repo. It picks
+ * Paradev, where the step came, so it shows at once. */
 function seededSteps(): NextStepView[] {
   if (query?.get("step") !== "paradev-repo") return [];
-  return [{ sandboxId: fixture.sandboxes[0].id, ade: "paradev", alias: null, address: null, seen: null, kind: "addRepo", repo: null }];
+  return [{ sandboxId: fixture.sandboxes[0].id, ade: "paradev", alias: null, address: null, seen: null, kind: "addRepo", repo: null, cameIn: "paradev" }];
 }
 
 /** Sample repos for the repo picker, newest first: more than its list shows at once. */
@@ -110,6 +118,8 @@ let state: AppState = {
   ]) as SandboxView[],
 };
 const listeners = new Set<(s: AppState) => void>();
+/** The ADE the switcher picks, as the app last said (`set_screen`); null: No ADE. */
+let picked: AdeId | null = null;
 
 export function onPreviewState(cb: (s: AppState) => void) {
   // Each subscription owns its listener, including overlapping StrictMode mounts.
@@ -153,10 +163,11 @@ export async function invokePreview(command: string, args: Record<string, unknow
   const patchSandbox = (patch: Partial<SandboxView>) => {
     state = { ...state, sandboxes: state.sandboxes.map((s) => s.id === args.id ? { ...s, ...patch } : s) };
   };
-  // The next step of a connect, in place of the one the sandbox had in that ADE.
-  const showStep = (step: NextStepView) => {
+  // The next step of a connect, in place of the one the sandbox had in that ADE. As in the app,
+  // it came in the ADE the switcher picks now.
+  const showStep = (step: Omit<NextStepView, "cameIn">) => {
     const others = state.nextSteps.filter((n) => !(n.sandboxId === step.sandboxId && n.ade === step.ade));
-    state = { ...state, nextSteps: [...others, step] };
+    state = { ...state, nextSteps: [...others, { ...step, cameIn: picked }] };
   };
   switch (command) {
     case "get_state": return structuredClone(state);
@@ -238,9 +249,11 @@ export async function invokePreview(command: string, args: Record<string, unknow
         github: state.github.filter((g) => g.sandboxId !== args.id),
       };
       break;
-    // The preview has no popover to hide.
+    // The preview has no popover to hide or hold. It keeps the switcher's pick, for the steps.
     case "hide_popover":
+      return undefined;
     case "set_screen":
+      picked = (args.ade as AdeId | null | undefined) ?? null;
       return undefined;
     case "dismiss_next_step": {
       const repoStep = state.nextSteps.some((n) => n.sandboxId === args.id && n.ade === args.ade && n.kind === "addRepo");

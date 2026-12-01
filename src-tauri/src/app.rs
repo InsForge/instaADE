@@ -325,6 +325,10 @@ pub struct NextStepView {
     /// `StepKind::AddRepo`: the repo the user chose in InstaADE and how its clone goes
     /// (`Core::open_repo`). None: none chosen yet, or the user cancelled.
     pub repo: Option<RepoStepView>,
+    /// The ADE the popover's switcher picked when the step came (`Core::set_picked`). None: No
+    /// ADE. The step shows only while the switcher picks its own ADE or this one, so a step
+    /// that an Open or Install of another ADE brought shows where the user is.
+    pub came_in: Option<Ade>,
 }
 
 /// The repo the user chose for a host ADE's repo step, and where its clone on the sandbox is
@@ -366,6 +370,12 @@ pub enum StepKind {
 impl NextStepView {
     fn is(&self, id: &str, ade: Ade) -> bool {
         self.sandbox_id == id && self.ade == ade
+    }
+
+    /// Whether the step shows while the switcher picks `picked` (None: No ADE): its own ADE, or
+    /// the pick it came in.
+    fn shows_in(&self, picked: Option<Ade>) -> bool {
+        picked == Some(self.ade) || picked == self.came_in
     }
 }
 
@@ -1002,6 +1012,9 @@ struct Inner {
     refresh_error: Option<ErrorView>,
     /// Which next steps the popover's screen shows (`Core::set_screen`). Only those hold it.
     steps_shown: StepsShown,
+    /// The ADE the popover's switcher picks (`Core::set_picked`). None: No ADE. Of the steps
+    /// the screen shows, only those of this ADE, or that came in it, show and hold the popover.
+    picked: Option<Ade>,
 }
 
 /// Which next steps the popover's screen shows: every one (the list), those of one sandbox
@@ -1037,6 +1050,26 @@ impl Inner {
         let holding = std::mem::take(&mut self.data.github_holding);
         self.data.github_holding = holding.into_iter().filter(|id| self.in_view(id)).collect();
         self.github_views();
+    }
+
+    /// Whether the popover shows the next step in `ade` on sandbox `id`: the step is there, the
+    /// screen shows the sandbox's steps, and the switcher picks its ADE or the one it came in.
+    fn shows_step(&self, id: &str, ade: Ade) -> bool {
+        self.steps_shown.show(id)
+            && self
+                .state
+                .next_steps
+                .iter()
+                .any(|s| s.is(id, ade) && s.shows_in(self.picked))
+    }
+
+    /// A step the popover no longer shows holds it no more, also once it shows again.
+    fn release_hidden_steps(&mut self) {
+        let holding = std::mem::take(&mut self.data.steps_holding);
+        self.data.steps_holding = holding
+            .into_iter()
+            .filter(|(id, ade)| self.shows_step(id, *ade))
+            .collect();
     }
 
     /// `state.github` from what the app knows, for the sandboxes the list shows.
@@ -1567,6 +1600,7 @@ impl Core {
                 account: 0,
                 refresh_error: None,
                 steps_shown: StepsShown::default(),
+                picked: None,
             }),
         }
     }
@@ -3067,6 +3101,7 @@ impl Core {
                     seen: None,
                     kind: None,
                     repo: None,
+                    came_in: None,
                 };
                 let shown = connect || !done;
                 if shown {
@@ -3242,6 +3277,7 @@ impl Core {
             seen: None,
             kind: None,
             repo: None,
+            came_in: None,
         };
         self.show_next_step(account, step, true)?;
         let opened = self.open_with(account, h.setup_link, Some(&app));
@@ -3306,6 +3342,7 @@ impl Core {
             seen: None,
             kind: Some(StepKind::AddRepo),
             repo: None,
+            came_in: None,
         };
         self.show_next_step(account, step, connect)?;
         self.check_github_for_step(id, account, connect);
@@ -3718,6 +3755,7 @@ impl Core {
                         seen: None,
                         kind: Some(StepKind::InstallCore),
                         repo: None,
+                        came_in: None,
                     };
                     self.show_next_step(account, step, connect)?;
                 }
@@ -3984,12 +4022,21 @@ impl Core {
                         step.kind == Some(StepKind::AddRepo) && r.status != RepoStatus::Failed
                     })
                     .cloned();
+                // It came in the ADE the switcher picks now, so it shows there, also when the
+                // user opened or installed another ADE than the pick (from the details or the
+                // tray menu).
+                let came_in = i.picked;
                 i.state.next_steps.retain(|s| !s.is(&key.0, key.1));
-                i.state.next_steps.push(NextStepView { seen, repo, ..step });
+                i.state.next_steps.push(NextStepView {
+                    seen,
+                    repo,
+                    came_in,
+                    ..step
+                });
                 // As for a step that came before the user went to another screen or workspace:
                 // only one the screen shows holds the popover. A plain Open's step holds nothing
                 // itself, and ends an earlier step's hold: the Open holds the popover instead.
-                let hold = connect && i.steps_shown.show(&key.0) && i.in_view(&key.0);
+                let hold = connect && i.shows_step(&key.0, key.1) && i.in_view(&key.0);
                 if hold {
                     i.data.steps_holding.insert(key);
                 } else {
@@ -4203,9 +4250,29 @@ impl Core {
     /// it shows.
     pub fn set_screen(&self, shown: StepsShown) {
         let mut i = self.lock();
-        i.data.steps_holding.retain(|(id, _)| shown.show(id));
         i.data.github_holding.retain(|id| shown.show(id));
         i.steps_shown = shown;
+        i.release_hidden_steps();
+    }
+
+    /// The popover's switcher picks `ade` (None: No ADE). A step shows only in its own ADE and
+    /// in the pick it came in, so a step another pick hides holds the popover no more, also
+    /// once its ADE is picked again. It stays on its sandbox, and its watch goes on. GitHub's
+    /// offers belong to no ADE, so a pick leaves their holds.
+    pub fn set_picked(&self, ade: Option<Ade>) {
+        let mut i = self.lock();
+        i.picked = ade;
+        i.release_hidden_steps();
+    }
+
+    /// Whether the next step in `ade` on sandbox `id` is there and shows in the switcher's pick,
+    /// on whatever screen.
+    pub fn step_in_pick(&self, id: &str, ade: Ade) -> bool {
+        let i = self.lock();
+        i.state
+            .next_steps
+            .iter()
+            .any(|s| s.is(id, ade) && s.shows_in(i.picked))
     }
 
     /// Adds the sandbox to the set the user connected from this computer, on disk and in
@@ -5444,7 +5511,8 @@ mod tests {
             old_address: "https://3774-e.instabox.sh".into(),
             new_address: "http://localhost:37800".into(),
         });
-        // a waits for its host in Paseo, f for its host set-up in Paradev.
+        // a waits for its host in Paseo, whose step came while Paseo was picked, f for its host
+        // set-up in Paradev, whose step came in No ADE.
         s.next_steps = vec![
             NextStepView {
                 sandbox_id: "a".into(),
@@ -5454,6 +5522,7 @@ mod tests {
                 seen: None,
                 kind: None,
                 repo: None,
+                came_in: Some(Ade::Paseo),
             },
             NextStepView {
                 sandbox_id: "f".into(),
@@ -5463,6 +5532,7 @@ mod tests {
                 seen: None,
                 kind: None,
                 repo: None,
+                came_in: None,
             },
         ];
         // GitHub on b and d, which this workspace's list does not show, so the UI tests that
@@ -8483,6 +8553,7 @@ mod tests {
             seen: None,
             kind: None,
             repo: None,
+            came_in: None,
         }
     }
 
@@ -12403,6 +12474,7 @@ mod tests {
             seen: None,
             kind: None,
             repo: None,
+            came_in: None,
         }
     }
 
@@ -14513,6 +14585,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_pick_hides_a_step_and_ends_its_hold_for_good() {
+        let (o, count, _server) = orca_core_counting().await;
+        o.core.set_picked(Some(Ade::Orca));
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        let step = NextStepView {
+            came_in: Some(Ade::Orca),
+            ..orca_step("m1")
+        };
+        let steps = std::slice::from_ref(&step);
+        assert_eq!(o.core.state().next_steps, steps);
+        assert!(o.core.holds_popover());
+        assert_eq!(shows(&count), 1);
+        // cmux, then No ADE: the step hides and holds the popover no more. It stays on its
+        // sandbox as it was.
+        for other in [Some(Ade::Cmux), None] {
+            o.core.set_picked(other);
+            assert!(!o.core.step_in_pick("m1", Ade::Orca), "{other:?}");
+            assert!(!o.core.holds_popover(), "{other:?}");
+            assert_eq!(o.core.state().next_steps, steps, "{other:?}");
+        }
+        // Orca again: the step shows as it was, and does not hold the popover again.
+        o.core.set_picked(Some(Ade::Orca));
+        assert!(o.core.step_in_pick("m1", Ade::Orca));
+        assert_eq!(o.core.state().next_steps, steps);
+        assert!(!o.core.holds_popover());
+        assert_eq!(shows(&count), 1);
+        // Done takes it off, as before.
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        assert_eq!(o.core.state().next_steps, []);
+    }
+
+    #[tokio::test]
+    async fn a_step_that_comes_in_another_pick_shows_and_holds_there() {
+        // An Install from a sandbox's details, or an Open from the tray menu, of another ADE
+        // than the switcher's pick.
+        let (o, count, _server) = orca_core_counting().await;
+        o.core.set_picked(Some(Ade::Cmux));
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        let step = NextStepView {
+            came_in: Some(Ade::Cmux),
+            ..orca_step("m1")
+        };
+        assert_eq!(o.core.state().next_steps, [step]);
+        assert!(o.core.step_in_pick("m1", Ade::Orca));
+        assert!(o.core.holds_popover());
+        assert_eq!(shows(&count), 1);
+        // It shows in Orca and in cmux, and hides in any other pick.
+        o.core.set_picked(Some(Ade::Orca));
+        assert!(o.core.holds_popover(), "it still shows");
+        o.core.set_picked(Some(Ade::T3));
+        assert!(!o.core.step_in_pick("m1", Ade::Orca));
+        assert!(!o.core.holds_popover());
+        o.core.set_picked(Some(Ade::Cmux));
+        assert!(o.core.step_in_pick("m1", Ade::Orca));
+        // In No ADE, an Open in Orca, such as from the details, brings it there.
+        o.core.set_picked(None);
+        assert!(!o.core.step_in_pick("m1", Ade::Orca));
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        assert!(o.core.step_in_pick("m1", Ade::Orca));
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
     async fn only_a_step_on_a_listed_sandbox_holds_the_popover() {
         let (o, _count, _server) = orca_core_counting().await;
         o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
@@ -15391,6 +15527,9 @@ mod tests {
             c.core.check_github(&client, "m1", account, true).await;
             assert!(c.core.holds_popover());
             assert_eq!(c.shown.load(SeqCst), 1);
+            // It belongs to no ADE: another pick in the switcher keeps it.
+            c.core.set_picked(Some(Ade::Cmux));
+            assert!(c.core.holds_popover());
             // Hiding the popover lets go.
             c.core.release_popover();
             assert!(!c.core.holds_popover());

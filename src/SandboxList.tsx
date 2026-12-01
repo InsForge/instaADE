@@ -146,8 +146,8 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
         ) : null}
       </div>
       {line?.kind === "progress" && <Progress state={state} run={run} mode={mode} onConnect={onConnect} />}
-      <NextSteps state={state} id={s.id} run={run} connect={line?.kind === "install" ? line.ade : undefined} onChooseRepo={onChooseRepo} />
-      <GitHubStep state={state} id={s.id} run={run} />
+      <NextSteps state={state} id={s.id} run={run} mode={mode} connect={line?.kind === "install" ? line.ade : undefined} onChooseRepo={onChooseRepo} />
+      <GitHubStep state={state} id={s.id} run={run} mode={mode} />
       {line?.kind === "agent" && (
         <Line tone="amber" text={`${line.label} needs a sign-in`}>
           <button

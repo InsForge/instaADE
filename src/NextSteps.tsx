@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { dismissNextStep, toErrorView } from "./api";
 import AdeLogo from "./AdeLogo";
-import { adeName } from "./ades";
+import { adeName, stepShows } from "./ades";
+import type { Mode } from "./ades";
 import { copyText } from "./common";
 import type { Run } from "./common";
 import FollowedSteps from "./FollowedSteps";
@@ -143,7 +144,8 @@ function NextStep({ step, text, run }: { step: NextStepView; text: StepText; run
 /** Paradev's step that brings a repo, which InstaADE clones for the user (`ParadevRepoStep`). */
 const bringsRepo = (step: NextStepView) => step.ade === "paradev" && step.kind === "addRepo";
 
-/** What the user does next in an ADE's app for sandbox `id`, one block per ADE, until Done.
+/** What the user does next in an ADE's app for sandbox `id`, one block per ADE, until Done,
+ * while `mode` shows it (`stepShows`).
  * `connect`: the ADE that this screen's Connect button sets up (the row's); its step names
  * that button. Every other step names Install and its ADE, as the menu and the details do.
  * `onChooseRepo`: opens the repo picker of a sandbox, for Paradev's repo step. */
@@ -151,17 +153,19 @@ export default function NextSteps({
   state,
   id,
   run,
+  mode,
   connect,
   onChooseRepo,
 }: {
   state: AppState;
   id: string;
   run: Run;
+  mode: Mode;
   connect?: AdeId;
   onChooseRepo: (id: string) => void;
 }) {
   const steps = state.nextSteps.flatMap((step): { step: NextStepView; text: StepText | null }[] => {
-    if (step.sandboxId !== id) return [];
+    if (step.sandboxId !== id || !stepShows(step, mode)) return [];
     if (bringsRepo(step)) return [{ step, text: null }];
     const label = step.ade === connect ? "Connect" : `Install ${adeName(state, step.ade)}`;
     const text = stepText(step, label);
