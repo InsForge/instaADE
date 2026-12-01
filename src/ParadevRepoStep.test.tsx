@@ -24,7 +24,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** Paradev's repo step on sandbox f (name-f), with `repo`. */
+/** Paradev's repo step on sandbox f (name-f), with `repo`. It came while T3 Code, the fixture's
+ * pick, was picked, so it shows there. */
 const step = (repo: RepoStepView | null = null): NextStepView => ({
   sandboxId: "f",
   ade: "paradev",
@@ -33,6 +34,7 @@ const step = (repo: RepoStepView | null = null): NextStepView => ({
   seen: null,
   kind: "addRepo",
   repo,
+  cameIn: "t3",
 });
 
 const github = (status: GithubView["status"], login: string | null = null): GithubView => ({

@@ -165,8 +165,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
     <>
       <div className="scroll">
         <div className="stack">
-          <NextSteps state={state} id={s.id} run={run} onChooseRepo={onChooseRepo} />
-          <GitHubStep state={state} id={s.id} run={run} />
+          <NextSteps state={state} id={s.id} run={run} mode={mode} onChooseRepo={onChooseRepo} />
+          <GitHubStep state={state} id={s.id} run={run} mode={mode} />
           <section className="section" aria-labelledby={powerId}>
             <h2 id={powerId} className="section-label">Power</h2>
             <div className="group">

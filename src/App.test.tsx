@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { T3_DOWNLOAD_URL } from "./api";
 import fixture from "./fixtures/state.json";
 import { modeKey, tipKey } from "./mode";
-import type { AdeView, AppState, AppView, NextStepView, SandboxView, UpdateView } from "./types";
+import type { AdeId, AdeView, AppState, AppView, GithubView, NextStepView, SandboxView, UpdateView } from "./types";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a), isTauri: () => true }));
@@ -143,7 +143,7 @@ test("fixture and sample have the same nested keys", () => {
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },
-    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "", seen: null, kind: null, repo: null }],
+    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "", seen: null, kind: null, repo: null, cameIn: null }],
     github: [{ sandboxId: "", status: "signedIn", login: "", code: null, url: null, copied: false, commitsAs: { name: "", email: "" }, later: false }],
     error: { kind: "other", message: "" },
     update: { current: "", enabled: true, step: "idle", version: null, percent: null, error: null },
@@ -1281,8 +1281,9 @@ test("a new sandbox in cmux mode sets cmux up", async () => {
   expect(screen.queryByText(/Confirm the/)).toBeNull();
 });
 
-/** The next step the back end puts on sandbox `sandboxId` named `name` in `ade`. */
-const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "paradev"): NextStepView => ({
+/** The next step the back end puts on sandbox `sandboxId` named `name` in `ade`, while the
+ * switcher picks `cameIn` (null: No ADE), at first its own ADE. */
+const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "paradev", cameIn: AdeId | null = ade): NextStepView => ({
   sandboxId,
   ade,
   alias: ade === "paradev" ? null : `instabox-${name}`,
@@ -1290,6 +1291,7 @@ const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "parade
   seen: null,
   kind: null,
   repo: null,
+  cameIn,
 });
 /** Answers a command the way the back end does when it leaves next steps: in the state. */
 const leaves =
@@ -1380,6 +1382,86 @@ test("a next step from a tray action shows on its sandbox and stays through othe
   expect(stepBlock("Connect instabox-web in Orca")).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: "Done" }));
   expect(invoke).toHaveBeenCalledWith("dismiss_next_step", { id: "b", ade: "orca" });
+});
+
+/** Picks the ADE named `name` in the switcher. */
+const pick = async (name: RegExp) => {
+  await userEvent.click(switcher());
+  await userEvent.click(screen.getByRole("menuitemradio", { name }));
+};
+
+test("another pick hides an ADE's next step, which stays, and its own ADE shows it again as it is now", async () => {
+  picked("orca");
+  show({ ades: [t3Ade, cmuxAde, orcaAde] }, [{ id: "b", name: "web", ades: ["orca"] }]);
+  await screen.findByText("web");
+  const title = "Connect instabox-web in Orca";
+  act(() => emit({ ...shown, nextSteps: [{ ...stepOf("b", "web", "orca"), seen: "listed" }] }));
+  expect(stepBlock(title, rowOf("web"))).toBeTruthy();
+  // cmux: not on the row, nor in the details.
+  await pick(/cmux/);
+  expect(stepBlock(title)).toBeNull();
+  await userEvent.click(screen.getByText("web"));
+  expect(stepBlock(title)).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  // Hidden, not dismissed: Orca's ticks go on in the back end meanwhile.
+  act(() => emit({ ...shown, nextSteps: [{ ...stepOf("b", "web", "orca"), seen: "connected" }] }));
+  expect(stepBlock(title)).toBeNull();
+  expect(calls("dismiss_next_step")).toEqual([]);
+  // Orca again: the step shows with three steps ticked, and Done still takes it off.
+  await pick(/Orca/);
+  const block = stepBlock(title, rowOf("web"))!;
+  const ticked = within(block).getAllByRole("listitem").filter((li) => li.getAttribute("aria-label")?.startsWith("Done:"));
+  expect(ticked).toHaveLength(3);
+  await userEvent.click(within(block).getByRole("button", { name: "Done" }));
+  expect(invoke).toHaveBeenCalledWith("dismiss_next_step", { id: "b", ade: "orca" });
+});
+
+test("the GitHub sign-in is no ADE's: it shows in every pick, and in place of Paradev's repo step where that hides", async () => {
+  picked("paradev");
+  const signedOut: GithubView = { sandboxId: "b", status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
+  show(
+    {
+      ades: [t3Ade, orcaAde, paradevAde],
+      nextSteps: [{ ...stepOf("b", "web", "paradev"), kind: "addRepo" }, stepOf("b", "web", "orca")],
+      github: [signedOut],
+    },
+    [{ id: "b", name: "web", ades: ["orca", "paradev"] }],
+  );
+  await screen.findByText("web");
+  const regions = () => within(rowOf("web")).getAllByRole("region").map((r) => r.getAttribute("aria-label"));
+  // Paradev: its repo step offers the sign-in itself.
+  expect(regions()).toEqual(["Bring your repo to Paradev"]);
+  await pick(/Orca/);
+  expect(regions()).toEqual(["Connect instabox-web in Orca", "Sign in to GitHub on web"]);
+  await pick(/T3 Code/);
+  expect(regions()).toEqual(["Sign in to GitHub on web"]);
+  await pick(/Paradev/);
+  expect(regions()).toEqual(["Bring your repo to Paradev"]);
+});
+
+test("No ADE shows only the next steps that came in it, such as after Open in Orca from the details", async () => {
+  picked("instabox");
+  show({ ades: [t3Ade, cmuxAde, orcaAde] }, [{ id: "b", name: "web", ades: ["orca"] }], {
+    // The back end puts the step in the pick it heard of last: No ADE.
+    open_in_t3: leaves(stepOf("b", "web", "orca", null)),
+  });
+  await screen.findByText("web");
+  const title = "Connect instabox-web in Orca";
+  // A step that came in Orca shows in Orca only.
+  act(() => emit({ ...shown, nextSteps: [stepOf("b", "web", "orca")] }));
+  expect(stepBlock(title)).toBeNull();
+  // An Open in Orca from the details brings it to No ADE.
+  await userEvent.click(screen.getByText("web"));
+  await userEvent.click(screen.getByRole("button", { name: "Open in Orca" }));
+  expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "orca" });
+  expect(await screen.findByRole("region", { name: title })).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  expect(stepBlock(title, rowOf("web"))).toBeTruthy();
+  // cmux hides it, and No ADE and Orca show it.
+  for (const [name, shows] of [[/cmux/, false], [/No ADE/, true], [/Orca/, true]] as const) {
+    await pick(name);
+    expect(!!stepBlock(title), String(name)).toBe(shows);
+  }
 });
 
 test("an Orca pick holds on Windows too, where the back end lists Orca", async () => {
@@ -1485,7 +1567,8 @@ test("a Paradev step names the row's Connect only when that button sets up Parad
   show({ ades: [t3Ade, orcaAde, paradevAde] }, [{ id: "a", name: "dev-1", ades: [] }]);
   await screen.findByText("dev-1");
   expect(within(rowOf("dev-1")).getByRole("button", { name: "Connect" }).title).toBe("Connect to Orca");
-  act(() => emit({ ...shown, nextSteps: [stepOf("a", "dev-1", "paradev")] }));
+  // It came in Orca, such as from Install Paradev in the details: it shows here.
+  act(() => emit({ ...shown, nextSteps: [stepOf("a", "dev-1", "paradev", "orca")] }));
   const step = within(rowOf("dev-1")).getByRole("region", { name: "Set up the host in Paradev" });
   expect(within(step).getByText("Click Install Paradev here again")).toBeTruthy();
   expect(within(step).getByText("Clipboard empty? Click Install Paradev again.")).toBeTruthy();
