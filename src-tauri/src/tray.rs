@@ -317,10 +317,14 @@ pub fn hide_popover(app: &AppHandle) {
     }
 }
 
+/// A click on the menu bar icon hides a popover that shows, else shows it. Either way it ends
+/// every hold (`Core::release_popover`), also one an Open from the tray menu left while the
+/// popover was hidden, so the popover hides on blur again.
 fn toggle_popover(app: &AppHandle, icon: Rect) {
     let Some(w) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
+    release(app);
     if w.is_visible().unwrap_or(false) {
         hide_popover(app);
         return;
@@ -393,8 +397,8 @@ fn build_menu(app: &AppHandle, rows: &[TrayRow]) -> tauri::Result<Menu<tauri::Wr
 /// Runs a sandbox action picked in the tray menu: `pause`, `resume` or `open`. A failure shows
 /// in the app's error line, as when the popover runs it. An Open that leaves the sandbox with a
 /// next step in the ADE it opened (Orca: the host to connect; Paseo: the host to add) calls
-/// `show`, which shows the popover with it. A step of another ADE on the sandbox is not this
-/// Open's.
+/// `show`, which shows the popover with it, without the focus. A step of another ADE on the
+/// sandbox is not this Open's. Like any Open, it holds the popover (`Core::open_in_ade`).
 pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, show: impl FnOnce()) {
     // The ADE the Open picks: it names none, so the sandbox's own.
     let ade = core.ade_for(sandbox, None).ok();
@@ -450,7 +454,8 @@ pub fn build(app: &AppHandle, core: Arc<Core>) -> tauri::Result<()> {
                     tauri::async_runtime::spawn(async move {
                         run_action(&core, &verb, &sandbox, || {
                             let shown = app.clone();
-                            let _ = app.run_on_main_thread(move || show_popover(&shown, None));
+                            // Without the focus: the ADE that just opened keeps it.
+                            let _ = app.run_on_main_thread(move || reveal_popover(&shown));
                         })
                         .await;
                     });

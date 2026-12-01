@@ -6,7 +6,7 @@ import symbol from "./assets/sign-in/instabox-symbol.svg";
 import github from "./assets/sign-in/github.svg";
 import google from "./assets/sign-in/google.svg";
 
-/** Sign-in. An ADE is never asked for here: it is offered after sign-in, in the list. */
+/** Sign-in. An ADE is never asked for here: AdePicker asks once, after sign-in. */
 export default function Setup({ state, run }: { state: Pick<AppState, "signInCode" | "update">; run: Run }) {
   // Sign-in has no bar: its empty space drags the window. Its text and buttons do not.
   return (

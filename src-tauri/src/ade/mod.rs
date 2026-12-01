@@ -11,10 +11,12 @@ pub mod paseo;
 pub mod t3;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::repos::RepoName;
 use crate::ssh::Kind;
 
 /// Every ADE the app knows, in the order the app lists them.
@@ -135,9 +137,11 @@ pub enum HostSeen {
 }
 
 /// An ADE that runs the sandbox as one of its hosts (Paradev). The desktop app sets the host
-/// up over SSH by itself, with the user: the app copies `ssh_address`, opens `setup_link` and
-/// shows the sandbox's next step. `script` reads on the sandbox whether the host runs and its machine id,
-/// `state` parses that, and once the host runs `link` opens the sandbox from its machine id.
+/// up over SSH by itself. When its CLI can (`add`), InstaADE has it add the host. Else the user
+/// does it: the app copies `ssh_address`, opens `setup_link` and shows the sandbox's next step.
+/// `script` reads on the sandbox whether the host runs and its machine id, and `state` parses
+/// that. Once the host runs, `session` opens the sandbox's own session on it when the CLI can,
+/// else `link` opens the sandbox from its machine id.
 #[derive(Debug, Clone, Copy)]
 pub struct Host {
     pub script: &'static str,
@@ -145,6 +149,88 @@ pub struct Host {
     pub setup_link: &'static str,
     pub ssh_address: fn(&SshLogin<'_>) -> String,
     pub link: fn(&str) -> String,
+    /// The app's id of the host, from its machine id.
+    pub host_id: fn(&str) -> String,
+    /// None: the app cannot add a host by itself.
+    pub add: Option<AddHost>,
+    /// None: the app has no sessions.
+    pub session: Option<OpenSession>,
+    /// None: the app's CLI cannot add a repo to the host as a project.
+    pub projects: Option<Projects>,
+}
+
+/// What a host ADE's CLI can do with a GitHub repo on the host (Paradev's projects).
+#[derive(Debug, Clone, Copy)]
+pub struct Projects {
+    /// Runs the CLI in the desktop app at the path, for the repo on the host with the id. It
+    /// blocks for up to minutes, and kills the CLI once the flag is set.
+    pub run: fn(&Path, &str, &RepoName, ProjectAsk, &AtomicBool) -> Project,
+    /// The link that opens the app on the project with the id, on the host with the id. None
+    /// for an id not in the form the CLI gives.
+    pub link: fn(&str, &str) -> Option<String>,
+}
+
+/// What InstaADE asks a host ADE's CLI to do with a repo (`Projects::run`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectAsk {
+    /// Find the host's project of the repo. It only reads.
+    Find,
+    /// Clone the repo into its folder on the sandbox (`RepoName::folder`) as a new project.
+    Clone,
+    /// The repo is in its folder on the sandbox already: make that folder a project.
+    Import,
+}
+
+/// What a host ADE's CLI did with a repo (`Projects::run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Project {
+    /// It did not try, for the reason given: no CLI, one without projects, or one that is not
+    /// signed in. Nothing reached the host.
+    NotTried(&'static str),
+    /// `ProjectAsk::Find`: the host has no project of the repo.
+    Missing,
+    /// The project's id, checked to be in the form the CLI gives.
+    Ready(String),
+    /// It failed or ran past its limit. Why, in a form that holds no secret.
+    Failed(String),
+    /// The user cancelled, and the CLI was killed. The host may finish what it started.
+    Stopped,
+}
+
+/// Has the CLI in the desktop app at the path add the sandbox as a host over the SSH login,
+/// named by its title (`Host::add`). It calls the last argument right before it reaches the
+/// sandbox. It blocks for minutes.
+pub type AddHost = fn(&Path, &SshLogin<'_>, &dyn Fn()) -> HostAdded;
+
+/// Has the CLI in the desktop app at the path find the sandbox's session on the host with the
+/// id, by the sandbox's name, or make one (`Host::session`). It blocks for seconds.
+pub type OpenSession = fn(&Path, &str, &str) -> HostSession;
+
+/// What a host ADE's CLI did when asked for the sandbox's session (`Host::session`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostSession {
+    /// It did not try, for the reason given (for the log): no CLI, one without sessions, or
+    /// one that is not signed in. Nothing reached the host.
+    NotTried(&'static str),
+    /// The link that opens the session in the app. `created`: the CLI made it just now.
+    Ready { link: String, created: bool },
+    /// The host cannot make the session: git on the sandbox has no name or email.
+    NoGitIdentity,
+    /// Listing or making it failed. Why, in a form that holds no secret.
+    Failed(String),
+}
+
+/// What a host ADE's CLI did when asked to add the sandbox as a host (`Host::add`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAdded {
+    /// It did not try, for the reason given (for the log): no CLI, one that cannot add a host,
+    /// or one that is not signed in. Nothing reached the sandbox.
+    NotTried(&'static str),
+    /// The CLI says it added the host.
+    Added,
+    /// The CLI tried and failed, or ran past its time limit. Why, in a form that holds no
+    /// token.
+    Failed(String),
 }
 
 /// An ADE that runs on the sandbox in a terminal (Herdr, Amp). `command` is what the SSH session
@@ -553,6 +639,21 @@ impl Ade {
         }
     }
 
+    /// True when the user runs agents such as Claude Code in a terminal on the sandbox through
+    /// the ADE, so their first-run setup shows there. T3 and Paseo run the agents themselves.
+    /// Amp's terminal runs Amp, its own agent, and no shell.
+    pub fn agents_in_terminal(self) -> bool {
+        match self {
+            Ade::T3 => false,
+            Ade::Cmux => true,
+            Ade::Orca => true,
+            Ade::Paradev => true,
+            Ade::Paseo => false,
+            Ade::Herdr => true,
+            Ade::Amp => false,
+        }
+    }
+
     /// True when the ADE can be set up again in place (Reinstall): it installs a version, a
     /// service to stop and a probe that says when it is idle.
     pub fn reinstalls(self) -> bool {
@@ -856,6 +957,12 @@ mod tests {
         };
         assert_eq!(h.script, paradev::HOST_SCRIPT);
         assert_eq!(h.setup_link, "superset://settings/hosts");
+        assert!(h.add.is_some(), "its CLI adds the host");
+        assert!(h.session.is_some(), "and opens a session on it");
+        assert_eq!(
+            (h.host_id)("0123456789abcdef0123456789abcdef"),
+            paradev::host_id("0123456789abcdef0123456789abcdef")
+        );
         assert_eq!(p.setup_script("ignored"), paradev::HOST_SCRIPT);
         assert_eq!(p.platforms(), &[Platform::MacOs]);
     }
@@ -1160,6 +1267,17 @@ mod tests {
             assert_eq!(a.probe_on_open().map(|o| o.probe), a.probe());
             assert!(matches!(a.open(), Open::SshHost(_) | Open::Host(_)));
         }
+    }
+
+    #[test]
+    fn t3_paseo_and_amp_run_the_agents_themselves_and_the_others_in_a_terminal() {
+        // Amp's terminal runs Amp, not a shell where the user starts Claude Code.
+        let terminal: Vec<Ade> = ALL
+            .iter()
+            .copied()
+            .filter(|a| a.agents_in_terminal())
+            .collect();
+        assert_eq!(terminal, [Ade::Cmux, Ade::Orca, Ade::Paradev, Ade::Herdr]);
     }
 
     #[test]

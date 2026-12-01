@@ -15,6 +15,7 @@ use crate::app::{AppState, Core, CreateArgs, StepsShown, parse_mcp_client, parse
 use crate::errors::ErrorView;
 use crate::login;
 use crate::old_app;
+use crate::repos::RepoView;
 use crate::updater::Updater;
 
 type Shared<'a> = State<'a, Arc<Core>>;
@@ -182,6 +183,61 @@ pub async fn agent_sign_in(core: Shared<'_>, id: String, agent: Agent) -> Res<()
 #[tauri::command]
 pub async fn agent_status(core: Shared<'_>, id: String, agent: Agent) -> Res<bool> {
     core.agent_status(&id, agent).await
+}
+
+/// Checks GitHub on the sandbox once, when it runs. The result goes in `state.github`.
+#[tauri::command]
+pub async fn github_status(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().github_status(&id).await
+}
+
+/// Signs GitHub's CLI in on the sandbox. Resolves when gh is signed in, or when Cancel ends it.
+#[tauri::command]
+pub async fn github_sign_in(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().github_sign_in(&id).await
+}
+
+#[tauri::command]
+pub fn github_cancel(core: Shared<'_>, id: String) {
+    core.github_cancel(&id);
+}
+
+/// Opens GitHub's page of the sign-in that waits on the sandbox again.
+#[tauri::command]
+pub fn github_open_page(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().github_open_page(&id)
+}
+
+/// Done on the block that says GitHub signed in on the sandbox.
+#[tauri::command]
+pub fn github_done(core: Shared<'_>, id: String) {
+    core.github_done(&id);
+}
+
+/// Later on the GitHub sign-in offer of the sandbox: it does not come back, also after a
+/// restart.
+#[tauri::command]
+pub async fn github_later(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().github_later(&id).await
+}
+
+/// The user's GitHub repos on the sandbox, for the repo picker: wakes it and asks gh there once.
+#[tauri::command]
+pub async fn github_repos(core: Shared<'_>, id: String) -> Res<Vec<RepoView>> {
+    core.inner().clone().github_repos(&id).await
+}
+
+/// Clones the GitHub repo on the sandbox with Paradev's CLI, or finds it there, and opens it in
+/// Paradev. Resolves when it is done or cancelled: the sandbox's repo step shows how it went.
+#[tauri::command]
+pub async fn open_repo(core: Shared<'_>, id: String, repo: String) -> Res<()> {
+    core.inner().clone().open_repo(&id, &repo).await
+}
+
+/// Cancel on the clone of a repo on the sandbox: kills Paradev's CLI.
+#[tauri::command]
+pub fn cancel_repo(core: Shared<'_>, id: String) {
+    core.cancel_repo(&id);
 }
 
 #[tauri::command]

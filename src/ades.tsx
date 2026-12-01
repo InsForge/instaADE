@@ -31,8 +31,14 @@ export const adeName = (state: AppState, id: AdeId) => state.ades.find((a) => a.
 /** The ADE's desktop app on this computer, if it runs here. */
 export const localAde = (state: AppState, id: AdeId) => state.ades.find((a) => a.id === id);
 
-/** The name of a mode, for the switcher. */
-export const modeName = (state: AppState, mode: Mode) => (mode === "instabox" ? "InstaBox" : adeName(state, mode));
+/** Plain InstaBox, as the switcher and the first-run picker name it. */
+export const NO_ADE = "No ADE";
+
+/** The line under No ADE in the switcher's menu and the picker. */
+export const NO_ADE_LINE = "Sandboxes only, with SSH";
+
+/** The name of a mode, for the switcher and the picker. */
+export const modeName = (state: AppState, mode: Mode) => (mode === "instabox" ? NO_ADE : adeName(state, mode));
 
 /** True when the ADE is set up on the sandbox (its mark lists it). */
 export const hasAde = (s: SandboxView, id: AdeId) => s.ades.includes(id);

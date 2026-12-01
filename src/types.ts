@@ -126,6 +126,63 @@ export interface NextStepView {
   address: string | null;
   /** What the ADE's app last said about the host while InstaADE follows the step (Orca). null: not followed. */
   seen: "notListed" | "listed" | "connected" | null;
+  /** Paradev's step once its host runs: addRepo once the sandbox's session opened, gitIdentity
+   * when the session needs git's name and email. null: the ADE's first step. */
+  kind: "addRepo" | "gitIdentity" | null;
+  /** addRepo: the repo the user chose in InstaADE and how its clone goes. null: none chosen
+   * yet, or the user cancelled. */
+  repo: RepoStepView | null;
+}
+
+/**
+ * The repo the user chose on Paradev's repo step (Rust: `app::RepoStepView`). cloning:
+ * Paradev's CLI finds, clones or imports it on the host. ready: Paradev opened it; the step
+ * stays until Done. failed: the user chooses again.
+ */
+export interface RepoStepView {
+  /** owner/name on GitHub. */
+  fullName: string;
+  status: "cloning" | "ready" | "failed";
+  /** failed: why. */
+  error: ErrorView | null;
+}
+
+/** A repo the user can open, as GitHub's CLI on the sandbox lists it (Rust: `repos::RepoView`). */
+export interface GitHubRepo {
+  /** owner/name. */
+  fullName: string;
+  private: boolean;
+  fork: boolean;
+  /** When GitHub last saw it change, such as 2026-11-30T22:47:30Z. */
+  updatedAt: string;
+}
+
+/**
+ * What the app knows of GitHub's CLI on a sandbox. missing: the sandbox has no GitHub CLI.
+ * starting: a sign-in started, and gh has not printed its code yet. stopping: the user
+ * cancelled it, and gh has not stopped yet. signing: it waits for the user on GitHub's page.
+ */
+export type GithubStatus = "missing" | "signedOut" | "starting" | "stopping" | "signing" | "signedIn";
+
+/**
+ * GitHub on one sandbox the list shows, as the app last checked it (when its details open, or
+ * after a connect or create) or while it signs in (Rust: `app::GithubView`). It never holds the
+ * token, which stays on the sandbox.
+ */
+export interface GithubView {
+  sandboxId: string;
+  status: GithubStatus;
+  /** signedIn: the account gh uses, when its config names one. */
+  login: string | null;
+  /** signing: the one-time code to enter on GitHub's page, and that page. */
+  code: string | null;
+  url: string | null;
+  /** signing: the app put the code on this computer's clipboard. */
+  copied: boolean;
+  /** signedIn just now, from the app: the git identity commits use. The block shows it until Done. */
+  commitsAs: { name: string; email: string } | null;
+  /** The user clicked Later: the block offers the sign-in on this sandbox no more. The details still do. */
+  later: boolean;
 }
 
 /** step: connecting | creating | waking | installing | pairing | done */
@@ -181,6 +238,8 @@ export interface AppState {
   t3Switch: T3SwitchView | null;
   /** The next steps that wait for the user, at most one for each sandbox and ADE. */
   nextSteps: NextStepView[];
+  /** GitHub on the sandboxes the list shows, for those the app checked or signs in. */
+  github: GithubView[];
   error: ErrorView | null;
   startAtLogin: boolean;
   update: UpdateView | null;

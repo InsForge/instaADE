@@ -8,11 +8,14 @@ pub mod commands;
 pub mod connected;
 pub mod errors;
 pub mod gate;
+pub mod github;
 pub mod login;
 pub mod mcp;
 pub mod old_app;
 pub mod process;
+pub mod repos;
 pub mod sandbox;
+pub mod settings;
 pub mod ssh;
 pub mod ssh_config;
 pub mod t3proxy;
@@ -29,6 +32,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::app::{AppState, Core, Opener, api_base};
 use crate::connected::FileConnectedStore;
 use crate::mcp::KeyringKeyStore;
+use crate::settings::FileSettings;
 use crate::ssh::KeyringSshStore;
 use crate::ssh_config::SyncedStore;
 use crate::updater::{PluginSource, Updater};
@@ -114,6 +118,14 @@ pub fn run() {
                 emit,
                 dirs::home_dir().unwrap_or_default(),
             ));
+            // Later on the GitHub sign-in of a sandbox lasts across restarts.
+            core.set_settings(Arc::new(FileSettings::new(
+                handle
+                    .path()
+                    .app_config_dir()
+                    .unwrap_or_default()
+                    .join("settings.json"),
+            )));
             let release = !cfg!(debug_assertions);
             // On macOS 13 and later, a LaunchAgent an older build wrote becomes the app's own
             // login item.
@@ -276,6 +288,15 @@ pub fn run() {
             commands::reinstall_t3,
             commands::agent_sign_in,
             commands::agent_status,
+            commands::github_status,
+            commands::github_sign_in,
+            commands::github_cancel,
+            commands::github_open_page,
+            commands::github_done,
+            commands::github_later,
+            commands::github_repos,
+            commands::open_repo,
+            commands::cancel_repo,
             commands::ssh_command,
             commands::open_ssh,
             commands::add_mcp,

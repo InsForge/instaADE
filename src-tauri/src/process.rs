@@ -57,15 +57,31 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 /// cannot block us: on timeout the child is killed. After exit we wait at most one
 /// second for the pipes to close, then keep what arrived.
 pub fn run_bounded(cmd: Command, timeout: Duration) -> Result<Captured, RunError> {
-    run(cmd, None, timeout)
+    // Only a stop flag ends a run without its output.
+    run(cmd, None, timeout, None).map(Option::unwrap_or_default)
 }
 
 /// `run_bounded` with `input` on the command's stdin.
 pub fn run_with_input(cmd: Command, input: &[u8], timeout: Duration) -> Result<Captured, RunError> {
-    run(cmd, Some(input), timeout)
+    run(cmd, Some(input), timeout, None).map(Option::unwrap_or_default)
 }
 
-fn run(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Result<Captured, RunError> {
+/// `run_bounded` that also kills the command once `stop` is set, such as when the user clicks
+/// Cancel. None: it was stopped.
+pub fn run_stoppable(
+    cmd: Command,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<Option<Captured>, RunError> {
+    run(cmd, None, timeout, Some(stop))
+}
+
+fn run(
+    mut cmd: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<Captured>, RunError> {
     let mut child = cmd
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -91,6 +107,11 @@ fn run(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Result<Capt
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
+            Ok(None) if stop.is_some_and(|s| s.load(Ordering::SeqCst)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
@@ -108,7 +129,7 @@ fn run(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Result<Capt
     }
     let o = out.lock().unwrap().clone();
     let e = err.lock().unwrap().clone();
-    Ok((status.code(), o, e))
+    Ok(Some((status.code(), o, e)))
 }
 
 #[cfg(all(test, unix))]
@@ -125,6 +146,37 @@ mod tests {
             Err(RunError::TimedOut)
         ));
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_stop_kills_the_command_at_once() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 10"]);
+        let start = Instant::now();
+        assert!(matches!(
+            run_stoppable(cmd, Duration::from_secs(30), &stop),
+            Ok(None)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        // Without a stop, it runs as `run_bounded` does.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo done"]);
+        let (code, out, _) = run_stoppable(cmd, Duration::from_secs(5), &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!((code, out), (Some(0), b"done\n".to_vec()));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 10"]);
+        assert!(matches!(
+            run_stoppable(cmd, Duration::from_millis(200), &AtomicBool::new(false)),
+            Err(RunError::TimedOut)
+        ));
     }
 
     #[test]

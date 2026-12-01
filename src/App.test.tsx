@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { T3_DOWNLOAD_URL } from "./api";
 import fixture from "./fixtures/state.json";
-import { modeKey } from "./mode";
+import { modeKey, tipKey } from "./mode";
 import type { AdeView, AppState, NextStepView, SandboxView, UpdateView } from "./types";
 
 const invoke = vi.fn();
@@ -41,6 +41,7 @@ const sample: AppState = {
   oldApp: null,
   t3Switch: null,
   nextSteps: [],
+  github: [],
   error: null,
   startAtLogin: false,
   update: null,
@@ -139,7 +140,8 @@ test("fixture and sample have the same nested keys", () => {
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },
-    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "", seen: null }],
+    nextSteps: [{ sandboxId: "", ade: "paseo", alias: "", address: "", seen: null, kind: null, repo: null }],
+    github: [{ sandboxId: "", status: "signedIn", login: "", code: null, url: null, copied: false, commitsAs: { name: "", email: "" }, later: false }],
     error: { kind: "other", message: "" },
     update: { current: "", enabled: true, step: "idle", version: null, percent: null, error: null },
   };
@@ -195,16 +197,6 @@ test("a pending power action cannot be submitted twice and reports errors", asyn
   expect((button as HTMLButtonElement).disabled).toBe(false);
 });
 
-test("signing in lands on the list, with the empty state and no ADE asked for", async () => {
-  const { state } = show({ ...noT3, signedIn: false });
-  await screen.findByRole("button", { name: "Sign in with GitHub" });
-  act(() => emit({ ...state, signedIn: true }));
-  expect(await screen.findByRole("heading", { name: "No sandboxes" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "New sandbox" })).toBeTruthy();
-  expect(screen.getByText("Open sandboxes in your ADE")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).toBeNull();
-});
-
 test("the workspace footer switches the organization and opens the dashboard and settings", async () => {
   show({ orgs: [...sample.orgs, { id: "org-team", name: "team", tier: "pro", personal: false }] }, [{}]);
   const workspace = await screen.findByRole("combobox", { name: "Workspace" });
@@ -239,8 +231,8 @@ test("details of a sandbox that disappears go back to the list", async () => {
   show({}, [{}]);
   await userEvent.click(await screen.findByText("dev-1"));
   act(() => emit({ ...sample, sandboxes: [] }));
-  expect(await screen.findByRole("heading", { name: "No sandboxes" })).toBeTruthy();
-  expect(screen.getByText("Create one and open it in T3 Code.")).toBeTruthy();
+  expect(await screen.findByRole("heading", { name: "Create your first sandbox" })).toBeTruthy();
+  expect(screen.getByText("It opens in T3 Code as soon as it is ready.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Back to sandboxes" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "New sandbox" }));
   expect(screen.getByLabelText("Name")).toBeTruthy();
@@ -300,6 +292,7 @@ test("the menu of a running, connected sandbox", async () => {
 });
 
 test("the menu of a paused sandbox without T3", async () => {
+  picked("t3");
   show({}, [{ state: "paused", connected: false, ades: [], t3Version: null }]);
   await screen.findByText("dev-1");
   await openMenu("dev-1");
@@ -486,6 +479,7 @@ test("connecting an existing sandbox starts at Waking, not Creating", async () =
 // ---- new sandbox ----
 
 test("free plan: size and auto sleep are disabled and fixed", async () => {
+  picked("t3");
   show({ tier: "free" });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   const size = within(screen.getByRole("group", { name: "Size" })).getByRole("button") as HTMLButtonElement;
@@ -501,6 +495,7 @@ test("free plan: size and auto sleep are disabled and fixed", async () => {
 const paidSleep = [300, 600, 900, 1200, 1500, 1800].map((s) => ({ seconds: s, label: `After ${s / 60} min` }));
 
 test("paid plan with always on: auto sleep defaults to 30 min, size to the first, Never reads plainly", async () => {
+  picked("t3");
   show({ tier: "pro", sleepChoices: [...paidSleep, { seconds: 0, label: "Never" }] });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   const sizes = within(screen.getByRole("group", { name: "Size" }));
@@ -523,6 +518,7 @@ test("paid plan with always on: auto sleep defaults to 30 min, size to the first
 });
 
 test("a picked size and auto sleep go into the create", async () => {
+  picked("t3");
   show({ tier: "pro", sleepChoices: paidSleep });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
@@ -533,12 +529,14 @@ test("a picked size and auto sleep go into the create", async () => {
 });
 
 test("without 30 min the default is the first choice that sleeps", async () => {
+  picked("t3");
   show({ tier: "pro", sleepChoices: [{ seconds: 0, label: "Never" }, ...paidSleep.slice(0, 2)] });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   expect((screen.getByLabelText("Auto sleep") as HTMLSelectElement).value).toBe("300");
 });
 
 test("My snapshot never creates a Standard sandbox and picks the first snapshot that arrives", async () => {
+  picked("t3");
   show({ tier: "pro" });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
@@ -556,6 +554,7 @@ test("My snapshot never creates a Standard sandbox and picks the first snapshot 
 });
 
 test("My snapshot is off without snapshots", async () => {
+  picked("t3");
   show({ tier: "pro", snapshots: [] });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   expect((screen.getByRole("button", { name: "My snapshot" }) as HTMLButtonElement).disabled).toBe(true);
@@ -624,6 +623,7 @@ test("cooldown shows the cooling down line", async () => {
 });
 
 test("free limit offers Connect on the sandbox without the ADE, not create", async () => {
+  picked("t3");
   show({ error: { kind: "freeLimit", message: "x" } }, [{ connected: false, ades: [] }]);
   expect(await screen.findByText("The free plan has one sandbox")).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: "Connect to T3 Code" }));
@@ -708,6 +708,7 @@ test("another setup error (a reinstall) gets no Retry of the progress sandbox", 
 // ---- details ----
 
 test("details of a sandbox without T3 offer Install T3 Code", async () => {
+  picked("t3");
   show({}, [{ connected: false, ades: [] }]);
   await userEvent.click(await screen.findByText("dev-1"));
   expect(screen.queryByRole("button", { name: "Open in T3 Code" })).toBeNull();
@@ -802,6 +803,7 @@ test("details: a failed resize goes back to the current size", async () => {
 });
 
 test("progress buttons never submit the New sandbox form", async () => {
+  picked("t3");
   show({ progress: { kind: "create", step: "creating", machineId: null, ade: "t3", error: { kind: "api", message: "boom" } } });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   await userEvent.type(screen.getByLabelText("Name"), "typed");
@@ -844,11 +846,14 @@ test("details check agent status once for a running sandbox, never for a paused 
   show({}, [{}, { id: "b", name: "web", state: "paused" }]);
   await userEvent.click(await screen.findByText("dev-1"));
   await waitFor(() => expect(calls("agent_status").length).toBe(2));
-  expect(screen.queryByText("GitHub")).toBeNull();
+  // GitHub is checked the same way. Until a check says signed out, nothing is offered.
+  expect(calls("github_status")).toEqual([["github_status", { id: "a" }]]);
+  expect(screen.queryByRole("region", { name: "Sign in to GitHub on dev-1" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
   await userEvent.click(screen.getByText("web"));
   expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
   expect(calls("agent_status").length).toBe(2);
+  expect(calls("github_status").length).toBe(1);
 });
 
 test("details: Pause, Pair again and a confirmed delete", async () => {
@@ -1108,15 +1113,18 @@ test("T3 mode without T3 Code on this Mac shows the card above the list", async 
 
 // ---- the ADE switcher ----
 
-test("the switcher lists Instabox, the ADEs on this Mac and the ones coming soon", async () => {
+test("the switcher names the ADE and lists No ADE, the ADEs on this Mac and the ones coming soon", async () => {
   show({ ades: [t3Ade, cmuxAde, orcaAde] }, [{}, { id: "b", name: "web", ades: ["t3", "cmux"] }]);
   await screen.findByText("dev-1");
   expect(switcher().getAttribute("aria-label")).toBe("ADE: T3 Code. Switch ADE");
+  // The button names the ADE next to its logo, so it reads as a control.
+  expect(switcher().textContent).toBe("T3 Code");
+  expect(switcher().querySelector('.ade-logo[data-ade="t3"]')).toBeTruthy();
   await userEvent.click(switcher());
   const menu = within(screen.getByRole("menu", { name: "Open sandboxes in" }));
   const items = menu.getAllByRole("menuitemradio");
   expect(items.map((b) => b.textContent)).toEqual([
-    "InstaBox" + "Sandboxes only, no ADE",
+    "No ADE" + "Sandboxes only, with SSH",
     "T3 Code" + "0.1.10 on this Mac · on 2 sandboxes",
     "cmux" + "0.64.25 on this Mac · on 1 sandbox",
     "Orca" + "1.4.269 on this Mac",
@@ -1143,7 +1151,7 @@ test("the switcher on Windows has no cmux", async () => {
     cleanup();
     picked("cmux");
     show({ ades: [t3Ade] }, [{}]);
-    expect((await screen.findByRole("button", { name: /Switch ADE/ })).getAttribute("aria-label")).toBe("ADE: InstaBox. Switch ADE");
+    expect((await screen.findByRole("button", { name: /Switch ADE/ })).getAttribute("aria-label")).toBe("ADE: No ADE. Switch ADE");
   } finally {
     ua.mockRestore();
   }
@@ -1168,11 +1176,13 @@ test("picking an ADE switches the background and the row actions, and is remembe
   expect(within(rowOf("web")).getByRole("img", { name: "cmux" })).toBeTruthy();
   expect(within(rowOf("web")).queryByRole("button", { name: "Connect" })).toBeNull();
 
-  // Plain Instabox has T3's plain black background.
+  // Plain Instabox has T3's plain black background, and the button says No ADE, as the menu does.
   await userEvent.click(switcher());
-  await userEvent.click(screen.getByRole("menuitemradio", { name: /InstaBox/ }));
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /No ADE/ }));
   expect(popover().dataset.mode).toBe("instabox");
   expect(theme()).toBe("t3");
+  expect(switcher().textContent).toBe("No ADE");
+  expect(switcher().querySelector(".ade-badge")).toBeTruthy();
   expect(localStorage.getItem(modeKey("alex"))).toBe("instabox");
 });
 
@@ -1275,6 +1285,8 @@ const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "parade
   alias: ade === "paradev" ? null : `instabox-${name}`,
   address: ade === "paseo" ? `ssh://instabox-${name}` : null,
   seen: null,
+  kind: null,
+  repo: null,
 });
 /** Answers a command the way the back end does when it leaves next steps: in the state. */
 const leaves =
@@ -1377,7 +1389,7 @@ test("an Orca pick holds on Windows too, where the back end lists Orca", async (
     cleanup();
     picked("orca");
     show({ ades: [t3Ade] }, [{}]);
-    expect((await screen.findByRole("button", { name: /Switch ADE/ })).getAttribute("aria-label")).toBe("ADE: InstaBox. Switch ADE");
+    expect((await screen.findByRole("button", { name: /Switch ADE/ })).getAttribute("aria-label")).toBe("ADE: No ADE. Switch ADE");
   } finally {
     ua.mockRestore();
   }
@@ -1391,7 +1403,7 @@ test("Paradev on a Mac: one entry in the switcher, with no Superset and nothing 
   await userEvent.click(switcher());
   const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
   expect(items.map((b) => b.textContent)).toEqual([
-    "InstaBox" + "Sandboxes only, no ADE",
+    "No ADE" + "Sandboxes only, with SSH",
     "T3 Code" + "0.1.10 on this Mac · on 1 sandbox",
     "cmux" + "0.64.25 on this Mac",
     "Orca" + "1.4.269 on this Mac",
@@ -1480,7 +1492,7 @@ test("a new sandbox in Paradev mode says Paradev finishes the setup", async () =
   picked("paradev");
   show({ ades: [t3Ade, paradevAde], tier: "pro" }, [{}], { create_sandbox: createsDev2("paradev") });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
-  expect(screen.getByText("Copies the SSH address of the new sandbox and opens Paradev, where you set it up as a host.")).toBeTruthy();
+  expect(screen.getByText("Sets the new sandbox up as a host with Paradev's CLI, then opens a session on it. Without a signed-in CLI, you set it up in Paradev.")).toBeTruthy();
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "paradev" }));
@@ -1506,7 +1518,7 @@ test("Windows has no Paradev: not in the switcher, a Paradev pick falls back, de
     // A Paradev pick saved on a Mac falls back to plain Instabox here.
     picked("paradev");
     show({ ades: [t3Ade] }, [{ ades: ["t3", "paradev"] }]);
-    expect((await screen.findByRole("button", { name: /Switch ADE/ })).getAttribute("aria-label")).toBe("ADE: InstaBox. Switch ADE");
+    expect((await screen.findByRole("button", { name: /Switch ADE/ })).getAttribute("aria-label")).toBe("ADE: No ADE. Switch ADE");
     await userEvent.click(screen.getByText("dev-1"));
     const section = screen.getByRole("region", { name: "Connected ADE" });
     const paradev = within(within(section).getByText("Paradev").closest(".connected-ade-row") as HTMLElement);
@@ -1533,7 +1545,7 @@ test("Paseo in the switcher: its own entry, look and saved pick", async () => {
   await userEvent.click(switcher());
   const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
   expect(items.map((b) => b.textContent)).toEqual([
-    "InstaBox" + "Sandboxes only, no ADE",
+    "No ADE" + "Sandboxes only, with SSH",
     "T3 Code" + "0.1.10 on this Mac · on 1 sandbox",
     "cmux" + "0.64.25 on this Mac",
     "Orca" + "1.4.269 on this Mac",
@@ -1609,7 +1621,7 @@ test("a Paseo pick holds on Windows too, where the back end lists Paseo", async 
     cleanup();
     picked("paseo");
     show({ ades: [t3Ade, orcaAde] }, [{}]);
-    expect((await screen.findByRole("button", { name: /Switch ADE/ })).getAttribute("aria-label")).toBe("ADE: InstaBox. Switch ADE");
+    expect((await screen.findByRole("button", { name: /Switch ADE/ })).getAttribute("aria-label")).toBe("ADE: No ADE. Switch ADE");
   } finally {
     ua.mockRestore();
   }
@@ -1631,7 +1643,7 @@ test("Herdr in the switcher says what it needs on this Mac, and takes Herdr's lo
   await userEvent.click(switcher());
   const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
   expect(items.map((b) => b.textContent)).toEqual([
-    "InstaBox" + "Sandboxes only, no ADE",
+    "No ADE" + "Sandboxes only, with SSH",
     "T3 Code" + "0.1.10 on this Mac · on 1 sandbox",
     "cmux" + "0.64.25 on this Mac",
     "Orca" + "1.4.269 on this Mac",
@@ -1733,7 +1745,7 @@ test("Amp in the switcher says what it needs on this Mac, and takes Amp's look",
   await userEvent.click(switcher());
   const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
   expect(items.map((b) => b.textContent)).toEqual([
-    "InstaBox" + "Sandboxes only, no ADE",
+    "No ADE" + "Sandboxes only, with SSH",
     "T3 Code" + "0.1.10 on this Mac · on 1 sandbox",
     "Herdr" + "OpenSSH 10.3p1 on this Mac",
     "Amp" + "OpenSSH 10.3p1 on this Mac · on 1 sandbox",
@@ -1818,66 +1830,303 @@ test("Amp on a PC without OpenSSH asks for the OpenSSH client, not for Amp", asy
 
 // ---- first run and the default mode ----
 
-test("first run after sign-in lands in plain Instabox with a Connect an ADE card", async () => {
-  show({ ...noT3, ades: [{ ...t3Ade, version: null }, cmuxAde] }, [{ ades: [] }]);
-  expect(await screen.findByText("Open sandboxes in your ADE")).toBeTruthy();
-  expect(switcher().getAttribute("aria-label")).toBe("ADE: InstaBox. Switch ADE");
-  expect(screen.getByText(/^cmux is on this Mac\. Pick one/)).toBeTruthy();
-  // Nothing is forced: the list works, with no ADE actions.
-  expect(screen.getByText("dev-1")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /^Install/ })).toBeNull();
+/** The first-run picker, or nothing. */
+const picker = () => screen.queryByRole("radiogroup", { name: "Where do you code?" });
+const radios = () => within(picker()!).getAllByRole("radio");
+const checkedRadio = () => within(picker()!).getByRole("radio", { checked: true });
+const tip = () => screen.queryByRole("note", { name: "Tip" });
+/** No T3 Code, cmux, Paradev or Paseo here: Orca only. */
+const orcaOnly: Partial<AppState> = {
+  t3: null,
+  ades: [{ ...t3Ade, version: null }, { ...cmuxAde, version: null }, orcaAde, { ...paradevAde, version: null }, { ...paseoAde, version: null }],
+};
 
-  // Connect an ADE opens the switcher.
-  await userEvent.click(screen.getByRole("button", { name: "Connect an ADE" }));
-  expect(screen.getByRole("menu", { name: "Open sandboxes in" })).toBeTruthy();
-  await userEvent.keyboard("{Escape}");
-
-  // Not now keeps plain Instabox and does not ask again.
-  await userEvent.click(screen.getByRole("button", { name: "Not now" }));
-  expect(screen.queryByText("Open sandboxes in your ADE")).toBeNull();
-  expect(localStorage.getItem(modeKey("alex"))).toBe("instabox");
+test("a saved pick wins: the app goes straight to it, with no picker", async () => {
+  picked("cmux");
+  show(mac, [{ ades: [] }]);
+  await screen.findByText("dev-1");
+  expect(picker()).toBeNull();
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: cmux. Switch ADE");
+  // A pick of No ADE holds too, also over a sandbox with T3.
   cleanup();
-  show({ ...noT3, ades: [{ ...t3Ade, version: null }, cmuxAde] }, [{ ades: [] }]);
-  await screen.findByText("dev-1");
-  expect(screen.queryByText("Open sandboxes in your ADE")).toBeNull();
-});
-
-test("a new user with no sandboxes and no ADE sees the empty list and the card", async () => {
-  show(noT3);
-  expect(await screen.findByRole("heading", { name: "No sandboxes" })).toBeTruthy();
-  expect(screen.getByText("Create one to get started.")).toBeTruthy();
-  expect(screen.getByText("Open sandboxes in your ADE")).toBeTruthy();
-  expect(screen.queryByText("T3 Code is not on this Mac")).toBeNull();
-});
-
-test("the default mode keeps v0.1.x users in T3 Code until they pick", async () => {
-  const modeShown = async () => {
-    const b = await screen.findByRole("button", { name: /Switch ADE/ });
-    const m = popover().dataset.mode;
-    cleanup();
-    return [b.getAttribute("aria-label"), m];
-  };
-  // T3 Code on this Mac, no sandbox with T3.
-  show({}, [{ ades: [] }]);
-  expect(await modeShown()).toEqual(["ADE: T3 Code. Switch ADE", "t3"]);
-  // No T3 Code here, but a sandbox has T3.
-  show(noT3, [{}]);
-  expect(await modeShown()).toEqual(["ADE: T3 Code. Switch ADE", "t3"]);
-  // Neither: plain Instabox.
-  show(noT3, [{ ades: [] }, { id: "b", name: "web", ades: ["cmux"] }]);
-  expect(await modeShown()).toEqual(["ADE: InstaBox. Switch ADE", "instabox"]);
-  // A pick wins over the default, and it is per user.
   picked("instabox");
-  show({}, [{}]);
-  expect(await modeShown()).toEqual(["ADE: InstaBox. Switch ADE", "instabox"]);
-  show({ login: "sam" }, [{}]);
-  expect(await modeShown()).toEqual(["ADE: T3 Code. Switch ADE", "t3"]);
+  show(mac, [{}]);
+  await screen.findByText("dev-1");
+  expect(picker()).toBeNull();
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: No ADE. Switch ADE");
 });
 
-test("T3 mode keeps the first-run card away and T3's own wording", async () => {
+test("a v0.1.x user, with T3 on a sandbox and no pick, counts as having picked T3 Code", async () => {
+  // Also without T3 Code on this computer.
+  const { state } = show(noT3, [{ ades: [] }, { id: "b", name: "web", ades: ["t3"] }]);
+  await screen.findByText("dev-1");
+  expect(picker()).toBeNull();
+  expect(popover().dataset.mode).toBe("t3");
+  // Saved, so it holds once those sandboxes are gone. The save runs in an effect after the render.
+  await waitFor(() => expect(localStorage.getItem(modeKey("alex"))).toBe("t3"));
+  act(() => emit({ ...state, sandboxes: [] }));
+  expect(await screen.findByRole("heading", { name: "Create your first sandbox" })).toBeTruthy();
+  expect(picker()).toBeNull();
+  expect(popover().dataset.mode).toBe("t3");
+  // The pick is per user: another login on this computer is asked.
+  cleanup();
+  show({ login: "sam" }, [{ ades: [] }]);
+  expect(await screen.findByRole("radiogroup", { name: "Where do you code?" })).toBeTruthy();
+});
+
+test("anyone else is asked once, with No ADE picked: T3 Code on this computer is no pick", async () => {
+  show(mac, [{ ades: [] }, { id: "b", name: "web", ades: ["cmux"] }]);
+  expect(await screen.findByRole("radiogroup", { name: "Where do you code?" })).toBeTruthy();
+  expect(screen.getByText("Your sandboxes open in this app. You can change it anytime from the top bar.")).toBeTruthy();
+  expect(checkedRadio().textContent).toBe("No ADE" + "Sandboxes only, with SSH");
+  expect(popover().dataset.mode).toBe("instabox");
+  // The picker is the whole screen: no list and no switcher until the pick is saved.
+  expect(screen.queryByText("dev-1")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Switch ADE/ })).toBeNull();
+  expect(localStorage.getItem(modeKey("alex"))).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+  expect(localStorage.getItem(modeKey("alex"))).toBe("instabox");
+  expect(picker()).toBeNull();
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: No ADE. Switch ADE");
+  expect(screen.getByText("dev-1")).toBeTruthy();
+  // Once is enough: the next start goes straight to the list.
+  cleanup();
+  show(mac, [{ ades: [] }]);
+  await screen.findByText("dev-1");
+  expect(picker()).toBeNull();
+});
+
+test("a saved pick of an ADE whose app is gone stays, with its download; one this computer does not list falls back to No ADE", async () => {
+  // Orca was removed from this Mac: the back end still lists it, with no version.
+  picked("orca");
+  show({ ades: [t3Ade, { ...orcaAde, version: null }] }, [{}]);
+  expect(await screen.findByText("Orca is not on this Mac")).toBeTruthy();
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: Orca. Switch ADE");
+  expect(screen.getByRole("button", { name: "Download Orca" })).toBeTruthy();
+  // cmux on a computer whose back end lists no cmux (Windows): No ADE, and no picker.
+  cleanup();
+  picked("cmux");
+  show({ ades: [t3Ade] }, [{}]);
+  await screen.findByText("dev-1");
+  expect(picker()).toBeNull();
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: No ADE. Switch ADE");
+  expect(localStorage.getItem(modeKey("alex"))).toBe("cmux");
+});
+
+test("before the account is known, neither the picker nor the empty state shows", async () => {
+  const { state } = show({ login: null });
+  await screen.findByRole("button", { name: /Switch ADE/ });
+  expect(picker()).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Create your first sandbox" })).toBeNull();
+  expect(tip()).toBeNull();
+  act(() => emit({ ...state, login: "alex" }));
+  expect(await screen.findByRole("radiogroup", { name: "Where do you code?" })).toBeTruthy();
+});
+
+test("signing in asks where you code, and Continue lands on the empty list with the tip", async () => {
+  const { state } = show({ ...noT3, signedIn: false });
+  await screen.findByRole("button", { name: "Sign in with GitHub" });
+  expect(picker()).toBeNull();
+  act(() => emit({ ...state, signedIn: true }));
+  expect(await screen.findByRole("radiogroup", { name: "Where do you code?" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+  expect(await screen.findByRole("heading", { name: "Create your first sandbox" })).toBeTruthy();
+  expect(tip()?.textContent).toBe("Switch ADE, or use No ADE" + "Got it");
+});
+
+test("the picker lists the ADEs here, then the ones to get, then No ADE, like the switcher's menu", async () => {
+  show(orcaOnly);
+  await screen.findByRole("radiogroup", { name: "Where do you code?" });
+  expect(radios().map((r) => r.textContent)).toEqual([
+    "Orca" + "On this Mac",
+    "T3 Code" + "Download it first",
+    "cmux" + "Download it first",
+    "Paradev" + "Download it first",
+    "Paseo" + "Download it first",
+    "No ADE" + "Sandboxes only, with SSH",
+  ]);
+  expect(radios().map((r) => r.getAttribute("aria-checked"))).toEqual(["false", "false", "false", "false", "false", "true"]);
+  const labels = [...picker()!.querySelectorAll(".ade-menu-label")].map((l) => l.textContent);
+  expect(labels).toEqual(["On this Mac", "Not on this Mac"]);
+  expect(within(picker()!).getAllByRole("separator")).toHaveLength(2);
+  // Each ADE that is not here has Get it; the others do not.
+  expect(within(picker()!).getAllByRole("button", { name: /^Get it/ }).map((b) => b.getAttribute("aria-label"))).toEqual([
+    "Get it: download T3 Code",
+    "Get it: download cmux",
+    "Get it: download Paradev",
+    "Get it: download Paseo",
+  ]);
+  // The pick names the button, with its check on the row.
+  await userEvent.click(screen.getByRole("radio", { name: /^Orca/ }));
+  expect(checkedRadio().textContent).toBe("Orca" + "On this Mac");
+  expect(checkedRadio().querySelector("svg")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Continue with Orca" })).toBeTruthy();
+  await userEvent.click(screen.getByRole("radio", { name: /^No ADE/ }));
+  expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
+});
+
+test("the picker: Continue saves the pick and opens the list in that ADE", async () => {
+  show(orcaOnly);
+  await userEvent.click(await screen.findByRole("radio", { name: /^Orca/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Continue with Orca" }));
+  expect(localStorage.getItem(modeKey("alex"))).toBe("orca");
+  expect(picker()).toBeNull();
+  expect(popover().dataset.mode).toBe("orca");
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: Orca. Switch ADE");
+  expect(screen.getByText("It opens in Orca as soon as it is ready.")).toBeTruthy();
+});
+
+test("the picker: Get it opens the download and does not pick the ADE", async () => {
+  show(orcaOnly);
+  await userEvent.click(await screen.findByRole("button", { name: "Get it: download Paseo" }));
+  expect(invoke).toHaveBeenCalledWith("open_url", { url: paseoAde.downloadUrl });
+  expect(checkedRadio().textContent).toBe("No ADE" + "Sandboxes only, with SSH");
+  expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
+  expect(localStorage.getItem(modeKey("alex"))).toBeNull();
+});
+
+test("the picker: an ADE that is not here can be picked, and the list then offers its download", async () => {
+  show(orcaOnly);
+  await userEvent.click(await screen.findByRole("radio", { name: /^Paseo/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Continue with Paseo" }));
+  expect(localStorage.getItem(modeKey("alex"))).toBe("paseo");
+  expect(screen.getByText("Paseo is not on this Mac")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Download Paseo" }));
+  expect(invoke).toHaveBeenCalledWith("open_url", { url: paseoAde.downloadUrl });
+});
+
+test("the picker is a radio group for the keyboard: one tab stop, arrows move the pick", async () => {
+  show({ ades: [t3Ade, orcaAde, { ...cmuxAde, version: null }] });
+  await screen.findByRole("radiogroup", { name: "Where do you code?" });
+  // Only the picked radio is a tab stop. Get it, next to cmux, comes before No ADE.
+  expect(radios().map((r) => r.tabIndex)).toEqual([-1, -1, -1, 0]);
+  await userEvent.tab();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Get it: download cmux" }));
+  await userEvent.tab();
+  expect(document.activeElement).toBe(checkedRadio());
+  await userEvent.keyboard("{ArrowDown}");
+  expect(checkedRadio().textContent).toBe("T3 Code" + "On this Mac");
+  expect(document.activeElement).toBe(checkedRadio());
+  await userEvent.keyboard("{ArrowDown}");
+  expect(checkedRadio().textContent).toBe("Orca" + "On this Mac");
+  await userEvent.keyboard("{ArrowUp}{ArrowUp}");
+  expect(checkedRadio().textContent).toBe("No ADE" + "Sandboxes only, with SSH");
+  await userEvent.keyboard("{Home}");
+  expect(checkedRadio().textContent).toBe("T3 Code" + "On this Mac");
+  await userEvent.keyboard("{End}");
+  expect(checkedRadio().textContent).toBe("No ADE" + "Sandboxes only, with SSH");
+  await userEvent.keyboard("{ArrowUp}");
+  expect(checkedRadio().textContent).toBe("cmux" + "Download it first");
+  expect(radios().map((r) => r.tabIndex)).toEqual([-1, -1, 0, -1]);
+  // Tab leaves the group for Get it, then Continue.
+  await userEvent.tab();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Get it: download cmux" }));
+  await userEvent.tab();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Continue with cmux" }));
+  await userEvent.keyboard("{Enter}");
+  expect(localStorage.getItem(modeKey("alex"))).toBe("cmux");
+});
+
+test("on Windows the picker says this PC", async () => {
+  const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue(windowsAgent);
+  try {
+    show({ ades: [t3Ade, { ...orcaAde, version: null }] });
+    await screen.findByRole("radiogroup", { name: "Where do you code?" });
+    const labels = [...picker()!.querySelectorAll(".ade-menu-label")].map((l) => l.textContent);
+    expect(labels).toEqual(["On this PC", "Not on this PC"]);
+    expect(radios()[0].textContent).toBe("T3 Code" + "On this PC");
+    expect(document.body.textContent).not.toMatch(/this Mac/);
+  } finally {
+    ua.mockRestore();
+  }
+});
+
+test("the tip shows once next to the switcher, and Got it ends it for good", async () => {
   show({}, [{}]);
   await screen.findByText("dev-1");
-  expect(screen.queryByText("Open sandboxes in your ADE")).toBeNull();
+  expect(tip()?.textContent).toBe("Switch ADE, or use No ADE" + "Got it");
+  // Beside the switcher in the bar, never under it, where New sandbox is. Its text does not
+  // drag the window.
+  expect(tip()?.parentElement).toBe(switcher().parentElement);
+  expect(tip()?.closest("header")?.getAttribute("data-tauri-drag-region")).toBe("deep");
+  expect(tip()?.getAttribute("data-tauri-drag-region")).toBe("false");
+  expect(tip()?.closest(".list-head")).toBeNull();
+  await userEvent.click(within(tip()!).getByRole("button", { name: "Got it" }));
+  expect(tip()).toBeNull();
+  expect(localStorage.getItem(tipKey("alex"))).toBe("seen");
+  cleanup();
+  show({}, [{}]);
+  await screen.findByText("dev-1");
+  expect(tip()).toBeNull();
+  // It is per user: another login on this computer sees it once too.
+  cleanup();
+  show({ login: "sam" }, [{}]);
+  await screen.findByText("dev-1");
+  expect(tip()).toBeTruthy();
+});
+
+test("opening the switcher ends the tip for good, and the menu shows without it", async () => {
+  show({}, [{}]);
+  await screen.findByText("dev-1");
+  expect(tip()).toBeTruthy();
+  await userEvent.click(switcher());
+  expect(screen.getByRole("menu", { name: "Open sandboxes in" })).toBeTruthy();
+  expect(tip()).toBeNull();
+  expect(localStorage.getItem(tipKey("alex"))).toBe("seen");
+  await userEvent.keyboard("{Escape}");
+  expect(tip()).toBeNull();
+});
+
+test("the tip shows on the list only: not on other screens or the picker", async () => {
+  show(mac, [{ ades: [] }]);
+  await screen.findByRole("radiogroup", { name: "Where do you code?" });
+  expect(tip()).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+  expect(tip()).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+  expect(tip()).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  expect(tip()).toBeTruthy();
+});
+
+test("the empty list in an ADE: its logo, where the sandbox opens, and the steps to a first prompt", async () => {
+  picked("orca");
+  show({ ades: [t3Ade, orcaAde] });
+  const heading = await screen.findByRole("heading", { name: "Create your first sandbox" });
+  const empty = heading.closest(".empty") as HTMLElement;
+  expect(empty.querySelector('.ade-logo[data-ade="orca"]')).toBeTruthy();
+  expect(within(empty).getByText("It opens in Orca as soon as it is ready.")).toBeTruthy();
+  expect(within(empty).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+    "Create a sandbox",
+    "Connect it in Orca",
+    "Sign in Claude Code or Codex",
+    "Send your first prompt",
+  ]);
+  await userEvent.click(within(empty).getByRole("button", { name: "New sandbox" }));
+  expect(screen.getByLabelText("Name")).toBeTruthy();
+});
+
+test("the empty list in No ADE: no logo or ADE line, and steps over SSH", async () => {
+  picked("instabox");
+  show(mac);
+  const heading = await screen.findByRole("heading", { name: "Create your first sandbox" });
+  const empty = heading.closest(".empty") as HTMLElement;
+  expect(empty.querySelector(".ade-logo, .ade-badge")).toBeNull();
+  expect(within(empty).queryByText(/It opens in/)).toBeNull();
+  expect(within(empty).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+    "Create a sandbox",
+    "Open it in Terminal or over SSH",
+    "Sign in Claude Code or Codex",
+    "Send your first prompt",
+  ]);
+  expect(within(empty).getByRole("button", { name: "New sandbox" })).toBeTruthy();
+});
+
+test("a v0.1.x user lands in T3 mode with T3's own actions", async () => {
+  show({}, [{}]);
+  await screen.findByText("dev-1");
+  expect(picker()).toBeNull();
   await userEvent.click(screen.getByText("dev-1"));
   for (const name of ["Open in T3 Code", "Pair again", "Reinstall T3"]) expect(screen.getByRole("button", { name })).toBeTruthy();
 });
