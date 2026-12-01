@@ -2529,6 +2529,13 @@ impl Core {
         {
             return self.settle_in(account, Err(e));
         }
+        let in_app = match a.ade {
+            Some(ade) => match self.terminal_app_first(ade).await {
+                Ok(v) => v,
+                Err(e) => return self.settle_in(account, Err(e)),
+            },
+            None => false,
+        };
         let req = NewSandbox {
             name: a.name,
             source: a.snapshot_id.map_or(Source::Standard, Source::Snapshot),
@@ -2547,7 +2554,7 @@ impl Core {
         let r =
             connect::create_and_connect(&client, ade, &req, &version, self.progress_cb(account))
                 .await;
-        self.finish_connect(ade, r, &version, account).await
+        self.finish_connect(ade, r, &version, account, in_app).await
     }
 
     /// Connects an existing sandbox: wakes it and sets the ADE up. A pairing ADE (T3) is
@@ -2574,6 +2581,10 @@ impl Core {
         if let Err(e) = self.check_app_first(ade).await {
             return self.settle_in(account, Err(e));
         }
+        let in_app = match self.terminal_app_first(ade).await {
+            Ok(v) => v,
+            Err(e) => return self.settle_in(account, Err(e)),
+        };
         self.begin_progress(
             "connect",
             "connecting",
@@ -2583,7 +2594,7 @@ impl Core {
         );
         let r =
             connect::connect_existing(&client, ade, id, &version, self.progress_cb(account)).await;
-        self.finish_connect(ade, r, &version, account).await
+        self.finish_connect(ade, r, &version, account, in_app).await
     }
 
     /// Open in the ADE's app (`open_in_ade_now`), from the popover or the tray menu. The ADE's
@@ -2652,7 +2663,7 @@ impl Core {
         };
         let r = async {
             if let Open::Terminal(_) = ade.open() {
-                return self.open_terminal(ade, id, account, false).await;
+                return self.open_terminal(ade, id, account).await;
             }
             if let Open::Host(_) = ade.open() {
                 // The app is checked before the sandbox wakes, and again right before it gets
@@ -3016,6 +3027,24 @@ impl Core {
         self.checked_app(ade).await.map(drop)
     }
 
+    /// For a terminal ADE with its own app (Herdr Desktop), decides where a flow that may open
+    /// it ends (Open, Install, Reconnect, a new sandbox), before the flow touches the sandbox,
+    /// and records what it found, as the UI shows it. Ok(true): the app is here and passes its
+    /// check, so the flow ends in it (`open_terminal_app`, which checks it again before the
+    /// token and after its CLI). Ok(false): it is not here, so the flow ends in the terminal,
+    /// also when the app turns up meanwhile. Err: it is here and fails its check, so nothing
+    /// wakes, is created, set up or marked. Ok(false) for every other ADE.
+    async fn terminal_app_first(&self, ade: Ade) -> Res<bool> {
+        if ade.terminal_app().is_none() {
+            return Ok(false);
+        }
+        match self.seen_terminal_app(ade).await {
+            None => Ok(false),
+            Some(f) if f.view.verified => Ok(true),
+            Some(_) => Err(app_not_verified(ade)),
+        }
+    }
+
     /// Opens a host ADE (Paradev) for running sandbox `id`, only in the ADE's own app, checked
     /// again right before. With the sandbox's `host` (its host runs), it opens the sandbox in
     /// the app (`open_running_host`). Without one, the app's CLI adds the host when it can
@@ -3345,23 +3374,16 @@ impl Core {
         })
     }
 
-    /// Opens a terminal ADE (Herdr) on sandbox `id`: in its own app when that is on this
+    /// Open in a terminal ADE (Herdr) on sandbox `id`: in its own app when that is on this
     /// computer (`open_terminal_app`), else in the user's terminal (`open_terminal_login`). An
-    /// app with the ADE's identifier that fails its check opens nothing, and the error says so:
-    /// Open never falls back to the terminal by itself, which stays one click away
-    /// (`open_ade_in_terminal`). `connect`: as for `open_link`.
-    async fn open_terminal(
-        self: &Arc<Self>,
-        ade: Ade,
-        id: &str,
-        account: u64,
-        connect: bool,
-    ) -> Res<()> {
-        let found = self.seen_terminal_app(ade).await;
-        match found {
-            None => self.open_terminal_login(ade, id, account).await,
-            Some(f) if f.view.verified => self.open_terminal_app(ade, id, account, connect).await,
-            Some(_) => Err(app_not_verified(ade)),
+    /// app with the ADE's identifier that fails its check opens nothing and wakes nothing, and
+    /// the error says so (`terminal_app_first`): Open never falls back to the terminal by
+    /// itself, which stays one click away (`open_ade_in_terminal`).
+    async fn open_terminal(self: &Arc<Self>, ade: Ade, id: &str, account: u64) -> Res<()> {
+        if self.terminal_app_first(ade).await? {
+            self.open_terminal_app(ade, id, account, false).await
+        } else {
+            self.open_terminal_login(ade, id, account).await
         }
     }
 
@@ -4069,12 +4091,15 @@ impl Core {
     /// Shows the result of a create or connect that began under `account`, and opens the
     /// ADE: the pairing link, a link ADE's link, or a host ADE's link or host setup. Every
     /// write checks the account as part of the write, so a change at any point drops the rest.
+    /// `in_app`: a terminal ADE opens in its own app, as `terminal_app_first` decided before the
+    /// flow touched the sandbox; else in the terminal.
     async fn finish_connect(
         self: &Arc<Self>,
         ade: Ade,
         r: Result<Connected, SandboxError>,
         version: &str,
         account: u64,
+        in_app: bool,
     ) -> Res<()> {
         if self.account() != account {
             // Signed out or switched account while this ran: drop the result.
@@ -4114,8 +4139,12 @@ impl Core {
                         self.open_host(ade, &c.machine_id, host, account, true)
                             .await
                     }
+                    _ if matches!(ade.open(), Open::Terminal(_)) && in_app => {
+                        self.open_terminal_app(ade, &c.machine_id, account, true)
+                            .await
+                    }
                     _ if matches!(ade.open(), Open::Terminal(_)) => {
-                        self.open_terminal(ade, &c.machine_id, account, true).await
+                        self.open_terminal_login(ade, &c.machine_id, account).await
                     }
                     Some(link) => {
                         match self.t3_proxy_for(ade, &c.machine_id, Some(version)).await {
@@ -5537,7 +5566,7 @@ mod tests {
             host_id: None,
             ..connected_result("t", "0.1.9")
         };
-        core.finish_connect(Ade::T3, Ok(c), "0.1.11", core.account())
+        core.finish_connect(Ade::T3, Ok(c), "0.1.11", core.account(), false)
             .await
             .unwrap();
         let v = &core.state().sandboxes[0];
@@ -5562,6 +5591,7 @@ mod tests {
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             core.account(),
+            false,
         )
         .await
         .unwrap();
@@ -5589,6 +5619,7 @@ mod tests {
             Ok(connected_result("t", "0.1.12")),
             "0.1.11",
             core.account(),
+            false,
         )
         .await
         .unwrap();
@@ -6709,6 +6740,7 @@ mod tests {
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             core.account(),
+            false,
         )
         .await
         .unwrap();
@@ -6811,6 +6843,7 @@ mod tests {
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             started,
+            false,
         )
         .await
         .unwrap();
@@ -10668,6 +10701,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn install_reconnect_and_create_with_a_failing_herdr_desktop_touch_no_sandbox() {
+        // Install on a sandbox without Herdr, Reconnect on one with it.
+        for md in [
+            serde_json::json!({}),
+            serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"}),
+        ] {
+            let (server, base) = herdr_server(md.clone(), herdr_installed()).await;
+            let d = desktop_core(&base, vec![false]);
+            d.core.refresh(false).await;
+            let before = requests(&server).await;
+            let e = d
+                .core
+                .connect_sandbox("m1", Some(Ade::Herdr))
+                .await
+                .unwrap_err();
+            assert!(
+                e.message
+                    .starts_with("Could not verify the Herdr Desktop app."),
+                "{md}: {e:?}"
+            );
+            // Nothing woke, ran on the sandbox or changed its mark: no call at all.
+            assert_eq!(requests(&server).await, before, "{md}");
+            assert!(d.opened.lock().unwrap().is_empty(), "{md}");
+            assert!(d.calls.lock().unwrap().is_empty(), "{md}");
+            assert_eq!(d.core.state().progress, None, "{md}");
+            // The UI knows the app, so the Terminal button the error names is there.
+            assert_eq!(app_in_state(&d.core), herdr_desktop(false), "{md}");
+        }
+        // A new sandbox in Herdr mode: nothing is created.
+        let (server, base) = herdr_server(serde_json::json!({}), herdr_installed()).await;
+        let d = desktop_core(&base, vec![false]);
+        let before = requests(&server).await;
+        let e = d
+            .core
+            .create_sandbox(CreateArgs {
+                name: "dev 2".into(),
+                snapshot_id: None,
+                vcpus: 2,
+                mem_mib: 4096,
+                auto_suspend_after_seconds: Some(1800),
+                ade: Some(Ade::Herdr),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            e.message
+                .starts_with("Could not verify the Herdr Desktop app."),
+            "{e:?}"
+        );
+        assert_eq!(requests(&server).await, before);
+        assert_eq!(d.core.state().progress, None);
+        assert!(d.opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_herdr_desktop_that_turns_up_during_install_does_not_change_where_it_opens() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (_server, base) = herdr_server(serde_json::json!({}), herdr_installed()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app =
+            ade::herdr_desktop::test_bundle(dir.path(), ade::herdr_desktop::BUNDLE_ID, "0.1.18");
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        // Not here when Install starts, here (and passing) from the next look on.
+        let looks = Arc::new(AtomicUsize::new(0));
+        let core = Arc::new(
+            core.with_apps(
+                Arc::new(|ade| (ade == Ade::Herdr).then(|| PathBuf::from(HERDR_SSH))),
+                Arc::new(|ade, path| ade.verify(path)),
+            )
+            .with_terminal_app(
+                Arc::new(move |_| (looks.fetch_add(1, SeqCst) > 0).then(|| app.clone())),
+                Arc::new(|_, _| true),
+                Arc::new(|_, _, _| panic!("the Install began without Herdr Desktop")),
+                Arc::new(|_, _, _, _| panic!("the Install began without Herdr Desktop")),
+            ),
+        );
+        sign_in_as(&core, &base, 7);
+        core.update(|i| {
+            i.state
+                .set_desktop(Ade::Herdr, Some("OpenSSH 10.3p1".into()))
+        });
+        core.refresh(false).await;
+        core.connect_sandbox("m1", Some(Ade::Herdr)).await.unwrap();
+        // It ends where it began: in the terminal.
+        assert_eq!(*opened.lock().unwrap(), [HERDR_TERMINAL]);
+    }
+
+    #[tokio::test]
     async fn a_herdr_desktop_that_changes_while_its_cli_runs_opens_nothing() {
         let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
         let (_server, base) = herdr_server(md, herdr_installed()).await;
@@ -11060,7 +11186,7 @@ mod tests {
             } else {
                 Err(SandboxError::Timeout)
             };
-            let _ = core.finish_connect(Ade::T3, r, "0.1.11", old).await;
+            let _ = core.finish_connect(Ade::T3, r, "0.1.11", old, false).await;
             c.check(core.account() != old, format!("ok={ok}: no switch"));
             let s = core.state();
             c.check(

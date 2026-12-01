@@ -276,7 +276,7 @@ Herdr has no idle probe yet, so the sandbox sleeps by its terminals and CPU.
 
 ### Herdr Desktop
 
-Herdr Desktop runs its terminals in herdr-core (`hc`), a background program on your Mac that reaches other machines over SSH and runs its own herdr-core there. When Herdr Desktop is on your Mac and passes its check, **Open in Herdr**, **Install Herdr** and **Reconnect** open the sandbox there instead of in a terminal:
+Herdr Desktop runs its terminals in herdr-core (`hc`), a background program on your Mac that reaches other machines over SSH and runs its own herdr-core there. When Herdr Desktop is on your Mac and passes its check, **Open in Herdr**, **Install Herdr**, **Reconnect** and a new sandbox in Herdr mode open the sandbox there instead of in a terminal. Each of them looks for Herdr Desktop and checks it before it touches the sandbox. When Herdr Desktop is here and fails its check, the flow stops there with the error: nothing wakes, is created, set up or marked. When it is not here, the flow ends in the terminal, also if Herdr Desktop turns up meanwhile. When it passes:
 
 1. InstaADE wakes the sandbox. Herdr Desktop's connection does not wake a paused one.
 2. It writes the sandbox as a host in `~/.ssh/instabox/config`, the same host as for [Orca](#orca), with the same `Include` line, token renewal and cleanup. The host holds the sandbox's [background token](#ssh-tokens): herdr-core stays connected by itself, so its connection does not keep the sandbox awake.
@@ -287,7 +287,7 @@ Neither CLI gets the token: ssh reads it from the host. Both run with only `HOME
 
 InstaADE uses only the real apps:
 
-- Herdr Desktop is `Herdr.app` in `/Applications` or `~/Applications`. Its bundle identifier must be `dev.herdr.app`, and `codesign` must find it signed with the Developer ID of Herdr, Inc. (team `2W9652Q7QR`). InstaADE checks it before the wake, again before the token, and again after herdr-core ran, before it starts anything. `herdr-app` is the app's own executable, `Herdr.app/Contents/MacOS/Herdr`.
+- Herdr Desktop is `Herdr.app` in `/Applications` or `~/Applications`. Its bundle identifier must be `dev.herdr.app`, and `codesign` must find it signed with the Developer ID of Herdr, Inc. (team `2W9652Q7QR`). InstaADE checks it before the flow touches the sandbox, again before the token, and again after herdr-core ran, before it starts anything. `herdr-app` is the app's own executable, `Herdr.app/Contents/MacOS/Herdr`.
 - herdr-core is the file `~/.local/bin/herdr-core` leads to, where Herdr Desktop and Herdr's installer put it. It must be signed as `dev.herdr.core` by the same team. InstaADE checks it before each run and runs that file by its own path.
 
 What you may still do in Herdr Desktop:
