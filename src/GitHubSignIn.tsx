@@ -11,21 +11,21 @@ const STEP_2 = "In the browser, paste the code and click Authorize";
 /** What the app knows of GitHub on sandbox `id`, if anything. */
 export const githubOf = (state: AppState, id: string) => state.github.find((g) => g.sandboxId === id);
 
-/** Paradev's repo step on sandbox `id` offers the GitHub sign-in itself, as its first step, while
- * no repo it chose clones or is ready (`ParadevRepoStep`). */
-export function repoStepSignsIn(state: AppState, id: string): boolean {
-  return state.nextSteps.some(
-    (n) => n.sandboxId === id && n.ade === "paradev" && n.kind === "addRepo" && n.repo?.status !== "cloning" && n.repo?.status !== "ready",
-  );
+/** Paradev's repo step shows on sandbox `id`. It is the one Paradev block there: its first step
+ * offers the GitHub sign-in, shows it while it runs and names the account it ended with
+ * (`ParadevRepoStep`). */
+export function repoStepShows(state: AppState, id: string): boolean {
+  return state.nextSteps.some((n) => n.sandboxId === id && n.ade === "paradev" && n.kind === "addRepo");
 }
 
-/** The block shows an offer while gh is known to be signed out on a running sandbox, the user
- * did not click Later and Paradev's repo step does not offer it; a sign-in while it runs; and
- * the account it ended with, until Done. */
+/** The block shows an offer while gh is known to be signed out on a running sandbox and the user
+ * did not click Later; a sign-in while it runs; and the account it ended with, until Done. None
+ * of it while Paradev's repo step shows on the sandbox, which does all of this itself. */
 function blockShows(state: AppState, g: GithubView | undefined, s: SandboxView): g is GithubView {
+  if (repoStepShows(state, s.id)) return false;
   switch (g?.status) {
     case "signedOut":
-      return s.state === "running" && !g.later && !repoStepSignsIn(state, s.id);
+      return s.state === "running" && !g.later;
     case "starting":
     case "stopping":
     case "signing":
@@ -91,8 +91,10 @@ function Offer({ g, name, run }: { g: GithubView; name: string; run: Run }) {
   );
 }
 
-/** A sign-in that waits for the user on GitHub's page: the code, Cancel and Open page again. */
-function Signing({ g, name, run }: { g: GithubView; name: string; run: Run }) {
+/** What a sign-in that waits for the user on GitHub's page shows: the code with Copy, where the
+ * page and the code are, and Waiting for GitHub with Cancel and Open page again. Its block is
+ * keyed by the code, so a new code starts from what the app copied. */
+export function SignInWait({ g, run }: { g: GithubView; run: Run }) {
   const [copied, setCopied] = useState(g.copied);
   const [error, setError] = useState<string | null>(null);
   const copy = () => {
@@ -106,17 +108,7 @@ function Signing({ g, name, run }: { g: GithubView; name: string; run: Run }) {
     );
   };
   return (
-    <section className="warn-card next-step github-step" aria-label={`Sign in to GitHub on ${name}`}>
-      <Head title={`Sign in to GitHub on ${name}`} />
-      <ol className="dialog-steps followed">
-        <Ticked text={STEP_1} />
-        <li className="current" aria-current="step">
-          <span className="next-step-marker" aria-hidden="true">
-            <span className="next-step-dot" />
-          </span>
-          <span>{authorize}</span>
-        </li>
-      </ol>
+    <>
       <div className="github-box github-code">
         <div className="github-code-text">
           <span className="github-code-label">Your code</span>
@@ -149,6 +141,25 @@ function Signing({ g, name, run }: { g: GithubView; name: string; run: Run }) {
           </button>
         </span>
       </div>
+    </>
+  );
+}
+
+/** A sign-in that waits for the user on GitHub's page: the code, Cancel and Open page again. */
+function Signing({ g, name, run }: { g: GithubView; name: string; run: Run }) {
+  return (
+    <section className="warn-card next-step github-step" aria-label={`Sign in to GitHub on ${name}`}>
+      <Head title={`Sign in to GitHub on ${name}`} />
+      <ol className="dialog-steps followed">
+        <Ticked text={STEP_1} />
+        <li className="current" aria-current="step">
+          <span className="next-step-marker" aria-hidden="true">
+            <span className="next-step-dot" />
+          </span>
+          <span>{authorize}</span>
+        </li>
+      </ol>
+      <SignInWait g={g} run={run} />
     </section>
   );
 }

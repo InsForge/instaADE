@@ -171,6 +171,9 @@ pub struct Projects {
     /// The link that opens the app on the project with the id, on the host with the id. None
     /// for an id not in the form the CLI gives.
     pub link: fn(&str, &str) -> Option<String>,
+    /// Whether the CLI in the desktop app at the path can bring a repo to a host now: it has
+    /// the commands and is signed in. Err: why not, for the log. It only reads, for seconds.
+    pub ready: fn(&Path) -> Result<(), &'static str>,
 }
 
 /// What InstaADE asks a host ADE's CLI to do with a repo (`Projects::run`).

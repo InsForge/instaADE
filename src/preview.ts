@@ -7,13 +7,15 @@ const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: 
 const SAMPLE_CODE = "4F2A-91BC";
 const SAMPLE_ACCOUNT = { login: "octocat", commitsAs: { name: "The Octocat", email: "583231+octocat@users.noreply.github.com" } };
 
-/** `?github=signedOut`, `signing` or `signedIn` shows that GitHub step on dev-workspace. */
+/** `?github=signedOut`, `signing` or `signedIn` shows that GitHub step on dev-workspace, and
+ * `missing` a sandbox without the GitHub CLI. */
 function seededGithub(): GithubView[] {
   const asked = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("github") : null;
   const sandboxId = fixture.sandboxes[0].id;
   if (asked === "signedOut") return [{ ...SIGNED_OUT, sandboxId }];
   if (asked === "signing") return [{ ...SIGNED_OUT, sandboxId, status: "signing", code: SAMPLE_CODE, url: "https://github.com/login/device", copied: true }];
   if (asked === "signedIn") return [{ ...SIGNED_OUT, sandboxId, status: "signedIn", ...SAMPLE_ACCOUNT }];
+  if (asked === "missing") return [{ ...SIGNED_OUT, sandboxId, status: "missing" }];
   return [];
 }
 
@@ -49,8 +51,9 @@ const ADES = [
   { id: "amp", name: "Amp", shortName: "Amp", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse", app: null },
 ] as AdeView[];
 
-/** `?step=paradev-repo` shows Paradev's repo step on dev-workspace (with `?github=signedIn`, its
- * Choose a repo). */
+/** `?step=paradev-repo` shows Paradev's repo step on dev-workspace, as on a new sandbox: Sign in
+ * to GitHub first, whose fake sign-in then moves the step to Choose a repo. With
+ * `?github=signing` it shows the code, and with `?github=signedIn` Choose a repo. */
 function seededSteps(): NextStepView[] {
   if (query?.get("step") !== "paradev-repo") return [];
   return [{ sandboxId: fixture.sandboxes[0].id, ade: "paradev", alias: null, address: null, seen: null, kind: "addRepo", repo: null }];
@@ -91,6 +94,8 @@ let state: AppState = {
     ...fixture.sandboxes.slice(0, 3).map((s, i) => ({
       ...s,
       name: ["dev-workspace", "website", "experiment"][i],
+      // Paradev's repo step comes once its host runs, which marks the sandbox with Paradev.
+      ...(i === 0 && seededSteps().length ? { ades: [...s.ades, "paradev"] } : {}),
     })),
     ...[
       { id: "preview-api", name: "api-server", state: "running", connected: true, ades: ["t3", "cmux"] },
@@ -186,6 +191,17 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "cancel_repo":
       state = { ...state, nextSteps: state.nextSteps.map((n) => (n.sandboxId === args.id && n.repo?.status === "cloning" ? { ...n, repo: null } : n)) };
       break;
+    // No repo? Open a session: like a new sandbox, git has a name and email only once GitHub
+    // signed in there. The error names only what the repo step offers, as in the app. Nothing
+    // opens in the preview.
+    case "open_session": {
+      const id = String(args.id);
+      const name = state.sandboxes.find((s) => s.id === id)?.name ?? id;
+      const status = state.github.find((g) => g.sandboxId === id)?.status;
+      if (status === "signedIn") return undefined;
+      const fix = status === "missing" ? `${name} has no GitHub CLI to set them. Set git's user.name and user.email there, then try again.` : "Click Sign in to GitHub first. It sets them.";
+      throw { kind: "other", message: `Paradev needs git's name and email on ${name} for a session. ${fix}` };
+    }
     case "ssh_command": return "ssh preview@example.invalid";
     case "sign_in": state = { ...state, signedIn: true }; break;
     // The next steps belong to the account, as in the app.
@@ -226,9 +242,13 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "hide_popover":
     case "set_screen":
       return undefined;
-    case "dismiss_next_step":
+    case "dismiss_next_step": {
+      const repoStep = state.nextSteps.some((n) => n.sandboxId === args.id && n.ade === args.ade && n.kind === "addRepo");
       state = { ...state, nextSteps: state.nextSteps.filter((n) => !(n.sandboxId === args.id && n.ade === args.ade)) };
+      // As in the app: the repo step showed the GitHub sign-in, so the account block goes with it.
+      if (repoStep) state = { ...state, github: state.github.map((g) => (g.sandboxId === args.id ? { ...g, commitsAs: null } : g)) };
       break;
+    }
     case "resize": patchSandbox({ size: `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB` }); break;
     case "set_auto_sleep": {
       const choice = state.sleepChoices.find((c) => c.seconds === args.seconds);

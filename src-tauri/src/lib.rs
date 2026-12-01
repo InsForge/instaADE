@@ -298,6 +298,7 @@ pub fn run() {
             commands::github_repos,
             commands::open_repo,
             commands::cancel_repo,
+            commands::open_session,
             commands::ssh_command,
             commands::open_ssh,
             commands::add_mcp,

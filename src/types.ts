@@ -143,10 +143,10 @@ export interface NextStepView {
   /** What the ADE's app last said about the host while InstaADE follows the step (Orca). ready: a
    * project is ready on it, so every step is done. null: not followed. */
   seen: "notListed" | "listed" | "connected" | "ready" | null;
-  /** Paradev's step once its host runs: addRepo once the sandbox's session opened, gitIdentity
-   * when the session needs git's name and email. Herdr's installCore when Herdr Desktop has no
+  /** Paradev's addRepo once its host runs: sign GitHub in on the sandbox, which also gives git
+   * there a name and email, then bring a repo. Herdr's installCore when Herdr Desktop has no
    * herdr-core yet. null: the ADE's first step. */
-  kind: "addRepo" | "gitIdentity" | "installCore" | null;
+  kind: "addRepo" | "installCore" | null;
   /** addRepo: the repo the user chose in InstaADE and how its clone goes. null: none chosen
    * yet, or the user cancelled. */
   repo: RepoStepView | null;

@@ -17,6 +17,7 @@ import App from "./App";
 import {
   connectSandbox,
   deleteSandbox,
+  dismissNextStep,
   getState,
   githubCancel,
   githubDone,
@@ -24,6 +25,7 @@ import {
   githubSignIn,
   githubStatus,
   openInAde,
+  openSession,
   pause,
   signIn,
   signOut,
@@ -159,6 +161,34 @@ test("preview: signing out drops the next steps, as the app does", async () => {
   await signOut();
   await signIn("github");
   expect((await getState()).nextSteps).toEqual([]);
+});
+
+test("preview: ?step=paradev-repo shows Paradev's one block on a new sandbox, whose session waits for the GitHub sign-in", async () => {
+  window.history.replaceState(null, "", "/?step=paradev-repo&github=signedIn");
+  try {
+    const state = await getState();
+    const id = state.nextSteps[0].sandboxId;
+    // The step comes once the host runs, which marks the sandbox with Paradev.
+    expect(state.sandboxes.find((s) => s.id === id)!.ades).toContain("paradev");
+    render(<App />);
+    const row = within((await screen.findByText("dev-workspace")).closest("li")!);
+    // The account of the sign-in shows in the block's step 1, not in a block of its own.
+    expect(row.getAllByRole("region").map((r) => r.getAttribute("aria-label"))).toEqual(["Bring your repo to Paradev"]);
+    await expect(openSession(id)).resolves.toBeUndefined();
+    // Done on the block ends the account block too, as in the app.
+    await act(() => dismissNextStep(id, "paradev"));
+    expect(row.queryAllByRole("region")).toEqual([]);
+    expect((await getState()).github[0].commitsAs).toBeNull();
+    // A new sandbox: before the sign-in, git has no name or email, so no session.
+    cleanup();
+    vi.resetModules();
+    window.history.replaceState(null, "", "/?step=paradev-repo");
+    await expect(openSession(id)).rejects.toMatchObject({
+      message: "Paradev needs git's name and email on dev-workspace for a session. Click Sign in to GitHub first. It sets them.",
+    });
+  } finally {
+    window.history.replaceState(null, "", "/");
+  }
 });
 
 test("preview: ?firstRun= shows each first-run screen, again at each load", async () => {

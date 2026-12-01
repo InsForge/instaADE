@@ -2,8 +2,7 @@ import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import fixture from "./fixtures/state.json";
-import { githubHint, stepText } from "./NextSteps";
-import type { GitHubHint } from "./NextSteps";
+import { stepText } from "./NextSteps";
 import type { AppState, GithubView, NextStepView } from "./types";
 
 const invoke = vi.fn();
@@ -100,43 +99,14 @@ test("next steps: Paradev's repo step has no plain text: its own block brings th
   expect(stepText({ ...paradev, kind: "addRepo" })).toBeNull();
 });
 
-test("next steps: when Paradev cannot make the session, the step points at the GitHub sign-in, which sets git's name and email", () => {
-  const git = { ...paradev, kind: "gitIdentity" as const };
-  expect(stepText(git, "Connect", "below")).toEqual({
-    title: "Paradev needs git's name and email on the sandbox",
-    steps: ["Click Sign in to GitHub below. It sets them.", "Click Open in Paradev again"],
-    note: null,
-    copy: null,
-    done: null,
-  });
-  expect(stepText(git, "Connect", "details")!.steps[0]).toBe("In this sandbox's details, click Sign in under GitHub. It sets them.");
-  for (const hint of ["signedIn", "missing"] as const) {
-    expect(stepText(git, "Connect", hint)!.steps[0]).toBe("Set git's user.name and user.email on the sandbox");
-  }
-});
-
-test("next steps: where GitHub is signed in follows what the app last checked", () => {
-  const base = structuredClone(fixture) as AppState;
-  const github = (status: GithubView["status"], later = false): GithubView => ({
-    sandboxId: "f",
-    status,
-    login: null,
-    code: null,
-    url: null,
-    copied: false,
-    commitsAs: null,
-    later,
-  });
-  const hint = (g: GithubView[], sandboxes = base.sandboxes) => githubHint({ ...base, github: g, sandboxes }, "f");
-  expect(hint([])).toBe("details");
-  expect(hint([github("signedIn")])).toBe("signedIn");
-  expect(hint([github("missing")])).toBe("missing");
-  // The block under the step offers it on a running sandbox, until Later.
-  expect(hint([github("signedOut")])).toBe("below");
-  expect(hint([github("signedOut", true)])).toBe("details");
-  const paused = base.sandboxes.map((s) => (s.id === "f" ? { ...s, state: "paused" as const } : s));
-  expect(hint([github("signedOut")], paused)).toBe("details");
-  for (const status of ["starting", "stopping", "signing"] as const) expect(hint([github(status, true)])).toBe("below");
+test("next steps: once Paradev's host runs, its repo block is the one Paradev block, with no word on git's name and email to set", async () => {
+  const github: GithubView = { sandboxId: "f", status: "signedIn", login: "octocat", code: null, url: null, copied: false, commitsAs: null, later: false };
+  const state = show([{ ...paradev, kind: "addRepo" }]);
+  await screen.findByText("name-f");
+  act(() => emit({ ...state, github: [github] }));
+  const row = within(rowOf("name-f"));
+  expect(row.getAllByRole("region").map((r) => r.getAttribute("aria-label"))).toEqual(["Bring your repo to Paradev"]);
+  expect(row.queryByText(/user\.name|Open in Paradev again/)).toBeNull();
 });
 
 test("next steps: each shows on its own row, in plain short sentences", async () => {

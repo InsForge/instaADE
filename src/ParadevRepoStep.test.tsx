@@ -80,27 +80,112 @@ async function openPicker(repos?: GitHubRepo[] | { kind: "other"; message: strin
   expect(screen.getByText("Choose a repo for name-f")).toBeTruthy();
 }
 
-test("repo step: GitHub signed out, it offers the sign-in first, and no second GitHub block shows", async () => {
+/** The blocks under the row of name-f, by name. */
+const blocks = () => within(rowOf("name-f")).getAllByRole("region").map((r) => r.getAttribute("aria-label"));
+const buttons = (el: HTMLElement) => (within(el).getAllByRole("button") as HTMLButtonElement[]).map((b) => [b.textContent, b.disabled]);
+
+test("repo step on a new sandbox: one block signs GitHub in, then offers the picker with no second Open", async () => {
   const state = show([step()], [github("signedOut")]);
   await screen.findByText("name-f");
-  const c = card();
-  expect(items(c)).toEqual([
+  // One Paradev block: GitHub's own block does not show next to it.
+  expect(blocks()).toEqual(["Bring your repo to Paradev"]);
+  expect(items(card())).toEqual([
     ["current", "Sign in to GitHub on this sandbox"],
     ["later", "2.Choose the repo to work on"],
   ]);
-  expect(within(c).getByText("InstaADE clones it on name-f and opens it in Paradev.")).toBeTruthy();
-  expect(within(c).getAllByRole("button").map((b) => b.textContent)).toEqual(["Later", "Sign in to GitHub"]);
-  // The block's own button starts the GitHub sign-in: the offer under it does not show too.
-  expect(screen.queryByRole("region", { name: "Sign in to GitHub on name-f" })).toBeNull();
-  await userEvent.click(within(c).getByRole("button", { name: "Sign in to GitHub" }));
+  expect(within(card()).getByText("Signing in also sets git's name and email on name-f. Then InstaADE clones your repo there and opens it in Paradev.")).toBeTruthy();
+  // No repo? Open a session comes last, apart from the step's own buttons.
+  expect(buttons(card())).toEqual([
+    ["Later", false],
+    ["Sign in to GitHub", false],
+    ["No repo? Open a session", false],
+  ]);
+  await userEvent.click(within(card()).getByRole("button", { name: "Sign in to GitHub" }));
   expect(invoke).toHaveBeenCalledWith("github_sign_in", { id: "f" });
-  // While it signs in, the code shows under the step, and the button waits.
+  // While the sign-in starts, the block's buttons wait.
+  act(() => emit({ ...state, github: [github("starting")] }));
+  expect(blocks()).toEqual(["Bring your repo to Paradev"]);
+  expect(buttons(card()).every(([, disabled]) => disabled)).toBe(true);
+  // While it waits on GitHub's page, the code and the wait show in this block, and step 1 says
+  // what to do there.
   act(() => emit({ ...state, github: [github("signing")] }));
-  expect(within(card()).getByRole("button", { name: "Sign in to GitHub" })).toHaveProperty("disabled", true);
-  expect(screen.getByText("ABCD-1234")).toBeTruthy();
-  // Nothing checked yet: the sign-in is the first step too.
-  act(() => emit({ ...state, github: [] }));
+  expect(blocks()).toEqual(["Bring your repo to Paradev"]);
+  expect(items(card())).toEqual([
+    ["current", "In the browser, paste the code and click Authorize"],
+    ["later", "2.Choose the repo to work on"],
+  ]);
+  expect(within(card()).getByText("ABCD-1234")).toBeTruthy();
+  expect(within(card()).getByText("Waiting for GitHub…")).toBeTruthy();
+  expect(buttons(card())).toEqual([
+    ["Copy", false],
+    ["Cancel", false],
+    ["Open page again", false],
+  ]);
+  await userEvent.click(within(card()).getByRole("button", { name: "Open page again" }));
+  expect(invoke).toHaveBeenCalledWith("github_open_page", { id: "f" });
+  // Signed in: the block moves on to the picker by itself. Step 1 names the account, and no
+  // GitHub block shows the account next to it.
+  const signedIn = { ...github("signedIn", "octocat"), commitsAs: { name: "The Octocat", email: "583231+octocat@users.noreply.github.com" } };
+  act(() => emit({ ...state, github: [signedIn] }));
+  expect(blocks()).toEqual(["Bring your repo to Paradev"]);
+  expect(items(card())).toEqual([
+    ["done", "Signed in to GitHub as octocat"],
+    ["current", "Choose the repo to work on"],
+  ]);
+  expect(within(card()).getByText("InstaADE clones it on name-f and opens it in Paradev.")).toBeTruthy();
+  expect(buttons(card())).toEqual([
+    ["Later", false],
+    ["Choose a repo", false],
+    ["No repo? Open a session", false],
+  ]);
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "open_in_t3" || cmd === "connect_sandbox")).toBe(false);
+  await userEvent.click(within(card()).getByRole("button", { name: "Choose a repo" }));
+  expect(screen.getByText("Choose a repo for name-f")).toBeTruthy();
+  expect(invoke).toHaveBeenCalledWith("github_repos", { id: "f" });
+});
+
+test("repo step: each step says what is true now, never a step done", async () => {
+  const state = show([step()], []);
+  await screen.findByText("name-f");
+  // Nothing checked yet: the sign-in is the first step.
   expect(items(card())[0]).toEqual(["current", "Sign in to GitHub on this sandbox"]);
+  // Cancel: the sign-in is offered again.
+  act(() => emit({ ...state, github: [github("signing")] }));
+  act(() => emit({ ...state, github: [github("stopping")] }));
+  expect(items(card())[0]).toEqual(["current", "Sign in to GitHub on this sandbox"]);
+  act(() => emit({ ...state, github: [github("signedIn", "octocat")] }));
+  expect(items(card())[0]).toEqual(["done", "Signed in to GitHub as octocat"]);
+  // Nothing asks for git's name and email once GitHub set them, nor for another Open.
+  expect(within(rowOf("name-f")).queryByText(/user\.name|Open in Paradev again/)).toBeNull();
+  // A login gh does not name.
+  act(() => emit({ ...state, github: [github("signedIn")] }));
+  expect(items(card())[0]).toEqual(["done", "Signed in to GitHub"]);
+});
+
+test("repo step: No repo? Open a session opens the sandbox's session, with or without GitHub, and the block stays", async () => {
+  for (const gh of [github("signedOut"), github("signedIn", "octocat")]) {
+    show([step()], [gh]);
+    await screen.findByText("name-f");
+    await userEvent.click(within(card()).getByRole("button", { name: "No repo? Open a session" }));
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "open_session")).toEqual([["open_session", { id: "f" }]]);
+    expect(card()).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    cleanup();
+    invoke.mockReset();
+  }
+});
+
+test("repo step: a session that cannot be made says why in red, and the block stays", async () => {
+  const message = "Paradev needs git's name and email on name-f for a session. Click Sign in to GitHub first. It sets them.";
+  show([step()], [github("signedOut")]);
+  const base = invoke.getMockImplementation()!;
+  invoke.mockImplementation((cmd: string, args: unknown) => (cmd === "open_session" ? Promise.reject({ kind: "other", message }) : base(cmd, args)));
+  await screen.findByText("name-f");
+  await userEvent.click(within(card()).getByRole("button", { name: "No repo? Open a session" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe(message);
+  expect(alert.className).toContain("danger");
+  expect(within(card()).getByRole("button", { name: "Sign in to GitHub" })).toBeTruthy();
 });
 
 test("repo step: Later takes it off as Done does", async () => {
@@ -118,15 +203,18 @@ test("repo step: GitHub signed in, it names the account and offers the picker", 
     ["done", "Signed in to GitHub as octocat"],
     ["current", "Choose the repo to work on"],
   ]);
-  expect(within(c).getAllByRole("button").map((b) => b.textContent)).toEqual(["Later", "Choose a repo"]);
+  expect(within(c).getAllByRole("button").map((b) => b.textContent)).toEqual(["Later", "Choose a repo", "No repo? Open a session"]);
   await userEvent.click(within(c).getByRole("button", { name: "Choose a repo" }));
   expect(screen.getByText("Choose a repo for name-f")).toBeTruthy();
   expect(invoke).toHaveBeenCalledWith("github_repos", { id: "f" });
 });
 
 test("repo step: while it clones, it shows the repo, a bar with no end and Cancel", async () => {
-  show([step({ fullName: "octocat/Hello-World", status: "cloning", error: null })], [github("signedIn", "octocat")]);
+  const signedIn = { ...github("signedIn", "octocat"), commitsAs: { name: "The Octocat", email: "583231+octocat@users.noreply.github.com" } };
+  show([step({ fullName: "octocat/Hello-World", status: "cloning", error: null })], [signedIn]);
   await screen.findByText("name-f");
+  // Still the one Paradev block: no GitHub block next to it.
+  expect(blocks()).toEqual(["Bring your repo to Paradev"]);
   const c = card();
   expect(items(c)).toEqual([
     ["done", "Signed in to GitHub as octocat"],
@@ -175,7 +263,35 @@ test("repo step: with no GitHub CLI on the sandbox, it goes straight to the pick
   show([step()], [github("missing")]);
   await screen.findByText("name-f");
   expect(items(card())).toEqual([["current", "Choose the repo to work on"]]);
-  expect(within(card()).getByRole("button", { name: "Choose a repo" })).toBeTruthy();
+  // There is nothing to sign in, so no Sign in to GitHub.
+  expect(buttons(card())).toEqual([
+    ["Later", false],
+    ["Choose a repo", false],
+    ["No repo? Open a session", false],
+  ]);
+});
+
+test("repo step: a session error names only a button the block shows", async () => {
+  // The back end's words for a sandbox whose git has no name or email, by what the block offers.
+  const cases: [GithubView, string, string | null][] = [
+    [github("signedOut"), "Click Sign in to GitHub first. It sets them.", "Sign in to GitHub"],
+    [github("missing"), "name-f has no GitHub CLI to set them. Set git's user.name and user.email there, then try again.", null],
+    [github("signedIn", "octocat"), "Set git's user.name and user.email there, then try again.", null],
+  ];
+  for (const [gh, fix, named] of cases) {
+    const message = `Paradev needs git's name and email on name-f for a session. ${fix}`;
+    show([step()], [gh]);
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args: unknown) => (cmd === "open_session" ? Promise.reject({ kind: "other", message }) : base(cmd, args)));
+    await screen.findByText("name-f");
+    await userEvent.click(within(card()).getByRole("button", { name: "No repo? Open a session" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    const shown = buttons(card()).map(([label]) => label);
+    if (named) expect(shown, gh.status).toContain(named);
+    expect(message.includes("Sign in to GitHub"), gh.status).toBe(shown.includes("Sign in to GitHub"));
+    cleanup();
+    invoke.mockReset();
+  }
 });
 
 test("picker: lists gh's repos with when they changed and a Private or Fork tag", async () => {

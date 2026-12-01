@@ -525,6 +525,27 @@ mod tests {
         assert!(!hides_on_blur("other", false));
     }
 
+    /// A held popover stays on top while the ADE or the browser has the focus, and a step can
+    /// show it without the focus (`reveal_popover`). macOS gives the first click on a window
+    /// that does not have the focus to the window only, unless its view takes it: without
+    /// `acceptFirstMouse`, a click on Sign in to GitHub there did nothing, and the second one
+    /// started it.
+    #[test]
+    fn the_popover_takes_the_first_click_while_another_app_has_the_focus() {
+        let conf = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let app = conf(include_str!("../tauri.conf.json"));
+        let popover = app["app"]["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["label"] == MAIN_WINDOW)
+            .unwrap();
+        assert_eq!(popover["acceptFirstMouse"], true);
+        // InstaADE Preview's config is merged into the app's, and keeps its windows.
+        let preview = conf(include_str!("../tauri.preview.conf.json"));
+        assert!(preview["app"]["windows"].is_null());
+    }
+
     #[test]
     fn one_row_per_sandbox_with_pause_or_resume() {
         let state = AppState {

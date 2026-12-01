@@ -669,7 +669,45 @@ pub const PROJECT_LIMIT: Duration = Duration::from_secs(600);
 pub const PROJECTS: Projects = Projects {
     run: project,
     link: project_link,
+    ready: projects_ready,
 };
+
+/// What `projects create --help` must name, so the CLI can clone a repo into a folder or import
+/// one already there.
+const PROJECT_FLAGS: [&str; 3] = ["--clone", "--import", "--parent-dir"];
+
+/// Whether the CLI of the Paradev app at `app`, which `verify` accepted, can bring a repo to a
+/// host now (`Projects::ready`). macOS only, as `add_host`. See `projects_ready_with`.
+pub fn projects_ready(app: &Path) -> Result<(), &'static str> {
+    if !cfg!(target_os = "macos") {
+        return Err("Paradev's CLI is used on macOS only");
+    }
+    projects_ready_with(&app.join(CLI_IN_BUNDLE), CLI_TIMES)
+}
+
+/// The checks `project_with` runs first, with the CLI at `cli`: the CLI is there, `projects
+/// create --help` names `PROJECT_FLAGS`, and `auth whoami --json` succeeds, so it is signed in.
+/// Err: the first that fails, for the log. They only read, and reach no host. Each run gets
+/// the bare environment of `add_host`.
+pub fn projects_ready_with(cli: &Path, times: CliTimes) -> Result<(), &'static str> {
+    if !cli.is_file() {
+        return Err("the Paradev app has no CLI");
+    }
+    let mut help = command(cli);
+    help.args(["projects", "create", "--help"]);
+    bare(&mut help);
+    let help = match run_bounded(help, times.check) {
+        Ok((Some(0), out, _)) => String::from_utf8_lossy(&out).into_owned(),
+        _ => return Err("Paradev's CLI has no projects"),
+    };
+    if !PROJECT_FLAGS.iter().all(|flag| help.contains(flag)) {
+        return Err("Paradev's CLI cannot clone or import a project");
+    }
+    if !succeeds(cli, &["auth", "whoami", "--json"], times.check) {
+        return Err("Paradev's CLI is not signed in");
+    }
+    Ok(())
+}
 
 /// Has the CLI of the Paradev app at `app`, which `verify` accepted, find or add the repo on
 /// the host (`Projects::run`). macOS only, as `add_host`. See `project_with`.
@@ -733,10 +771,7 @@ pub fn project_with(
         Ok(Some((Some(0), out, _))) => String::from_utf8_lossy(&out).into_owned(),
         _ => return Project::NotTried("Paradev's CLI has no projects"),
     };
-    if !["--clone", "--import", "--parent-dir"]
-        .iter()
-        .all(|flag| help.contains(flag))
-    {
+    if !PROJECT_FLAGS.iter().all(|flag| help.contains(flag)) {
         return Project::NotTried("Paradev's CLI cannot clone or import a project");
     }
     match run(&["auth", "whoami", "--json"], times.check) {
@@ -1646,6 +1681,37 @@ fi
             assert_eq!(got, Project::NotTried("the host id is not plain"), "{host}");
         }
         assert!(fake.calls().is_empty());
+    }
+
+    /// The repo step shows only when the CLI can bring a repo: the same checks as a clone,
+    /// which only read and reach no host.
+    #[cfg(unix)]
+    #[test]
+    fn the_cli_is_ready_for_a_repo_only_with_its_commands_and_signed_in() {
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(
+            projects_ready_with(&none.path().join("superset"), QUICK),
+            Err("the Paradev app has no CLI")
+        );
+        let fake = FakeCli::new();
+        assert_eq!(projects_ready_with(&fake.cli, QUICK), Ok(()));
+        assert_eq!(fake.calls(), checks());
+        for (flag, want) in [
+            (
+                "no-projects",
+                "Paradev's CLI cannot clone or import a project",
+            ),
+            ("signed-out", "Paradev's CLI is not signed in"),
+        ] {
+            let fake = FakeCli::new();
+            fake.set(flag);
+            assert_eq!(projects_ready_with(&fake.cli, QUICK), Err(want), "{flag}");
+            assert!(
+                !fake.calls().iter().any(|c| c.contains("[--host]")),
+                "{flag}: {:?}",
+                fake.calls()
+            );
+        }
     }
 
     #[cfg(unix)]
