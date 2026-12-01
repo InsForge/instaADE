@@ -5,7 +5,7 @@
 
   <h1>InstaADE</h1>
 
-  <p>Run your ADE (agentic development environment) on an instabox sandbox, from your menu bar or system tray.<br>Works with T3 Code, cmux, Orca, Paradev, Paseo and Herdr.</p>
+  <p>Run your ADE (agentic development environment) on an instabox sandbox, from your menu bar or system tray.<br>Works with T3 Code, cmux, Orca, Paradev, Paseo, Herdr and Amp.</p>
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
@@ -74,6 +74,10 @@ Every **Open in** wakes the sandbox first.
 - **[Herdr](docs/ades.md#herdr)** · no app, runs in your terminal
   - Installs Herdr on the sandbox and opens it in your terminal over SSH.
   - Closing the terminal leaves Herdr and its agents running. The next **Open in Herdr** attaches again.
+- **[Amp](docs/ades.md#amp)** · no app, runs in your terminal
+  - Installs Amp on the sandbox and opens it in your terminal over SSH.
+  - First time: press `y` when Amp asks to log in, open the link it shows on your computer, sign in and check the code.
+  - Closing the terminal ends Amp on the sandbox. Its threads stay at ampcode.com.
 
 > [!NOTE]
 > If a sandbox stays awake while cmux, Orca, Paseo or T3 Code is open, update InstaADE to 0.1.14 or later, then open the sandbox from InstaADE again.

@@ -1137,7 +1137,7 @@ pub struct Core {
     ssh: Arc<dyn SshTokenStore>,
     connected: Arc<dyn ConnectedStore>,
     open: Opener,
-    /// Opens a login in the user's terminal, for Open in Terminal and a terminal ADE (Herdr);
+    /// Opens a login in the user's terminal, for Open in Terminal and a terminal ADE (Herdr, Amp);
     /// a test puts its own in place.
     terminal: TerminalOpener,
     /// `Ade::locate` and `Ade::verify`; a test puts its own in place.
@@ -2382,7 +2382,7 @@ impl Core {
     /// its app started.
     /// A host ADE (Paradev) is checked: once its host runs, the sandbox is marked and opens in
     /// it; else the app's CLI, or the user in the app, sets the host up (`open_host`). A
-    /// terminal ADE (Herdr) is installed, then opens in a terminal (`open_terminal`).
+    /// terminal ADE (Herdr, Amp) is installed, then opens in a terminal (`open_terminal`).
     pub async fn connect_sandbox(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = match self.signed_in() {
             Ok(v) => v,
@@ -2452,7 +2452,7 @@ impl Core {
     /// link with an SSH token. An SSH host ADE (Orca, Paseo) on a sandbox marked with it: wake
     /// it, write its host and start the app.
     /// A host ADE (Paradev) on a sandbox marked with it: wake it (the app does not), then open
-    /// its link. A terminal ADE (Herdr) on a sandbox marked with it: `open_terminal`. Anything
+    /// its link. A terminal ADE (Herdr, Amp) on a sandbox marked with it: `open_terminal`. Anything
     /// else goes through the connect flow.
     async fn open_in_ade_now(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
         let snapshot = self.signed_in_with(|i| {
@@ -2833,7 +2833,7 @@ impl Core {
     /// For an ADE whose app reaches the sandbox over SSH (cmux, Orca, Paradev, Paseo), the app is
     /// checked before the sandbox is touched: with no app, or one that fails the check, nothing
     /// wakes, is created or is marked. `open_link` and `open_host` check it again right before
-    /// the token. For a terminal ADE (Herdr), the OpenSSH client is looked for the same way.
+    /// the token. For a terminal ADE (Herdr, Amp), the OpenSSH client is looked for the same way.
     async fn check_app_first(&self, ade: Ade) -> Res<()> {
         if matches!(ade.open(), Open::Pair(_)) {
             return Ok(());
@@ -3170,7 +3170,7 @@ impl Core {
         })
     }
 
-    /// Opens a terminal ADE (Herdr) on sandbox `id`: the user's terminal opens with an SSH
+    /// Opens a terminal ADE (Herdr, Amp) on sandbox `id`: the user's terminal opens with an SSH
     /// session that runs the ADE on the sandbox. The OpenSSH client is looked for first, then
     /// the sandbox wakes, since the SSH gateway refuses a paused one. The client is looked for
     /// again right before the token, since the wake can take minutes, and the one found then is
@@ -5667,7 +5667,8 @@ mod tests {
                     AdeView::new(Ade::Orca, None),
                     AdeView::new(Ade::Paradev, None),
                     AdeView::new(Ade::Paseo, None),
-                    AdeView::new(Ade::Herdr, None)
+                    AdeView::new(Ade::Herdr, None),
+                    AdeView::new(Ade::Amp, None)
                 ]
             );
         }
@@ -5678,7 +5679,8 @@ mod tests {
                     AdeView::new(Ade::T3, None),
                     AdeView::new(Ade::Orca, None),
                     AdeView::new(Ade::Paseo, None),
-                    AdeView::new(Ade::Herdr, None)
+                    AdeView::new(Ade::Herdr, None),
+                    AdeView::new(Ade::Amp, None)
                 ]
             );
         }
@@ -9881,6 +9883,193 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.message.contains("download failed"), "{e:?}");
+        assert!(opened.lock().unwrap().is_empty());
+        let r = requests(&server).await;
+        assert!(
+            !r.iter()
+                .any(|x| x.ends_with("/ssh-tokens") || x.starts_with("PATCH")),
+            "{r:?}"
+        );
+    }
+
+    // ---- Amp: a terminal that runs it on the sandbox, like Herdr ----
+
+    /// The terminal Open in Amp opens: the same client as Herdr's, in an SSH session that runs
+    /// `amp`, with the token.
+    const AMP_TERMINAL: &str = r"terminal: C:\Windows\System32\OpenSSH\ssh.exe -t -o StrictHostKeyChecking=accept-new -p 2222 ibssh_new@ssh.example.test amp";
+
+    /// `cmux_server`, whose exec answers Amp's setup with `answer`.
+    async fn amp_server(
+        metadata: serde_json::Value,
+        answer: serde_json::Value,
+    ) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = cmux_server(metadata).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("https://ampcode.com/install.sh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        (server, base)
+    }
+
+    /// What Amp's setup prints when it went well.
+    fn amp_installed() -> serde_json::Value {
+        serde_json::json!({
+            "stdout": "0.0.1796054441-g594c87 (released 2026-11-30T16:00:41.000Z, 4h ago)\n",
+            "stderr": "", "exitCode": 0
+        })
+    }
+
+    /// `herdr_core` for Amp: the OpenSSH client is found for Amp unless `ssh` is false.
+    fn amp_core(base: &Url, ssh: bool) -> (Arc<Core>, Arc<Mutex<Vec<String>>>) {
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        let core = Arc::new(core.with_apps(
+            Arc::new(move |ade| (ssh && ade == Ade::Amp).then(|| PathBuf::from(HERDR_SSH))),
+            Arc::new(|ade, path| ade.verify(path)),
+        ));
+        sign_in_as(&core, base, 7);
+        if ssh {
+            core.update(|i| i.state.set_desktop(Ade::Amp, Some("OpenSSH 10.3p1".into())));
+        }
+        (core, opened)
+    }
+
+    #[tokio::test]
+    async fn installing_amp_sets_it_up_marks_the_sandbox_and_opens_a_terminal() {
+        let (server, base) = amp_server(
+            serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3,herdr"}),
+            amp_installed(),
+        )
+        .await;
+        let (core, opened) = amp_core(&base, true);
+        core.refresh(false).await;
+        let r = core.connect_sandbox("m1", Some(Ade::Amp)).await;
+        assert_eq!(r, Ok(()));
+        assert!(core.state().next_steps.is_empty(), "the terminal shows Amp");
+        assert_eq!(*opened.lock().unwrap(), [AMP_TERMINAL]);
+        let reqs = server.received_requests().await.unwrap();
+        let execs: Vec<String> = reqs
+            .iter()
+            .filter(|r| r.url.path().ends_with("/exec"))
+            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+            .collect();
+        assert_eq!(execs.len(), 1, "only the setup: {execs:?}");
+        let setup: serde_json::Value = serde_json::from_str(&execs[0]).unwrap();
+        assert_eq!(setup["cmd"], ade::amp::SETUP_SCRIPT);
+        let patch = reqs.iter().find(|r| r.method.as_str() == "PATCH").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+        assert_eq!(body["metadata"]["instabox-bridge"], "t3");
+        assert_eq!(body["metadata"]["instabox-ades"], "t3,herdr,amp");
+        let r = requests(&server).await;
+        let at = |p: &str| {
+            r.iter()
+                .position(|x| x == p)
+                .unwrap_or_else(|| panic!("{p}: {r:?}"))
+        };
+        assert!(at("PATCH /v1/machines/m1") < at("POST /v1/machines/m1/ssh-tokens"));
+        let s = core.state();
+        assert_eq!((s.progress, s.error), (None, None));
+        assert!(!core.lock().data.connected.contains("m1"));
+    }
+
+    #[tokio::test]
+    async fn open_in_amp_opens_a_terminal_that_runs_amp_and_installs_nothing() {
+        let md = serde_json::json!({"instabox-bridge": "amp", "instabox-ades": "amp"});
+        let (server, base) = amp_server(md, amp_installed()).await;
+        let (core, opened) = amp_core(&base, true);
+        core.refresh(false).await;
+        core.open_in_ade("m1", Some(Ade::Amp)).await.unwrap();
+        // The terminal takes the focus: each Open holds the popover under its own number.
+        assert_eq!(core.lock().data.open_holds.len(), 1);
+        core.open_in_ade("m1", Some(Ade::Amp)).await.unwrap();
+        assert_eq!(core.lock().data.open_holds.len(), 2);
+        assert!(core.holds_popover());
+        assert_eq!(*opened.lock().unwrap(), [AMP_TERMINAL, AMP_TERMINAL]);
+        let r = requests(&server).await;
+        assert!(!r.iter().any(|x| x.ends_with("/exec")), "{r:?}");
+        assert!(!r.iter().any(|x| x.starts_with("PATCH")), "{r:?}");
+        // One ordinary token, made once and then reused.
+        assert_eq!(r.iter().filter(|x| x.ends_with("/ssh-tokens")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_sandbox_in_amp_mode_gets_amp_and_opens_in_a_terminal() {
+        let (server, base) = amp_server(serde_json::json!({}), amp_installed()).await;
+        let (core, opened) = amp_core(&base, true);
+        core.create_sandbox(CreateArgs {
+            name: "dev 1".into(),
+            snapshot_id: None,
+            vcpus: 2,
+            mem_mib: 4096,
+            auto_suspend_after_seconds: Some(1800),
+            ade: Some(Ade::Amp),
+        })
+        .await
+        .unwrap();
+        assert!(core.state().next_steps.is_empty());
+        assert_eq!(*opened.lock().unwrap(), [AMP_TERMINAL]);
+        let r = requests(&server).await;
+        assert_eq!(r.iter().filter(|x| x.ends_with("/exec")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn amp_touches_nothing_without_an_ssh_client() {
+        for (md, open) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"instabox-bridge": "amp"}), true),
+        ] {
+            let (server, base) = amp_server(md, amp_installed()).await;
+            let (core, opened) = amp_core(&base, false);
+            core.refresh(false).await;
+            let e = if open {
+                core.open_in_ade("m1", Some(Ade::Amp)).await
+            } else {
+                core.connect_sandbox("m1", Some(Ade::Amp)).await
+            }
+            .unwrap_err();
+            assert_eq!(e.message, ade::amp::MISSING, "{open}");
+            assert!(opened.lock().unwrap().is_empty(), "nothing opened");
+            // A failed Open opened nothing, so it ended its own hold.
+            assert!(core.lock().data.open_holds.is_empty(), "{open}");
+            let r = requests(&server).await;
+            assert!(
+                !r.iter().any(|x| x.ends_with("/ssh-tokens")
+                    || x.ends_with("/exec")
+                    || x.ends_with("/resume")
+                    || x.starts_with("PATCH")),
+                "{open}: {r:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_amp_setup_shows_its_plain_error_and_opens_no_terminal() {
+        let answer = serde_json::json!({
+            "stdout": "",
+            "stderr": "curl: (28) Operation timed out after 60001 milliseconds\nCould not download Amp's install script.\n",
+            "exitCode": 1
+        });
+        let (server, base) = amp_server(serde_json::json!({}), answer).await;
+        let (core, opened) = amp_core(&base, true);
+        core.refresh(false).await;
+        let e = core
+            .connect_sandbox("m1", Some(Ade::Amp))
+            .await
+            .unwrap_err();
+        assert!(
+            e.message
+                .contains("Could not download Amp's install script."),
+            "{e:?}"
+        );
         assert!(opened.lock().unwrap().is_empty());
         let r = requests(&server).await;
         assert!(
