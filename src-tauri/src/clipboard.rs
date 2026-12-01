@@ -23,8 +23,8 @@ pub trait Clipboard: Send + Sync {
     fn write(&self, text: &str) -> Result<(), String>;
 }
 
-/// `pbpaste` and `pbcopy` on macOS, Windows PowerShell's `Get-Clipboard` and `Set-Clipboard`
-/// on Windows. Other platforms have no clipboard here yet.
+/// `pbpaste` and `pbcopy` on macOS, Windows PowerShell's `Get-Clipboard` and Windows Forms'
+/// clipboard on Windows. Other platforms have no clipboard here yet.
 pub struct SystemClipboard;
 
 /// Windows PowerShell, by its path, so no other `powershell.exe` on PATH runs.
@@ -83,16 +83,22 @@ impl Clipboard for SystemClipboard {
         #[cfg(windows)]
         {
             // The text comes on stdin, never on the command line, which other programs can read.
+            // It is kept out of Windows' clipboard history and cloud clipboard, which would keep
+            // a pairing link past its clearing.
             let mut cmd = powershell();
             cmd.arg(
                 "[Console]::InputEncoding = [Text.Encoding]::UTF8; \
+                 Add-Type -AssemblyName System.Windows.Forms; \
                  $t = [Console]::In.ReadToEnd(); \
-                 if ($t.Length -eq 0) { Set-Clipboard -Value $null } else { Set-Clipboard -Value $t }",
+                 if ($t.Length -eq 0) { [Windows.Forms.Clipboard]::Clear(); exit 0 }; \
+                 $no = [BitConverter]::GetBytes([int32]0); \
+                 $d = New-Object Windows.Forms.DataObject; \
+                 $d.SetText($t); \
+                 $d.SetData('CanIncludeInClipboardHistory', [IO.MemoryStream]::new($no)); \
+                 $d.SetData('CanUploadToCloudClipboard', [IO.MemoryStream]::new($no)); \
+                 [Windows.Forms.Clipboard]::SetDataObject($d, $true)",
             );
-            return write_result(
-                "Set-Clipboard",
-                run_with_input(cmd, text.as_bytes(), TIMEOUT),
-            );
+            return write_result("PowerShell", run_with_input(cmd, text.as_bytes(), TIMEOUT));
         }
         #[allow(unreachable_code)]
         if !cfg!(target_os = "macos") {
