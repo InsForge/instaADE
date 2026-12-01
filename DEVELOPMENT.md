@@ -90,7 +90,7 @@ A pull request can get a signed InstaADE Preview, which installs next to InstaAD
 
 1. Add the `preview-build` label. The pull request's author must be in `.github/PREVIEW_AUTHORS`.
 2. **Preview build** (`.github/workflows/preview.yml`) builds the app from the pull request without secrets.
-3. **Preview publish** (`.github/workflows/preview-publish.yml`) runs main's code only. It checks the author and the build, signs and notarizes the macOS app, takes the label off, and puts the files on the `instabox-preview` prerelease. The pull request gets a comment with the links.
+3. **Preview publish** (`.github/workflows/preview-publish.yml`) runs main's code only. It checks the author and the build, signs and notarizes the macOS app and its `.dmg`, takes the label off, and puts the files on the `instabox-preview` prerelease. The pull request gets a comment with the links.
 4. To build a newer commit, add the label again. Closing the pull request deletes its files.
 
 Preview publish runs from `main`, so a change to it takes effect only after it merges. The Windows installer is not signed yet.
@@ -101,7 +101,7 @@ Repository admins cut releases.
 
 1. Bump the version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`, and merge that through a pull request.
 2. Push a `vX.Y.Z` tag on `main`. Only admins may push `v*` tags.
-3. **Release** (`.github/workflows/release.yml`) makes a draft GitHub release. It builds the signed and notarized `.dmg` files for Apple silicon and Intel and the Windows installer, checks the signatures, and uploads them to the draft with the updater files.
+3. **Release** (`.github/workflows/release.yml`) makes a draft GitHub release. It builds the `.dmg` files for Apple silicon and Intel and the Windows installer. Tauri signs, notarizes and staples the app, and signs the `.dmg`. The workflow then notarizes each `.dmg` and staples its ticket to it, since macOS reports a downloaded `.dmg` without its own ticket as damaged. It checks the signatures and tickets of each `.dmg` and of the app in it, and uploads the files to the draft with the updater files.
 4. When all three builds are done, it uploads `latest.json` and publishes the release. From then on, the app offers the release. When a build fails, the release stays a draft and the app keeps offering the release before. Re-run the failed jobs to finish it.
 
 The signing secrets live in two environments: `release`, which only `v*` tags may use, and `preview`, which only `main` may use. Never add them at the repository level.
