@@ -53,6 +53,17 @@ export const pairs = (id: AdeId) => id === "t3";
  * OpenSSH client, which the back end reports as the ADE's version. */
 export const inTerminal = (id: AdeId) => id === "herdr";
 
+/** The own app of a terminal ADE, which Open uses in place of the terminal when it is here. */
+const TERMINAL_APPS: Partial<Record<AdeId, string>> = { herdr: "Herdr Desktop" };
+
+/** The name and version of the ADE's own app when Open uses it in place of the terminal (Herdr
+ * Desktop on this computer); null when Open uses the terminal. */
+export function terminalApp(state: AppState, id: AdeId): { name: string; version: string } | null {
+  const name = TERMINAL_APPS[id];
+  const version = localAde(state, id)?.appVersion;
+  return name && version ? { name, version } : null;
+}
+
 /** True when the ADE's app is on this computer, so it can open sandboxes here. */
 export const onThisComputer = (state: AppState, id: AdeId) => localAde(state, id)?.version != null;
 

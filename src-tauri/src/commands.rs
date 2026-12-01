@@ -90,11 +90,18 @@ pub async fn refresh_t3(core: Shared<'_>) -> Res<()> {
 /// paired again), cmux (its link, with an SSH token), Orca (its SSH host, then the app; what
 /// to do next in Orca goes on the sandbox, `AppState::next_steps`), Paradev (the sandbox is
 /// woken, then its host opens), Paseo (like Orca, and its address is copied) or Herdr (the
-/// sandbox is woken, then a terminal runs Herdr there over SSH). A sandbox without the ADE
-/// gets it first.
+/// sandbox is woken, then Herdr Desktop shows it, or without that app a terminal runs Herdr
+/// there over SSH). A sandbox without the ADE gets it first.
 #[tauri::command]
 pub async fn open_in_t3(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {
     core.inner().clone().open_in_ade(&id, ade).await
+}
+
+/// Opens a terminal ADE (Herdr) on the sandbox in a terminal over SSH, even when its own app
+/// (Herdr Desktop) is on this computer.
+#[tauri::command]
+pub async fn open_ade_in_terminal(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {
+    core.inner().clone().open_ade_in_terminal(&id, ade).await
 }
 
 /// Done on the next step in the ADE on the sandbox (`AppState::next_steps`).

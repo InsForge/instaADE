@@ -17,7 +17,8 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::ade::{
-    self, Ade, HostAdded, HostSeen, HostSession, Open, Project, ProjectAsk, SshLogin,
+    self, Ade, HostAdded, HostSeen, HostSession, MachineAdded, MachineLogin, MachineShown, Open,
+    Project, ProjectAsk, SshLogin,
 };
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
@@ -43,8 +44,8 @@ use crate::t3proxy;
 use crate::updater::UpdateView;
 
 const DEFAULT_API: &str = "https://api.instabox.sh";
-/// A sandbox with an InstaADE SSH host (Orca, Paseo) gets a new background token once the
-/// stored one has fewer days left than this, so the host keeps working without a click.
+/// A sandbox with an InstaADE SSH host (Orca, Paseo, Herdr Desktop) gets a new background token
+/// once the stored one has fewer days left than this, so the host keeps working without a click.
 const HOST_TOKEN_RENEW_DAYS: i64 = 7;
 const VISIBLE_REFRESH: Duration = Duration::from_secs(5);
 const HIDDEN_REFRESH: Duration = Duration::from_secs(30);
@@ -85,6 +86,12 @@ pub type HostSessions = Arc<dyn Fn(Ade, &Path, &str, &str) -> HostSession + Send
 /// and kill its CLI once the flag is set (`ade::Projects::run`).
 pub type HostProjects =
     Arc<dyn Fn(Ade, &Path, &str, &RepoName, ProjectAsk, &AtomicBool) -> Project + Send + Sync>;
+/// Has a terminal ADE's own app at a path add the sandbox's SSH host as one of its machines
+/// (`ade::TerminalApp::add`).
+pub type MachineAdder = Arc<dyn Fn(Ade, &Path, &MachineLogin<'_>) -> MachineAdded + Send + Sync>;
+/// Has a terminal ADE's own app at a path show the machine with a name, in its space with a
+/// title (`ade::TerminalApp::show`).
+pub type MachineShower = Arc<dyn Fn(Ade, &Path, &str, &str) -> MachineShown + Send + Sync>;
 
 /// How often a watch asks the ADE's app about a next step's host. The call stays on this
 /// computer and takes about 0.2 seconds.
@@ -140,6 +147,32 @@ fn host_project(
             ..
         }) => (projects.run)(app, host_id, repo, ask, stop),
         _ => Project::NotTried("its app has no projects"),
+    }
+}
+
+/// Where a terminal ADE's own app is (Herdr Desktop), checked or not. None: not installed.
+fn terminal_app_here(ade: Ade) -> Option<PathBuf> {
+    ade.terminal_app().and_then(|a| (a.locate)())
+}
+
+/// True when the terminal ADE's own app at `app` passes its check.
+fn terminal_app_real(ade: Ade, app: &Path) -> bool {
+    ade.terminal_app().is_some_and(|a| (a.verify)(app))
+}
+
+/// Has the terminal ADE's own app add the sandbox as a machine (Herdr Desktop).
+fn add_machine(ade: Ade, app: &Path, login: &MachineLogin<'_>) -> MachineAdded {
+    match ade.terminal_app() {
+        Some(a) => (a.add)(app, login),
+        None => MachineAdded::Failed(format!("{} has no app of its own", ade.name())),
+    }
+}
+
+/// Has the terminal ADE's own app show the machine (Herdr Desktop).
+fn show_machine(ade: Ade, app: &Path, machine: &str, title: &str) -> MachineShown {
+    match ade.terminal_app() {
+        Some(a) => (a.show)(app, machine, title),
+        None => MachineShown::Failed(format!("{} has no app of its own", ade.name())),
     }
 }
 
@@ -205,6 +238,10 @@ pub struct AdeView {
     /// The desktop app's version; None when it is not found on this computer.
     pub version: Option<String>,
     pub download_url: &'static str,
+    /// The version of the ADE's own app that opens its sandboxes in place of the terminal
+    /// (Herdr Desktop), when it is on this computer and passes its check. None otherwise, and
+    /// for every ADE without one.
+    pub app_version: Option<String>,
 }
 
 impl AdeView {
@@ -215,6 +252,7 @@ impl AdeView {
             short_name: ade.short_name(),
             version,
             download_url: ade.download_url(),
+            app_version: None,
         }
     }
 }
@@ -243,7 +281,7 @@ pub struct T3SwitchView {
 pub struct NextStepView {
     pub sandbox_id: String,
     pub ade: Ade,
-    /// The alias of the sandbox's SSH host (Orca, Paseo). None for Paradev.
+    /// The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop). None for Paradev.
     pub alias: Option<String>,
     /// What the user adds the host by in the app (Paseo's `ssh://<alias>`). It holds no token.
     pub address: Option<String>,
@@ -252,8 +290,8 @@ pub struct NextStepView {
     /// which the UI does not know. None: the step is not followed, since the app cannot be
     /// asked, does not answer, or the watch ended.
     pub seen: Option<HostSeen>,
-    /// Which step of a host ADE (Paradev) once its host runs. None: the ADE's first step, such
-    /// as setting the host up.
+    /// Which step of a host ADE (Paradev) once its host runs, or Herdr's in Herdr Desktop. None:
+    /// the ADE's first step, such as setting the host up.
     pub kind: Option<StepKind>,
     /// `StepKind::AddRepo`: the repo the user chose in InstaADE and how its clone goes
     /// (`Core::open_repo`). None: none chosen yet, or the user cancelled.
@@ -284,7 +322,8 @@ pub enum RepoStatus {
     Failed,
 }
 
-/// A host ADE's step once its host runs (`NextStepView::kind`).
+/// Which step of an ADE (`NextStepView::kind`): a host ADE's once its host runs, or a terminal
+/// ADE's in its own app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepKind {
@@ -292,6 +331,8 @@ pub enum StepKind {
     AddRepo,
     /// The session could not be made: git on the sandbox has no name or email.
     GitIdentity,
+    /// Herdr Desktop has no herdr-core yet: install it there, then Open again.
+    InstallCore,
 }
 
 impl NextStepView {
@@ -891,6 +932,14 @@ impl AppState {
         }
     }
 
+    /// Records the version of `ade`'s own app found and checked on this computer (Herdr
+    /// Desktop); None: not found, or it failed its check. Only for an ADE listed already.
+    pub fn set_app_version(&mut self, ade: Ade, version: Option<String>) {
+        if let Some(a) = self.ades.iter_mut().find(|a| a.id == ade) {
+            a.app_version = version;
+        }
+    }
+
     /// The state after sign-out: what belongs to the account is gone.
     pub fn signed_out(&self) -> AppState {
         AppState {
@@ -1158,6 +1207,13 @@ pub struct Core {
     /// Finds or adds a repo as a project in a host ADE's app (`open_repo`); a test puts its own
     /// in place.
     projects: HostProjects,
+    /// A terminal ADE's own app (Herdr Desktop): `TerminalApp::locate` and `verify`, and its
+    /// CLIs that add the sandbox as a machine and show it (`open_terminal_app`); a test puts
+    /// its own in place.
+    app_locate: Locator,
+    app_verify: Verifier,
+    machines: MachineAdder,
+    spaces: MachineShower,
     /// Numbers the watches, so each is told apart from those before it.
     watches: std::sync::atomic::AtomicU64,
     /// Numbers the Opens in an ADE, so each holds the popover as its own (`open_in_ade`).
@@ -1293,6 +1349,43 @@ fn not_verified(ade: Ade) -> ErrorView {
     ))
 }
 
+/// The name of a terminal ADE's own app, such as "Herdr Desktop".
+fn app_name(ade: Ade) -> &'static str {
+    ade.terminal_app().map_or(ade.name(), |a| a.name)
+}
+
+/// Where the user opens a terminal ADE in the terminal when its own app fails.
+fn terminal_way(ade: Ade) -> String {
+    format!(
+        "To use the terminal, click Terminal next to {} in the sandbox's details",
+        ade.name()
+    )
+}
+
+/// A terminal ADE's own app (Herdr Desktop) fails its check, or is gone since it passed.
+fn app_not_verified(ade: Ade) -> ErrorView {
+    ErrorView::other(format!(
+        "Could not verify the {} app. Install it again from its official download. {}.",
+        app_name(ade),
+        terminal_way(ade)
+    ))
+}
+
+/// A terminal ADE's own app (Herdr Desktop) could not `what`, for the reason `why`.
+fn app_failed(ade: Ade, what: &str, why: &str) -> ErrorView {
+    let why = why.trim_end_matches('.');
+    ErrorView::other(format!(
+        "{} could not {what}: {why}. {}.",
+        app_name(ade),
+        terminal_way(ade)
+    ))
+}
+
+/// Only a terminal ADE opens in the terminal (`open_ade_in_terminal`).
+fn terminal_only(ade: Ade) -> ErrorView {
+    ErrorView::other(format!("{} does not open in a terminal", ade.name()))
+}
+
 /// A host ADE (Paradev) opens through `open_host`, never by a link.
 fn host_not_link(ade: Ade) -> ErrorView {
     ErrorView::other(format!("{} runs sandboxes as hosts", ade.name()))
@@ -1356,6 +1449,10 @@ impl Core {
             adder: Arc::new(add_host),
             sessions: Arc::new(host_session),
             projects: Arc::new(host_project),
+            app_locate: Arc::new(terminal_app_here),
+            app_verify: Arc::new(terminal_app_real),
+            machines: Arc::new(add_machine),
+            spaces: Arc::new(show_machine),
             watches: std::sync::atomic::AtomicU64::new(0),
             opens: std::sync::atomic::AtomicU64::new(0),
             clipboard: Arc::new(SecretClipboard::system()),
@@ -1402,6 +1499,28 @@ impl Core {
         self.adder = Arc::new(|_, _, _, _| HostAdded::NotTried("a test app has no CLI"));
         self.sessions = Arc::new(|_, _, _, _| HostSession::NotTried("a test app has no CLI"));
         self.projects = Arc::new(|_, _, _, _, _, _| Project::NotTried("a test app has no CLI"));
+        // A test computer has no Herdr Desktop, so Herdr opens in the terminal.
+        self.app_locate = Arc::new(|_| None);
+        self.app_verify = Arc::new(|_, _| false);
+        self.machines = Arc::new(|_, _, _| MachineAdded::Failed("a test app has no CLI".into()));
+        self.spaces = Arc::new(|_, _, _, _| MachineShown::Failed("a test app has no CLI".into()));
+        self
+    }
+
+    /// Test only: finds a terminal ADE's own app with `locate`, checks it with `verify`, and
+    /// adds and shows the machine with `machines` and `spaces` instead of its CLIs.
+    #[cfg(test)]
+    fn with_terminal_app(
+        mut self,
+        locate: Locator,
+        verify: Verifier,
+        machines: MachineAdder,
+        spaces: MachineShower,
+    ) -> Core {
+        self.app_locate = locate;
+        self.app_verify = verify;
+        self.machines = machines;
+        self.spaces = spaces;
         self
     }
 
@@ -1819,10 +1938,13 @@ impl Core {
     // ---- launch and refresh ----
 
     pub async fn start(self: &Arc<Self>) {
-        let found = detect_local().await;
+        let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
         self.update(|i| {
             for (ade, v) in found {
                 i.state.set_desktop(ade, v);
+            }
+            for (ade, v) in apps {
+                i.state.set_app_version(ade, v);
             }
         });
         let since = self.account();
@@ -1874,7 +1996,8 @@ impl Core {
                 client.templates(),
                 client.snapshots()
             );
-            Some((me, orgs, templates, snapshots, detect_local().await))
+            let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
+            Some((me, orgs, templates, snapshots, found, apps))
         } else {
             None
         };
@@ -1910,7 +2033,10 @@ impl Core {
                 Err(e) => failure = Some(e.into()),
             }
             let mut found = Vec::new();
-            if let Some((me, orgs, templates, snapshots, desktop)) = account_reads {
+            if let Some((me, orgs, templates, snapshots, desktop, apps)) = account_reads {
+                for (ade, v) in apps {
+                    i.state.set_app_version(ade, v);
+                }
                 match me {
                     Ok(v) => i.data.me = Some(v),
                     Err(e) => failure = Some(e.into()),
@@ -1983,10 +2109,35 @@ impl Core {
     /// Looks for the ADEs' desktop apps on this computer now (the "Check again" button),
     /// instead of waiting for the next full refresh.
     pub async fn refresh_ades(self: &Arc<Self>) -> Res<()> {
-        let found = detect_local().await;
-        let jobs = self.update(|i| i.set_desktop_versions(found));
+        let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
+        let jobs = self.update(|i| {
+            for (ade, v) in apps {
+                i.state.set_app_version(ade, v);
+            }
+            i.set_desktop_versions(found)
+        });
         self.spawn_sync(jobs);
         Ok(())
+    }
+
+    /// The version of each terminal ADE's own app on this computer (Herdr Desktop), found and
+    /// checked off the async runtime. None: not found, or it fails its check.
+    async fn detect_apps(&self) -> Vec<(Ade, Option<String>)> {
+        let mut found = Vec::new();
+        for ade in ade::local() {
+            let Some(app) = ade.terminal_app() else {
+                continue;
+            };
+            let version = match self.terminal_app(ade).await {
+                Some((at, true)) => tokio::task::spawn_blocking(move || (app.version)(&at).ok())
+                    .await
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            found.push((ade, version));
+        }
+        found
     }
 
     /// `refresh`, then syncs the sandboxes after a desktop version change in the background. A
@@ -2477,7 +2628,7 @@ impl Core {
         };
         let r = async {
             if let Open::Terminal(_) = ade.open() {
-                return self.open_terminal(ade, id, account).await;
+                return self.open_terminal(ade, id, account, false).await;
             }
             if let Open::Host(_) = ade.open() {
                 // The app is checked before the sandbox wakes, and again right before it gets
@@ -3170,7 +3321,227 @@ impl Core {
         })
     }
 
-    /// Opens a terminal ADE (Herdr) on sandbox `id`: the user's terminal opens with an SSH
+    /// Opens a terminal ADE (Herdr) on sandbox `id`: in its own app when that is on this
+    /// computer (`open_terminal_app`), else in the user's terminal (`open_terminal_login`). An
+    /// app with the ADE's identifier that fails its check opens nothing, and the error says so:
+    /// Open never falls back to the terminal by itself, which stays one click away
+    /// (`open_ade_in_terminal`). `connect`: as for `open_link`.
+    async fn open_terminal(
+        self: &Arc<Self>,
+        ade: Ade,
+        id: &str,
+        account: u64,
+        connect: bool,
+    ) -> Res<()> {
+        match self.terminal_app(ade).await {
+            None => self.open_terminal_login(ade, id, account).await,
+            Some((_, true)) => self.open_terminal_app(ade, id, account, connect).await,
+            Some((_, false)) => Err(app_not_verified(ade)),
+        }
+    }
+
+    /// The terminal ADE's own app on this computer, and whether it passes its check, found and
+    /// checked now, off the async runtime. None: not installed.
+    async fn terminal_app(&self, ade: Ade) -> Option<(PathBuf, bool)> {
+        let (locate, verify) = (self.app_locate.clone(), self.app_verify.clone());
+        tokio::task::spawn_blocking(move || {
+            locate(ade).map(|app| {
+                let ok = verify(ade, &app);
+                (app, ok)
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The terminal ADE's own app, found and checked now. An error when it is gone or fails
+    /// its check: the Open started in the app, so it does not turn to the terminal.
+    async fn checked_terminal_app(&self, ade: Ade) -> Res<PathBuf> {
+        match self.terminal_app(ade).await {
+            Some((app, true)) => Ok(app),
+            _ => Err(app_not_verified(ade)),
+        }
+    }
+
+    /// Opens running or sleeping sandbox `id` in the terminal ADE's own app, which just passed
+    /// its check (Herdr Desktop):
+    /// 1. The sandbox wakes: the app's SSH connection does not wake it.
+    /// 2. The app is checked again, since the wake can take minutes. The sandbox's background
+    ///    token goes into its SSH host in the user's SSH config (`ssh_config::write_host`), as
+    ///    for Orca and Paseo: the app stays connected by itself, so its connection must not keep
+    ///    the sandbox awake.
+    /// 3. The app's CLI (herdr-core) adds that host as one of its machines, by its alias, off
+    ///    the async runtime. The token goes on no command line.
+    /// 4. The app is checked again, since the CLI can run for minutes, and only the app that
+    ///    passes is started, by its path. It then shows the machine's space, found or made.
+    ///
+    /// Without herdr-core, the app starts and offers to install it, and the sandbox gets a next
+    /// step that says to Open again afterwards. A CLI that fails opens nothing, and the error
+    /// says why. `connect`: as for `open_link`.
+    async fn open_terminal_app(
+        self: &Arc<Self>,
+        ade: Ade,
+        id: &str,
+        account: u64,
+        connect: bool,
+    ) -> Res<()> {
+        let name = app_name(ade);
+        let (client, listed) = self
+            .read_in(account, |i| {
+                let listed = i
+                    .data
+                    .machines
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map_or_else(|| id.to_string(), |m| m.name.clone());
+                i.client.clone().map(|c| (c, listed))
+            })
+            .flatten()
+            .ok_or_else(account_changed)?;
+        let m = sandbox::ensure_running(&client, id)
+            .await
+            .map_err(ErrorView::from)?;
+        let title = if m.name.is_empty() { listed } else { m.name };
+        let app = self.checked_terminal_app(ade).await?;
+        let kind = Kind::Background;
+        let t = ssh::token(&client, &*self.ssh, id, kind, &self.gate(account))
+            .await
+            .map_err(ErrorView::from)?;
+        self.note_ordinary(kind, &t);
+        // Written only while the account is current, so a sign-out leaves no token.
+        let alias = guarded(&self.gate(account), || {
+            ssh_config::write_host(&self.home, id, &title, &t)
+        })
+        .ok_or_else(account_changed)?
+        .map_err(|e| {
+            ErrorView::other(format!(
+                "Could not add the sandbox to your SSH config: {e:#}"
+            ))
+        })?;
+        let machines = self.machines.clone();
+        let (at, host, machine_name, token) =
+            (app.clone(), alias.clone(), title.clone(), t.token.clone());
+        let added = tokio::task::spawn_blocking(move || {
+            let login = MachineLogin {
+                alias: &host,
+                name: &machine_name,
+                secret: &token,
+            };
+            machines(ade, &at, &login)
+        })
+        .await
+        .unwrap_or_else(|_| MachineAdded::Failed("The CLI run stopped".into()));
+        // The CLI ran, for minutes when it copied herdr-core to the sandbox: the app is found
+        // and checked again before it starts.
+        let app = self.checked_terminal_app(ade).await?;
+        let machine = match added {
+            MachineAdded::Ready(machine) => machine,
+            MachineAdded::NoCore => {
+                self.log(format!(
+                    "{name}: herdr-core is not on this computer, so {name} offers to install it"
+                ));
+                let done = self
+                    .read_in(account, |i| {
+                        i.data.steps_done.contains(&(id.to_string(), ade))
+                    })
+                    .ok_or_else(account_changed)?;
+                let shown = connect || !done;
+                if shown {
+                    let step = NextStepView {
+                        sandbox_id: id.to_string(),
+                        ade,
+                        alias: Some(alias),
+                        address: None,
+                        seen: None,
+                        kind: Some(StepKind::InstallCore),
+                        repo: None,
+                    };
+                    self.show_next_step(account, step, connect)?;
+                }
+                let opened = self.open_with(account, &app.to_string_lossy(), None);
+                if opened.is_err() && shown {
+                    self.drop_next_step(account, id, ade);
+                }
+                return opened;
+            }
+            MachineAdded::Failed(why) => {
+                self.log(format!("{name}: could not add sandbox {id}: {why}"));
+                return Err(app_failed(ade, "add the sandbox", &why));
+            }
+        };
+        // herdr-core has the sandbox: the step that asked to install it is done.
+        self.drop_next_step(account, id, ade);
+        self.open_with(account, &app.to_string_lossy(), None)?;
+        let spaces = self.spaces.clone();
+        let (at, shown_as) = (app.clone(), machine.clone());
+        let shown = tokio::task::spawn_blocking(move || spaces(ade, &at, &shown_as, &title))
+            .await
+            .unwrap_or_else(|_| MachineShown::Failed("The CLI run stopped".into()));
+        match shown {
+            MachineShown::Shown { made } => {
+                if made {
+                    self.log(format!("{name}: made the space of sandbox {id}"));
+                }
+                Ok(())
+            }
+            MachineShown::Failed(why) => {
+                self.log(format!("{name}: could not show sandbox {id}: {why}"));
+                Err(app_failed(ade, "show the sandbox", &why))
+            }
+        }
+    }
+
+    /// Open Herdr in Terminal, from the sandbox's details: a terminal ADE (Herdr) opens in the
+    /// user's terminal (`open_terminal_login`) even when its own app is on this computer, for
+    /// a user who prefers the terminal or whose app failed. Only for a sandbox that has the
+    /// ADE. Like any Open, it holds the popover, and one that fails holds nothing
+    /// (`open_in_ade`).
+    pub async fn open_ade_in_terminal(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
+        let account = self.account();
+        let number = self.hold_for_open(account);
+        let r = self.open_ade_in_terminal_now(id, asked).await;
+        if r.is_err() {
+            self.release_open(account, number);
+        }
+        r
+    }
+
+    async fn open_ade_in_terminal_now(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
+        let snapshot = self.signed_in_with(|i| {
+            let ade = asked.or_else(|| i.data.ade_of(id));
+            (ade, ade.is_some_and(|a| i.data.ades_of(id).contains(&a)))
+        });
+        let (account, ade, has) = match snapshot {
+            Ok((_, account, (ade, has))) => (account, ade, has),
+            Err(e) => return self.settle(Err(e)),
+        };
+        let ade = match ade {
+            Some(a) if matches!(a.open(), Open::Terminal(_)) => a,
+            Some(a) => {
+                return self.settle_in(account, Err(terminal_only(a)));
+            }
+            None => return self.settle_in(account, Err(unknown_ade())),
+        };
+        if !has {
+            return self.settle_in(
+                account,
+                Err(ErrorView::other(format!(
+                    "{} is not on this sandbox yet. Install it first.",
+                    ade.name()
+                ))),
+            );
+        }
+        let out = self
+            .act(account, self.open_terminal_login(ade, id, account))
+            .await;
+        if out.is_ok() {
+            self.finish_claude_onboarding(ade, id, account);
+        }
+        out
+    }
+
+    /// Opens a terminal ADE (Herdr) on sandbox `id` in the user's terminal, with an SSH
     /// session that runs the ADE on the sandbox. The OpenSSH client is looked for first, then
     /// the sandbox wakes, since the SSH gateway refuses a paused one. The client is looked for
     /// again right before the token, since the wake can take minutes, and the one found then is
@@ -3179,7 +3550,7 @@ impl Core {
     /// Terminal, and goes to that client only, on its command line, never through the SSH host
     /// Orca and Paseo use. A host or token that is not plain opens nothing
     /// (`ssh::terminal_args`).
-    async fn open_terminal(self: &Arc<Self>, ade: Ade, id: &str, account: u64) -> Res<()> {
+    async fn open_terminal_login(self: &Arc<Self>, ade: Ade, id: &str, account: u64) -> Res<()> {
         let Open::Terminal(t) = ade.open() else {
             return Err(ErrorView::other(format!(
                 "{} does not open in a terminal",
@@ -3703,7 +4074,7 @@ impl Core {
                             .await
                     }
                     _ if matches!(ade.open(), Open::Terminal(_)) => {
-                        self.open_terminal(ade, &c.machine_id, account).await
+                        self.open_terminal(ade, &c.machine_id, account, true).await
                     }
                     Some(link) => {
                         match self.t3_proxy_for(ade, &c.machine_id, Some(version)).await {
@@ -5693,7 +6064,8 @@ mod tests {
             j["ades"],
             serde_json::json!([{
                 "id": "t3", "name": "T3 Code", "shortName": "T3", "version": "0.1.10",
-                "downloadUrl": "https://github.com/pingdotgg/t3code/releases/latest"
+                "downloadUrl": "https://github.com/pingdotgg/t3code/releases/latest",
+                "appVersion": null
             }])
         );
         s.set_desktop(Ade::T3, None);
@@ -9974,6 +10346,374 @@ mod tests {
             "before the wake and before the token"
         );
         assert_eq!(*opened.lock().unwrap(), [HERDR_TERMINAL]);
+    }
+
+    /// A signed-in core with a recording opener, the OpenSSH client and a Herdr Desktop app that
+    /// adds the machine as `added` says and shows it as `shown` says (both can change during a
+    /// test). `checks` answers each check of the app in turn, and its last answer stays.
+    struct DesktopCore {
+        core: Arc<Core>,
+        opened: Arc<Mutex<Vec<String>>>,
+        /// Each call of the app's CLIs, as `add <alias> | <name> | <secret> | opened <n>` (n:
+        /// what had opened by then) and `show <machine> | <title>`.
+        calls: Arc<Mutex<Vec<String>>>,
+        added: Arc<Mutex<MachineAdded>>,
+        shown: Arc<Mutex<MachineShown>>,
+        app: String,
+        home: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+    }
+
+    fn desktop_core(base: &Url, checks: Vec<bool>) -> DesktopCore {
+        let dir = tempfile::tempdir().unwrap();
+        let app =
+            ade::herdr_desktop::test_bundle(dir.path(), ade::herdr_desktop::BUNDLE_ID, "0.1.18");
+        let home = tempfile::tempdir().unwrap();
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(ssh_config::SyncedStore::new(
+                MemorySshStore::default(),
+                home.path().to_path_buf(),
+            )),
+            home.path().to_path_buf(),
+        );
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let added = Arc::new(Mutex::new(MachineAdded::Ready("dev-1".into())));
+        let shown = Arc::new(Mutex::new(MachineShown::Shown { made: true }));
+        let checks = Arc::new(Mutex::new(std::collections::VecDeque::from(checks)));
+        let found = app.clone();
+        let (add_log, show_log, seen) = (calls.clone(), calls.clone(), opened.clone());
+        let (add_as, show_as) = (added.clone(), shown.clone());
+        let core = Arc::new(
+            core.with_apps(
+                Arc::new(|ade| (ade == Ade::Herdr).then(|| PathBuf::from(HERDR_SSH))),
+                Arc::new(|ade, path| ade.verify(path)),
+            )
+            .with_terminal_app(
+                Arc::new(move |ade| (ade == Ade::Herdr).then(|| found.clone())),
+                Arc::new(move |ade, path| {
+                    let mut c = checks.lock().unwrap();
+                    let ok = if c.len() > 1 {
+                        c.pop_front().unwrap()
+                    } else {
+                        c.front().copied().unwrap_or(true)
+                    };
+                    ade == Ade::Herdr && ade::herdr_desktop::verify_with(path, |_| ok)
+                }),
+                Arc::new(move |_, _, login: &MachineLogin<'_>| {
+                    add_log.lock().unwrap().push(format!(
+                        "add {} | {} | {} | opened {}",
+                        login.alias,
+                        login.name,
+                        login.secret,
+                        seen.lock().unwrap().len()
+                    ));
+                    add_as.lock().unwrap().clone()
+                }),
+                Arc::new(move |_, _, machine: &str, title: &str| {
+                    show_log
+                        .lock()
+                        .unwrap()
+                        .push(format!("show {machine} | {title}"));
+                    show_as.lock().unwrap().clone()
+                }),
+            ),
+        );
+        sign_in_as(&core, base, 7);
+        core.update(|i| {
+            i.state
+                .set_desktop(Ade::Herdr, Some("OpenSSH 10.3p1".into()))
+        });
+        DesktopCore {
+            core,
+            opened,
+            calls,
+            added,
+            shown,
+            app: app.display().to_string(),
+            home,
+            _dir: dir,
+        }
+    }
+
+    /// The step Herdr leaves when Herdr Desktop has no herdr-core.
+    fn install_core_step() -> NextStepView {
+        NextStepView {
+            kind: Some(StepKind::InstallCore),
+            ..host_step("m1", Ade::Herdr, None)
+        }
+    }
+
+    fn holds(core: &Core) -> usize {
+        core.lock().data.open_holds.len()
+    }
+
+    #[tokio::test]
+    async fn open_in_herdr_with_herdr_desktop_wakes_the_sandbox_and_shows_it_there() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
+        let (server, base) = herdr_server(md.clone(), herdr_installed()).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/m1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "m1", "name": "dev 1", "state": "suspended",
+                "template": {"id": "agent-browser"}, "spec": {"vcpus": 2, "memMiB": 4096},
+                "metadata": md, "orgId": "org-me"
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/resume"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "id": "op1", "machineId": "m1", "type": "resume", "state": "queued", "machine": null
+            })))
+            .mount(&server)
+            .await;
+        let d = desktop_core(&base, vec![true]);
+        d.core.refresh(false).await;
+        d.core.open_in_ade("m1", Some(Ade::Herdr)).await.unwrap();
+        // herdr-core adds the host by its alias before the app starts, and no terminal opens.
+        assert_eq!(*d.opened.lock().unwrap(), std::slice::from_ref(&d.app));
+        assert_eq!(
+            *d.calls.lock().unwrap(),
+            [
+                "add instabox-dev-1 | dev 1 | ibssh_new | opened 0",
+                "show dev-1 | dev 1"
+            ]
+        );
+        // The sandbox wakes before the token, a background one, which goes into the host.
+        let r = requests(&server).await;
+        let at = |p: &str| {
+            r.iter()
+                .position(|x| x == p)
+                .unwrap_or_else(|| panic!("{p}: {r:?}"))
+        };
+        assert!(at("POST /v1/machines/m1/resume") < at("POST /v1/machines/m1/ssh-tokens"));
+        let asked = received(&server)
+            .await
+            .into_iter()
+            .find(|r| r.url.path().ends_with("/ssh-tokens"))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&asked.body).unwrap();
+        assert_eq!(body["background"], true);
+        let hosts =
+            std::fs::read_to_string(d.home.path().join(".ssh").join("instabox").join("config"))
+                .unwrap();
+        assert!(hosts.contains("Host instabox-dev-1\n"), "{hosts}");
+        assert!(hosts.contains("User ibssh_new\n"), "{hosts}");
+        // Nothing runs on the sandbox and its mark stays.
+        assert!(!r.iter().any(|x| x.ends_with("/exec")), "{r:?}");
+        assert!(!r.iter().any(|x| x.starts_with("PATCH")), "{r:?}");
+        let s = d.core.state();
+        assert_eq!((s.error, s.next_steps), (None, vec![]));
+        // Like every Open, it holds the popover.
+        assert_eq!(holds(&d.core), 1);
+        // Claude Code's first-run setup is marked done in the background, as for the terminal.
+        d.core.probes_settled().await;
+        assert!(onboarding_execs(&server).await >= 1);
+    }
+
+    #[tokio::test]
+    async fn herdr_desktop_without_herdr_core_starts_with_a_step_to_install_it() {
+        let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
+        let (_server, base) = herdr_server(md, herdr_installed()).await;
+        let d = desktop_core(&base, vec![true]);
+        *d.added.lock().unwrap() = MachineAdded::NoCore;
+        d.core.refresh(false).await;
+        d.core.open_in_ade("m1", Some(Ade::Herdr)).await.unwrap();
+        // The app starts and offers herdr-core; there is no machine to show yet.
+        assert_eq!(*d.opened.lock().unwrap(), std::slice::from_ref(&d.app));
+        assert_eq!(d.calls.lock().unwrap().len(), 1, "no show");
+        assert_eq!(d.core.state().next_steps, [install_core_step()]);
+        assert_eq!(d.core.state().error, None);
+        // Done: a plain Open shows it no more. A Reconnect shows it again.
+        d.core.dismiss_next_step("m1", Ade::Herdr);
+        d.core.open_in_ade("m1", Some(Ade::Herdr)).await.unwrap();
+        assert!(d.core.state().next_steps.is_empty());
+        d.core
+            .connect_sandbox("m1", Some(Ade::Herdr))
+            .await
+            .unwrap();
+        assert_eq!(d.core.state().next_steps, [install_core_step()]);
+        // Once herdr-core is there, the next Open adds the machine and the step goes.
+        *d.added.lock().unwrap() = MachineAdded::Ready("dev-1".into());
+        d.core.open_in_ade("m1", Some(Ade::Herdr)).await.unwrap();
+        assert!(d.core.state().next_steps.is_empty());
+        assert_eq!(
+            d.calls.lock().unwrap().last().unwrap(),
+            "show dev-1 | dev 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_herdr_desktop_cli_that_fails_says_why_and_never_turns_to_the_terminal() {
+        let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
+        let (_server, base) = herdr_server(md, herdr_installed()).await;
+        let d = desktop_core(&base, vec![true]);
+        *d.added.lock().unwrap() = MachineAdded::Failed(
+            "cannot reach instabox-dev-1: ***@ssh.example.test: Permission denied (publickey)."
+                .into(),
+        );
+        d.core.refresh(false).await;
+        let e = d
+            .core
+            .open_in_ade("m1", Some(Ade::Herdr))
+            .await
+            .unwrap_err();
+        let terminal =
+            "To use the terminal, click Terminal next to Herdr in the sandbox's details.";
+        assert_eq!(
+            e.message,
+            format!(
+                "Herdr Desktop could not add the sandbox: cannot reach instabox-dev-1: \
+                 ***@ssh.example.test: Permission denied (publickey). {terminal}"
+            )
+        );
+        assert_eq!(d.core.state().error, Some(e));
+        assert!(
+            d.opened.lock().unwrap().is_empty(),
+            "no app and no terminal"
+        );
+        assert_eq!(holds(&d.core), 0, "a failed Open holds nothing");
+        // The machine is added, and the app does not show it: the app opened, and the error says
+        // why.
+        *d.added.lock().unwrap() = MachineAdded::Ready("dev-1".into());
+        *d.shown.lock().unwrap() =
+            MachineShown::Failed("its machine dev-1 is unreachable (tried for 60 seconds)".into());
+        let e = d
+            .core
+            .open_in_ade("m1", Some(Ade::Herdr))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            format!(
+                "Herdr Desktop could not show the sandbox: its machine dev-1 is unreachable \
+                 (tried for 60 seconds). {terminal}"
+            )
+        );
+        assert_eq!(*d.opened.lock().unwrap(), std::slice::from_ref(&d.app));
+        assert_eq!(holds(&d.core), 0);
+    }
+
+    #[tokio::test]
+    async fn a_herdr_desktop_that_fails_its_check_wakes_nothing_and_opens_nothing() {
+        let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
+        let (server, base) = herdr_server(md, herdr_installed()).await;
+        let d = desktop_core(&base, vec![false]);
+        d.core.refresh(false).await;
+        let e = d
+            .core
+            .open_in_ade("m1", Some(Ade::Herdr))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "Could not verify the Herdr Desktop app. Install it again from its official \
+             download. To use the terminal, click Terminal next to Herdr in the sandbox's details."
+        );
+        assert!(d.opened.lock().unwrap().is_empty());
+        assert!(d.calls.lock().unwrap().is_empty());
+        let r = requests(&server).await;
+        assert!(
+            !r.iter()
+                .any(|x| x.ends_with("/resume") || x.ends_with("/ssh-tokens")),
+            "{r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_herdr_desktop_that_changes_while_its_cli_runs_opens_nothing() {
+        let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
+        let (_server, base) = herdr_server(md, herdr_installed()).await;
+        // It passes before the wake and before the token, and fails after herdr-core ran.
+        let d = desktop_core(&base, vec![true, true, false]);
+        d.core.refresh(false).await;
+        let e = d
+            .core
+            .open_in_ade("m1", Some(Ade::Herdr))
+            .await
+            .unwrap_err();
+        assert!(
+            e.message
+                .starts_with("Could not verify the Herdr Desktop app."),
+            "{e:?}"
+        );
+        assert_eq!(
+            d.calls.lock().unwrap().len(),
+            1,
+            "the add ran, the show did not"
+        );
+        assert!(d.opened.lock().unwrap().is_empty());
+        assert_eq!(holds(&d.core), 0);
+    }
+
+    #[tokio::test]
+    async fn open_herdr_in_terminal_uses_the_terminal_even_with_herdr_desktop() {
+        let md = serde_json::json!({"instabox-bridge": "herdr", "instabox-ades": "herdr"});
+        let (_server, base) = herdr_server(md, herdr_installed()).await;
+        let d = desktop_core(&base, vec![true]);
+        d.core.refresh(false).await;
+        d.core
+            .open_ade_in_terminal("m1", Some(Ade::Herdr))
+            .await
+            .unwrap();
+        assert_eq!(*d.opened.lock().unwrap(), [HERDR_TERMINAL]);
+        assert!(
+            d.calls.lock().unwrap().is_empty(),
+            "Herdr Desktop is not asked"
+        );
+        assert_eq!(holds(&d.core), 1, "it holds the popover like any Open");
+        // Only for a terminal ADE the sandbox has. A failure holds nothing more.
+        let e = d
+            .core
+            .open_ade_in_terminal("m1", Some(Ade::Orca))
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, "Orca does not open in a terminal");
+        let (_server, base) = herdr_server(serde_json::json!({}), herdr_installed()).await;
+        let other = desktop_core(&base, vec![true]);
+        other.core.refresh(false).await;
+        let e = other
+            .core
+            .open_ade_in_terminal("m1", Some(Ade::Herdr))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "Herdr is not on this sandbox yet. Install it first."
+        );
+        assert!(other.opened.lock().unwrap().is_empty());
+        assert_eq!((holds(&d.core), holds(&other.core)), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn herdr_desktop_shows_its_version_only_when_it_passes_its_check() {
+        let (_server, base) = cmux_server(serde_json::json!({})).await;
+        let d = desktop_core(&base, vec![true]);
+        let found = d.core.detect_apps().await;
+        // Herdr is the one ADE with an app of its own.
+        assert_eq!(found, [(Ade::Herdr, Some("0.1.18".to_string()))]);
+        let failing = desktop_core(&base, vec![false]);
+        assert_eq!(failing.core.detect_apps().await, [(Ade::Herdr, None)]);
+        // A computer without it: Herdr opens in the terminal.
+        let (core, _) = herdr_core(&base, true);
+        assert_eq!(core.detect_apps().await, [(Ade::Herdr, None)]);
+        let mut s = AppState::default();
+        s.set_desktop(Ade::Herdr, Some("OpenSSH 10.3p1".into()));
+        s.set_app_version(Ade::Herdr, Some("0.1.18".into()));
+        s.set_app_version(Ade::Orca, Some("1.0.0".into()));
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!(j["ades"][0]["appVersion"], "0.1.18");
+        assert_eq!(
+            j["ades"].as_array().unwrap().len(),
+            1,
+            "no entry for an unlisted ADE"
+        );
     }
 
     #[tokio::test]

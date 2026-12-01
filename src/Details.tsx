@@ -15,7 +15,7 @@ import {
   toErrorView,
 } from "./api";
 import type { Agent } from "./api";
-import { adeName, hasAde, localAde, onThisComputer, pairs } from "./ades";
+import { adeName, hasAde, localAde, onThisComputer, pairs, terminalApp } from "./ades";
 import type { Mode } from "./ades";
 import { AGENTS, agentKey, BUSY, copyText, isAsleep, isFree, openExternal, StateDot, stateLabel, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
@@ -25,6 +25,7 @@ import codexLogo from "./assets/agents/codex.svg";
 import { GitHubSection, GitHubStep } from "./GitHubSignIn";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
+import TerminalOpen from "./TerminalOpen";
 import type { AdeId, AppState, SandboxView } from "./types";
 import AdeLogo from "./AdeLogo";
 
@@ -253,6 +254,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
             <div className="group connected-ade-group">
               {s.ades.length ? s.ades.map((id) => {
                 const needsUpdate = id === "t3" && (s.updatePending || s.desktopBehind);
+                // Herdr opens in Herdr Desktop when it is here, and in Terminal one click away.
+                const app = terminalApp(state, id);
                 return (
                   <div className="group-row connected-ade-row" key={id}>
                     <div className="connected-ade-name">
@@ -263,9 +266,13 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                           {needsUpdate && <span className="small amber">Needs update</span>}
                         </span>
                         {id === "t3" && s.t3Version && <span className="small muted">{s.t3Version}</span>}
+                        {app && <span className="small muted">Opens in {app.name}</span>}
                       </div>
                     </div>
                     <div className="connected-ade-state">
+                      {onThisComputer(state, id) && (
+                        <TerminalOpen state={state} id={s.id} ade={id} disabled={BUSY.includes(s.state) || !!progress} run={run} />
+                      )}
                       {needsUpdate && !progress && (
                         <button className="btn sm" disabled={BUSY.includes(s.state)}
                           title={s.desktopBehind ? `Update T3 Code on ${thisComputer()}` : "Update T3 Code on this sandbox"}

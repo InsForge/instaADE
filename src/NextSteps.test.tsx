@@ -77,6 +77,24 @@ test("next steps: Paradev's names the button on this screen and copies nothing, 
   for (const ade of ["t3", "cmux", "herdr"] as const) expect(stepText({ ...paradev, ade })).toBeNull();
 });
 
+test("next steps: Herdr's says to install herdr-core in Herdr Desktop, then Open again", async () => {
+  const herdr: NextStepView = { sandboxId: "a", ade: "herdr", alias: "instabox-dev-1", address: null, seen: null, kind: "installCore", repo: null };
+  expect(stepText(herdr)).toEqual({
+    title: "Install herdr-core in Herdr Desktop",
+    steps: ["Install herdr-core when Herdr Desktop asks for it", "Click Open in Herdr here again"],
+    note: null,
+    copy: null,
+    done: null,
+  });
+  // Under the sandbox's row, with Done and nothing to copy.
+  show([herdr]);
+  const step = await screen.findByRole("region", { name: "Install herdr-core in Herdr Desktop" });
+  expect(within(step).getAllByRole("listitem").map((li) => li.textContent)).toEqual(stepText(herdr)!.steps);
+  expect(within(step).queryByRole("button", { name: /Copy/ })).toBeNull();
+  await userEvent.click(within(step).getByRole("button", { name: "Done" }));
+  expect(invoke).toHaveBeenCalledWith("dismiss_next_step", { id: "a", ade: "herdr" });
+});
+
 test("next steps: Paradev's repo step has no plain text: its own block brings the repo", () => {
   // ParadevRepoStep.test.tsx covers that block.
   expect(stepText({ ...paradev, kind: "addRepo" })).toBeNull();

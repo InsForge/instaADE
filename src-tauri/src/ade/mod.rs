@@ -4,6 +4,7 @@
 
 pub mod cmux;
 pub mod herdr;
+pub mod herdr_desktop;
 pub mod orca;
 pub mod paradev;
 pub mod paseo;
@@ -235,6 +236,63 @@ pub enum HostAdded {
 #[derive(Debug, Clone, Copy)]
 pub struct Terminal {
     pub command: &'static str,
+    /// The ADE's own desktop app (Herdr Desktop). When it is on this computer, Open uses it
+    /// instead of the terminal, and the terminal stays one click away. None: the terminal only.
+    pub app: Option<TerminalApp>,
+}
+
+/// A terminal ADE's own desktop app (Herdr Desktop). It reaches the sandbox through a host
+/// InstaADE writes in the user's SSH config, which its CLI adds as one of its machines, and
+/// shows the sandbox in a space of its window.
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalApp {
+    pub name: &'static str,
+    /// Where the app is, if a copy with its identifier is installed, whether or not it passes
+    /// `verify`. None: not installed, so the ADE opens in the terminal.
+    pub locate: fn() -> Option<PathBuf>,
+    /// True when the app at the path is the real one. Blocks for a moment.
+    pub verify: fn(&Path) -> bool,
+    /// The version of the app at the path.
+    pub version: fn(&Path) -> Result<String>,
+    /// Has the app's CLI add the sandbox's SSH host as one of its machines, unless it has it.
+    /// Blocks for up to minutes.
+    pub add: fn(&Path, &MachineLogin<'_>) -> MachineAdded,
+    /// Shows the machine with the name in the app at the path, in its space with the title,
+    /// found or made. Blocks for up to a minute.
+    pub show: fn(&Path, &str, &str) -> MachineShown,
+}
+
+/// The sandbox's SSH host, as a terminal ADE's app adds it as a machine (`TerminalApp::add`).
+#[derive(Debug, Clone, Copy)]
+pub struct MachineLogin<'a> {
+    /// The host's alias in the user's SSH config. The host holds the token.
+    pub alias: &'a str,
+    /// The name to give the machine: the sandbox's.
+    pub name: &'a str,
+    /// The token in the host, only to keep it out of an error.
+    pub secret: &'a str,
+}
+
+/// What a terminal ADE's app did when asked to add the sandbox as a machine
+/// (`TerminalApp::add`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineAdded {
+    /// The CLI that adds machines (herdr-core) is not on this computer. The app offers to
+    /// install it.
+    NoCore,
+    /// The app has the sandbox as the machine with this name.
+    Ready(String),
+    /// It failed or ran past its limit. Why, in a form that holds no token.
+    Failed(String),
+}
+
+/// What a terminal ADE's app did when asked to show the machine (`TerminalApp::show`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineShown {
+    /// The app shows the machine's space. `made`: it made the space just now.
+    Shown { made: bool },
+    /// Why it does not, after its tries.
+    Failed(String),
 }
 
 /// What a host ADE's `script` found on the sandbox.
@@ -446,7 +504,8 @@ impl Ade {
     /// on macOS its identifier and signature, as the app InstaADE starts. Paradev: its
     /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo: as
     /// Orca (it reads the sandbox's host with its token). Herdr: no app gets the token, only
-    /// the OpenSSH client in the user's terminal, as with Open in Terminal.
+    /// the OpenSSH client in the user's terminal, as with Open in Terminal. Herdr Desktop, whose
+    /// herdr-core reads the host, is checked on its own (`TerminalApp::verify`).
     /// Blocks for a few seconds, so run it off the async runtime.
     pub fn verify(self, path: &Path) -> bool {
         match self {
@@ -649,7 +708,8 @@ impl Ade {
     /// on its own and sends heartbeats (cmux, Orca, Paseo), so an idle app does not keep the
     /// sandbox awake. Ordinary for a login the user starts in a terminal (Herdr) and for
     /// Paradev, whose host reaches Paradev through its relay and uses the SSH address only to
-    /// be set up. None: the ADE pairs and gets no token (T3).
+    /// be set up. None: the ADE pairs and gets no token (T3). A terminal ADE's own app (Herdr
+    /// Desktop) stays connected by itself, so its SSH host gets the background token.
     pub fn ssh_token(self) -> Option<Kind> {
         match self {
             Ade::T3 => None,
@@ -658,6 +718,15 @@ impl Ade {
             Ade::Paradev => Some(Kind::Ordinary),
             Ade::Paseo => Some(Kind::Background),
             Ade::Herdr => Some(Kind::Ordinary),
+        }
+    }
+
+    /// The terminal ADE's own desktop app, which opens it in place of the terminal when it is
+    /// on this computer (Herdr Desktop). None for every other ADE.
+    pub fn terminal_app(self) -> Option<TerminalApp> {
+        match self.open() {
+            Open::Terminal(t) => t.app,
+            _ => None,
         }
     }
 
@@ -1013,6 +1082,12 @@ mod tests {
             panic!("Herdr opens in a terminal")
         };
         assert_eq!(t.command, "herdr");
+        // Or in Herdr Desktop, when it is on this computer.
+        assert_eq!(t.app.map(|a| a.name), Some("Herdr Desktop"));
+        assert_eq!(h.terminal_app().map(|a| a.name), Some("Herdr Desktop"));
+        for other in ALL.iter().filter(|a| **a != Ade::Herdr) {
+            assert!(other.terminal_app().is_none(), "{other:?}");
+        }
         // The token goes to the OpenSSH client, not to an app to check.
         assert!(h.verify(Path::new("/nonexistent")));
         assert_eq!(h.platforms(), &[Platform::MacOs, Platform::Windows]);
