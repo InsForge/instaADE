@@ -172,8 +172,9 @@ pub const CLI_TIMES: CliTimes = CliTimes {
 };
 
 /// The herdr-core executable that `link` leads to, when it is a file. InstaADE checks and runs
-/// that file by its own path, so the file it checked is the one that runs, whatever the link
-/// says by then.
+/// that file by its own path, so the link cannot send a later call to another file. The file is
+/// checked once at the start of each step (`add_machine_at`, `show_machine`), not before each of
+/// the step's calls: a file replaced between those calls would run unchecked.
 pub fn core_at(link: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(link).ok().filter(|p| p.is_file())
 }
@@ -212,7 +213,8 @@ pub fn add_machine(_app: &Path, login: &MachineLogin<'_>) -> MachineAdded {
     add_machine_at(&link, &verify_core, login, CLI_TIMES)
 }
 
-/// `add_machine` with herdr-core behind `link`, checked with `signed`.
+/// `add_machine` with herdr-core behind `link`, checked with `signed` once, before all of the
+/// step's calls (`add_machine_with`).
 pub fn add_machine_at(
     link: &Path,
     signed: &dyn Fn(&Path) -> bool,
@@ -417,7 +419,8 @@ fn bare(cmd: &mut std::process::Command) {
 
 /// Shows the machine `machine` in Herdr Desktop at `app`, in its space named `title`, found or
 /// made (`TerminalApp::show`). See `show_machine_with`. `secret`: the token in the sandbox's SSH
-/// host, kept out of every reason.
+/// host, kept out of every reason. herdr-core is checked once here, before all of the tries, and
+/// `herdr-app` runs from the app the caller checked last, without a check before each call.
 pub fn show_machine(app: &Path, machine: &str, title: &str, secret: &str) -> MachineShown {
     let Some(link) = core_link() else {
         return MachineShown::Failed("herdr-core is not on this computer".into());

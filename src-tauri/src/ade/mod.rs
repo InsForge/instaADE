@@ -505,8 +505,9 @@ impl Ade {
     /// on macOS its identifier and signature, as the app InstaADE starts. Paradev: its
     /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo: as
     /// Orca (it reads the sandbox's host with its token). Herdr: no app gets the token, only
-    /// the OpenSSH client in the user's terminal, as with Open in Terminal. Herdr Desktop, whose
-    /// herdr-core reads the host, is checked on its own (`TerminalApp::verify`).
+    /// the OpenSSH client in the user's terminal, as with Open in Terminal. Herdr Desktop is
+    /// checked on its own (`TerminalApp::verify`), and herdr-core, which reads the host, by its
+    /// signature at the start of each step of its CLI (`herdr_desktop`).
     /// Blocks for a few seconds, so run it off the async runtime.
     pub fn verify(self, path: &Path) -> bool {
         match self {

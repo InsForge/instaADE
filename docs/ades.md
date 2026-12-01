@@ -287,8 +287,8 @@ Neither CLI gets the token: ssh reads it from the host. Both run with only `HOME
 
 InstaADE uses only the real apps:
 
-- Herdr Desktop is `Herdr.app` in `/Applications` or `~/Applications`. Its bundle identifier must be `dev.herdr.app`, and `codesign` must find it signed with the Developer ID of Herdr, Inc. (team `2W9652Q7QR`). InstaADE checks it before the flow touches the sandbox, again before the token, and again after herdr-core ran, before it starts anything. `herdr-app` is the app's own executable, `Herdr.app/Contents/MacOS/Herdr`.
-- herdr-core is the file `~/.local/bin/herdr-core` leads to, where Herdr Desktop and Herdr's installer put it. It must be signed as `dev.herdr.core` by the same team. InstaADE checks it before each run and runs that file by its own path.
+- Herdr Desktop is `Herdr.app` in `/Applications` or `~/Applications`. Its bundle identifier must be `dev.herdr.app`, and `codesign` must find it signed with the Developer ID of Herdr, Inc. (team `2W9652Q7QR`). InstaADE checks it before the flow touches the sandbox, again before the token, and again after herdr-core ran, before it starts anything. `herdr-app` is the app's own executable, `Herdr.app/Contents/MacOS/Herdr`. Its calls that show the space run from the app checked last, with no new check before each call.
+- herdr-core is the file `~/.local/bin/herdr-core` leads to, where Herdr Desktop and Herdr's installer put it. It must be signed as `dev.herdr.core` by the same team. InstaADE runs that file by its own path. It checks it at the start of each of the two steps that use it: before it adds the sandbox as a machine, and before it shows the sandbox's space. It does not check it again before each call within a step (up to four calls to add the machine, and a call every second for up to a minute to show the space). So a herdr-core replaced in the seconds between those calls would run unchecked.
 
 What you may still do in Herdr Desktop:
 
