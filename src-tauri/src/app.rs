@@ -91,7 +91,7 @@ pub type HostProjects =
 pub type MachineAdder = Arc<dyn Fn(Ade, &Path, &MachineLogin<'_>) -> MachineAdded + Send + Sync>;
 /// Has a terminal ADE's own app at a path show the machine with a name, in its space with a
 /// title (`ade::TerminalApp::show`).
-pub type MachineShower = Arc<dyn Fn(Ade, &Path, &str, &str) -> MachineShown + Send + Sync>;
+pub type MachineShower = Arc<dyn Fn(Ade, &Path, &str, &str, &str) -> MachineShown + Send + Sync>;
 
 /// How often a watch asks the ADE's app about a next step's host. The call stays on this
 /// computer and takes about 0.2 seconds.
@@ -169,9 +169,9 @@ fn add_machine(ade: Ade, app: &Path, login: &MachineLogin<'_>) -> MachineAdded {
 }
 
 /// Has the terminal ADE's own app show the machine (Herdr Desktop).
-fn show_machine(ade: Ade, app: &Path, machine: &str, title: &str) -> MachineShown {
+fn show_machine(ade: Ade, app: &Path, machine: &str, title: &str, secret: &str) -> MachineShown {
     match ade.terminal_app() {
-        Some(a) => (a.show)(app, machine, title),
+        Some(a) => (a.show)(app, machine, title, secret),
         None => MachineShown::Failed(format!("{} has no app of its own", ade.name())),
     }
 }
@@ -1534,7 +1534,8 @@ impl Core {
         self.app_locate = Arc::new(|_| None);
         self.app_verify = Arc::new(|_, _| false);
         self.machines = Arc::new(|_, _, _| MachineAdded::Failed("a test app has no CLI".into()));
-        self.spaces = Arc::new(|_, _, _, _| MachineShown::Failed("a test app has no CLI".into()));
+        self.spaces =
+            Arc::new(|_, _, _, _, _| MachineShown::Failed("a test app has no CLI".into()));
         self
     }
 
@@ -3537,10 +3538,11 @@ impl Core {
         self.drop_next_step(account, id, ade);
         self.open_with(account, &app.to_string_lossy(), None)?;
         let spaces = self.spaces.clone();
-        let (at, shown_as) = (app.clone(), machine.clone());
-        let shown = tokio::task::spawn_blocking(move || spaces(ade, &at, &shown_as, &title))
-            .await
-            .unwrap_or_else(|_| MachineShown::Failed("The CLI run stopped".into()));
+        let (at, shown_as, token) = (app.clone(), machine.clone(), t.token.clone());
+        let shown =
+            tokio::task::spawn_blocking(move || spaces(ade, &at, &shown_as, &title, &token))
+                .await
+                .unwrap_or_else(|_| MachineShown::Failed("The CLI run stopped".into()));
         match shown {
             MachineShown::Shown { made } => {
                 if made {
@@ -10485,7 +10487,7 @@ mod tests {
                     ));
                     add_as.lock().unwrap().clone()
                 }),
-                Arc::new(move |_, _, machine: &str, title: &str| {
+                Arc::new(move |_, _, machine: &str, title: &str, _: &str| {
                     show_log
                         .lock()
                         .unwrap()
@@ -10779,7 +10781,7 @@ mod tests {
                 Arc::new(move |_| (looks.fetch_add(1, SeqCst) > 0).then(|| app.clone())),
                 Arc::new(|_, _| true),
                 Arc::new(|_, _, _| panic!("the Install began without Herdr Desktop")),
-                Arc::new(|_, _, _, _| panic!("the Install began without Herdr Desktop")),
+                Arc::new(|_, _, _, _, _| panic!("the Install began without Herdr Desktop")),
             ),
         );
         sign_in_as(&core, &base, 7);
@@ -10962,7 +10964,7 @@ mod tests {
                 Arc::new(move |_| (looks.fetch_add(1, SeqCst) == 0).then(|| app.clone())),
                 Arc::new(|_, _| true),
                 Arc::new(|_, _, _| panic!("herdr-core runs only for an app that is here")),
-                Arc::new(|_, _, _, _| panic!("nothing to show")),
+                Arc::new(|_, _, _, _, _| panic!("nothing to show")),
             ),
         );
         sign_in_as(&core, &base, 7);

@@ -247,29 +247,24 @@ pub fn add_machine_with(core: &Path, login: &MachineLogin<'_>, times: CliTimes) 
         );
     }
     let listed = |core: &Path| -> Result<Option<String>, String> {
-        list_machines(core, times.call).map(|rows| machine_of(&rows, login.alias))
+        list_machines(core, times.call, login.secret).map(|rows| machine_of(&rows, login.alias))
     };
     match listed(core) {
         Ok(Some(name)) => return MachineAdded::Ready(name),
         Ok(None) => {}
-        Err(why) => return MachineAdded::Failed(redact(&why, login.secret)),
+        Err(why) => return MachineAdded::Failed(why),
     }
     let name = login.name.trim();
-    let mut added = run_add(
-        core,
-        login.alias,
-        Some(name).filter(|n| !n.is_empty()),
-        times,
-    );
+    let mut added = run_add(core, login, Some(name).filter(|n| !n.is_empty()), times);
     if !name.is_empty()
         && matches!(&added, Added::Refused { kind, .. } if kind == "name_taken" || kind == "invalid_params")
     {
-        added = run_add(core, login.alias, None, times);
+        added = run_add(core, login, None, times);
     }
     match added {
         Added::Ok => {}
         Added::Refused { kind, .. } if kind == "already_added" => {}
-        Added::Refused { why, .. } => return MachineAdded::Failed(redact(&why, login.secret)),
+        Added::Refused { why, .. } => return MachineAdded::Failed(why),
         Added::TimedOut => {
             let minutes = times.add.as_secs().div_ceil(60).max(1);
             let unit = if minutes == 1 { "minute" } else { "minutes" };
@@ -280,7 +275,7 @@ pub fn add_machine_with(core: &Path, login: &MachineLogin<'_>, times: CliTimes) 
     match listed(core) {
         Ok(Some(name)) => MachineAdded::Ready(name),
         Ok(None) => MachineAdded::Failed("herdr-core does not list the machine it added".into()),
-        Err(why) => MachineAdded::Failed(redact(&why, login.secret)),
+        Err(why) => MachineAdded::Failed(why),
     }
 }
 
@@ -296,9 +291,9 @@ enum Added {
     NoStart,
 }
 
-fn run_add(core: &Path, alias: &str, name: Option<&str>, times: CliTimes) -> Added {
+fn run_add(core: &Path, login: &MachineLogin<'_>, name: Option<&str>, times: CliTimes) -> Added {
     let mut cmd = command(core);
-    cmd.args(["machine", "add", alias]);
+    cmd.args(["machine", "add", login.alias]);
     if let Some(name) = name {
         // In one argument, so a name that starts with `-` cannot read as an option.
         cmd.arg(format!("--name={name}"));
@@ -308,7 +303,7 @@ fn run_add(core: &Path, alias: &str, name: Option<&str>, times: CliTimes) -> Add
     match run_bounded(cmd, times.add) {
         Ok((Some(0), _, _)) => Added::Ok,
         Ok((_, out, err)) => {
-            let (kind, why) = error_of(&out, &err);
+            let (kind, why) = error_of(&out, &err, login.secret);
             Added::Refused { kind, why }
         }
         Err(RunError::TimedOut) => Added::TimedOut,
@@ -317,8 +312,8 @@ fn run_add(core: &Path, alias: &str, name: Option<&str>, times: CliTimes) -> Add
 }
 
 /// `hc machine ls --json`: `{"machines": [...]}`, as herdr-core 0.1.22 prints it (its schema's
-/// `MachineListResult`). Err: why it gave no list.
-fn list_machines(core: &Path, timeout: Duration) -> Result<Value, String> {
+/// `MachineListResult`). Err: why it gave no list, without `secret`.
+fn list_machines(core: &Path, timeout: Duration, secret: &str) -> Result<Value, String> {
     let mut cmd = command(core);
     cmd.args(["machine", "ls", "--json"]);
     bare(&mut cmd);
@@ -329,7 +324,7 @@ fn list_machines(core: &Path, timeout: Duration) -> Result<Value, String> {
             .ok_or_else(|| {
                 "herdr-core listed its machines in a form InstaADE does not know".into()
             }),
-        Ok((_, out, err)) => Err(error_of(&out, &err).1),
+        Ok((_, out, err)) => Err(error_of(&out, &err, secret).1),
         Err(RunError::TimedOut) => Err("herdr-core did not answer in time".into()),
         Err(RunError::Spawn(_)) => Err("herdr-core did not start".into()),
     }
@@ -358,8 +353,9 @@ fn state_of(rows: &Value, name: &str) -> Option<String> {
 
 /// The error a CLI printed: herdr-core's `{"error": {"kind", "message"}}` or Herdr Desktop's
 /// `{"error": "..."}` on stdout, else the last line it printed. The kind is empty when there is
-/// none. The reason is cut to 200 characters.
-fn error_of(out: &[u8], err: &[u8]) -> (String, String) {
+/// none. `secret` is taken out of the whole reason first (`redact`), and only then is the reason
+/// cut to 200 characters, so a cut never leaves part of the secret.
+fn error_of(out: &[u8], err: &[u8], secret: &str) -> (String, String) {
     let json = [out, err].iter().find_map(|b| {
         serde_json::from_slice::<Value>(b)
             .ok()
@@ -391,6 +387,7 @@ fn error_of(out: &[u8], err: &[u8]) -> (String, String) {
             (String::new(), last)
         }
     };
+    let why = redact(&why, secret);
     let why = why.trim().trim_end_matches('.');
     let mut cut: String = why.chars().take(200).collect();
     if cut.chars().count() < why.chars().count() {
@@ -419,8 +416,9 @@ fn bare(cmd: &mut std::process::Command) {
 }
 
 /// Shows the machine `machine` in Herdr Desktop at `app`, in its space named `title`, found or
-/// made (`TerminalApp::show`). See `show_machine_with`.
-pub fn show_machine(app: &Path, machine: &str, title: &str) -> MachineShown {
+/// made (`TerminalApp::show`). See `show_machine_with`. `secret`: the token in the sandbox's SSH
+/// host, kept out of every reason.
+pub fn show_machine(app: &Path, machine: &str, title: &str, secret: &str) -> MachineShown {
     let Some(link) = core_link() else {
         return MachineShown::Failed("herdr-core is not on this computer".into());
     };
@@ -428,7 +426,8 @@ pub fn show_machine(app: &Path, machine: &str, title: &str) -> MachineShown {
         None => MachineShown::Failed("herdr-core is not on this computer".into()),
         Some((_, false)) => MachineShown::Failed(CORE_NOT_VERIFIED.into()),
         Some((core, true)) => {
-            show_machine_with(&app.join(CLI_IN_BUNDLE), &core, machine, title, CLI_TIMES)
+            let cli = app.join(CLI_IN_BUNDLE);
+            show_machine_with(&cli, &core, machine, title, secret, CLI_TIMES)
         }
     }
 }
@@ -445,17 +444,18 @@ pub fn show_machine(app: &Path, machine: &str, title: &str) -> MachineShown {
 /// 3. Without one, `herdr-app do space.new` makes it, named `title`, in the machine's home.
 ///
 /// Every call gets a bare environment, and the arguments go as one JSON object. Err: what the
-/// last try said.
+/// last try said, without `secret`.
 pub fn show_machine_with(
     cli: &Path,
     core: &Path,
     machine: &str,
     title: &str,
+    secret: &str,
     times: CliTimes,
 ) -> MachineShown {
     let deadline = Instant::now() + times.show;
     loop {
-        let why = match list_machines(core, times.call) {
+        let why = match list_machines(core, times.call, secret) {
             Err(why) => why,
             Ok(rows) => match state_of(&rows, machine) {
                 None => {
@@ -466,7 +466,7 @@ pub fn show_machine_with(
                 Some(state) if state != "connected" => {
                     format!("its machine {machine} is {}", state.replace('_', " "))
                 }
-                Some(_) => match show_space(cli, machine, title, times.call) {
+                Some(_) => match show_space(cli, machine, title, secret, times.call) {
                     Ok(made) => return MachineShown::Shown { made },
                     Err(why) => why,
                 },
@@ -482,8 +482,14 @@ pub fn show_machine_with(
 }
 
 /// Shows the first space on `machine`, or makes one. True: it made one.
-fn show_space(cli: &Path, machine: &str, title: &str, timeout: Duration) -> Result<bool, String> {
-    let ls = app_call(cli, &["ls"], timeout)?;
+fn show_space(
+    cli: &Path,
+    machine: &str,
+    title: &str,
+    secret: &str,
+    timeout: Duration,
+) -> Result<bool, String> {
+    let ls = app_call(cli, &["ls"], secret, timeout)?;
     let spaces = ls["spaces"]
         .as_array()
         .ok_or("Herdr Desktop listed its spaces in a form InstaADE does not know")?;
@@ -493,30 +499,35 @@ fn show_space(cli: &Path, machine: &str, title: &str, timeout: Duration) -> Resu
         .and_then(|s| s["id"].as_str());
     if let Some(id) = shown {
         let args = serde_json::json!({ "id": id }).to_string();
-        app_call(cli, &["do", "space.select", &args], timeout)?;
+        app_call(cli, &["do", "space.select", &args], secret, timeout)?;
         return Ok(false);
     }
     let mut args = serde_json::json!({ "machine": machine });
     if !title.trim().is_empty() {
         args["name"] = title.trim().into();
     }
-    app_call(cli, &["do", "space.new", &args.to_string()], timeout)?;
+    app_call(
+        cli,
+        &["do", "space.new", &args.to_string()],
+        secret,
+        timeout,
+    )?;
     Ok(true)
 }
 
 /// One `herdr-app` call. Ok: what it printed, as JSON. Err: its `{"error": ...}`, or why it gave
-/// no answer, such as no window yet.
-fn app_call(cli: &Path, args: &[&str], timeout: Duration) -> Result<Value, String> {
+/// no answer, such as no window yet, without `secret`.
+fn app_call(cli: &Path, args: &[&str], secret: &str, timeout: Duration) -> Result<Value, String> {
     let mut cmd = command(cli);
     cmd.args(args);
     bare(&mut cmd);
     match run_bounded(cmd, timeout) {
         Ok((Some(0), out, _)) => match serde_json::from_slice::<Value>(&out) {
             Ok(v) if v["error"].is_null() => Ok(v),
-            Ok(v) => Err(error_of(v.to_string().as_bytes(), b"").1),
+            Ok(v) => Err(error_of(v.to_string().as_bytes(), b"", secret).1),
             Err(_) => Err("Herdr Desktop answered in a form InstaADE does not know".into()),
         },
-        Ok((_, out, err)) => Err(error_of(&out, &err).1),
+        Ok((_, out, err)) => Err(error_of(&out, &err, secret).1),
         Err(RunError::TimedOut) => Err("Herdr Desktop did not answer in time".into()),
         Err(RunError::Spawn(_)) => Err("Herdr Desktop's CLI did not start".into()),
     }
@@ -606,10 +617,11 @@ mod tests {
     /// and answers as the files in its folder say:
     /// - `machines.json`: what `machine ls --json` prints (none: no machines).
     /// - `add-ok`: `machine add` adds the machine, as `machines.json` then lists it.
-    /// - `add-unreachable`, `add-name-taken`, `add-hangs`: `machine add` fails in that way.
+    /// - `add-unreachable`, `add-long`, `add-name-taken`, `add-hangs`: `machine add` fails in
+    ///   that way (`add-long`: a reason with the token across the 200th character).
     /// - `unreachable-<n>`: the machine is unreachable for the next n lists, then connected.
     /// - `no-window-<n>`: the app has no window for the next n calls.
-    /// - `spaces.json`: what `ls` prints. `new-fails`: `space.new` fails.
+    /// - `spaces.json`: what `ls` prints. `new-fails`, `new-names-token`: `space.new` fails.
     #[cfg(unix)]
     struct Fakes {
         dir: tempfile::TempDir,
@@ -677,6 +689,10 @@ case "$1 $2" in
     echo '{{"error":{{"hint":"check that `ssh instabox-dev-1` logs in","kind":"unreachable","message":"cannot reach instabox-dev-1: ibssh_AbC-12_x@ssh.instabox.sh: Permission denied (publickey)."}}}}'
     exit 1
   fi
+  if [ -e "$d/add-long" ]; then
+    echo '{{"error":{{"kind":"unreachable","message":"cannot reach instabox-dev-1: {pad} ibssh_AbC-12_x@ssh.instabox.sh: Permission denied (publickey)."}}}}'
+    exit 1
+  fi
   case " $* " in *" --name="*)
     if [ -e "$d/add-name-taken" ]; then
       echo '{{"error":{{"kind":"name_taken","message":"the name dev-1 is taken"}}}}'
@@ -688,7 +704,10 @@ case "$1 $2" in
   exit 1;;
 esac
 exit 2
-"#
+"#,
+                    // The token then starts at the 195th character of the reason and ends past
+                    // the 200th, where the reason is cut.
+                    pad = "x".repeat(165),
                 ),
             );
             let app = dir.path().join("Herdr");
@@ -716,6 +735,10 @@ case "$1 $2" in
 "do space.new")
   if [ -e "$d/new-fails" ]; then
     echo '{{"error":"space.new: unknown argument(s): name"}}'
+    exit 1
+  fi
+  if [ -e "$d/new-names-token" ]; then
+    echo '{{"error":"dev-1: ibssh_AbC-12_x@ssh.instabox.sh: Permission denied (publickey)"}}'
     exit 1
   fi
   echo '{{"space":"sp1","tab":"tb1","terminal":"t1"}}'
@@ -757,7 +780,7 @@ exit 2
         }
 
         fn show(&self, title: &str, times: CliTimes) -> MachineShown {
-            show_machine_with(&self.app, &self.core, "dev-1", title, times)
+            show_machine_with(&self.app, &self.core, "dev-1", title, LOGIN.secret, times)
         }
     }
 
@@ -1048,18 +1071,73 @@ exit 2
     fn errors_read_from_either_cli() {
         let hc = br#"{"error":{"hint":"x","kind":"unreachable","message":"cannot reach box."}}"#;
         assert_eq!(
-            error_of(hc, b""),
+            error_of(hc, b"", ""),
             ("unreachable".into(), "cannot reach box".into())
         );
         let app = br#"{ "error": "no such space" }"#;
-        assert_eq!(error_of(app, b""), (String::new(), "no such space".into()));
+        assert_eq!(
+            error_of(app, b"", ""),
+            (String::new(), "no such space".into())
+        );
         let none = b"herdr-app: no Herdr window at /x.sock: Connection refused (os error 61)\n";
         assert_eq!(
-            error_of(b"", none).1,
+            error_of(b"", none, "").1,
             "herdr-app: no Herdr window at /x.sock: Connection refused (os error 61)"
         );
-        assert_eq!(error_of(b"", b"").1, "It exited with an error");
+        assert_eq!(error_of(b"", b"", "").1, "It exited with an error");
         let long = format!(r#"{{"error":"{}"}}"#, "x".repeat(300));
-        assert_eq!(error_of(long.as_bytes(), b"").1.chars().count(), 201);
+        assert_eq!(error_of(long.as_bytes(), b"", "").1.chars().count(), 201);
+    }
+
+    /// The token starts before the 200th character of the reason and ends after it. Taken out
+    /// before the cut, no part of it is left; cut first, its first characters would be.
+    #[test]
+    fn a_token_across_the_cut_is_taken_out_whole() {
+        let token = "ibssh_AbC-12_x";
+        let pad = "x".repeat(165);
+        let message = format!("cannot reach instabox-dev-1: {pad} {token}@ssh.instabox.sh: denied");
+        let start = message.find(token).unwrap();
+        assert!(start < 200 && start + token.len() > 200, "{start}");
+        let out = serde_json::json!({"error": {"kind": "unreachable", "message": message}});
+        let (_, why) = error_of(out.to_string().as_bytes(), b"", token);
+        assert!(!why.contains("ibssh"), "{why}");
+        assert!(why.contains("***"), "{why}");
+        // The same on stderr, as a last line.
+        let (_, why) = error_of(b"", message.as_bytes(), token);
+        assert!(!why.contains("ibssh"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_add_keeps_no_part_of_a_token_that_crosses_the_cut() {
+        let fake = Fakes::new();
+        fake.set("add-long");
+        let MachineAdded::Failed(why) = fake.add(QUICK) else {
+            panic!("added")
+        };
+        assert!(!why.contains("ibssh"), "{why}");
+        assert!(why.ends_with('…'), "{why}");
+        assert!(why.contains("***"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_space_keeps_no_part_of_the_token() {
+        let fake = Fakes::new();
+        fake.machines(serde_json::json!([machine_row(
+            "dev-1",
+            "instabox-dev-1",
+            "connected"
+        )]));
+        fake.set("new-names-token");
+        let times = CliTimes {
+            show: Duration::from_millis(100),
+            ..QUICK
+        };
+        let MachineShown::Failed(why) = fake.show("dev-1", times) else {
+            panic!("shown")
+        };
+        assert!(!why.contains("ibssh"), "{why}");
+        assert!(why.contains("***"), "{why}");
     }
 }

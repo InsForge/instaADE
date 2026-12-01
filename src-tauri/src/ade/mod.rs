@@ -258,8 +258,9 @@ pub struct TerminalApp {
     /// Blocks for up to minutes.
     pub add: fn(&Path, &MachineLogin<'_>) -> MachineAdded,
     /// Shows the machine with the name in the app at the path, in its space with the title,
-    /// found or made. Blocks for up to a minute.
-    pub show: fn(&Path, &str, &str) -> MachineShown,
+    /// found or made. The last argument is the token in the sandbox's SSH host, only to keep
+    /// it out of an error. Blocks for up to a minute.
+    pub show: fn(&Path, &str, &str, &str) -> MachineShown,
 }
 
 /// The sandbox's SSH host, as a terminal ADE's app adds it as a machine (`TerminalApp::add`).
