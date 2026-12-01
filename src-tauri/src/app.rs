@@ -1451,10 +1451,11 @@ fn link_failure(e: &str, link: &str, token: &str) -> String {
         why = why.replace(token, "***");
     }
     let why = why.trim().trim_end_matches('.');
-    let mut out: String = why.chars().take(200).collect();
-    if out.chars().count() < why.chars().count() {
-        out.push('…');
+    if why.chars().count() <= 200 {
+        return why.to_string();
     }
+    let mut out: String = why.chars().take(199).collect();
+    out.push('…');
     out
 }
 
@@ -7980,9 +7981,14 @@ mod tests {
             "ibssh_new",
         );
         assert_eq!(why, "could not open the link for ***");
+        // At most 200 characters, the ellipsis included; exactly 200 stay whole.
         let long = link_failure(&"x".repeat(300), CMUX_LINK, "ibssh_new");
-        assert_eq!(long.chars().count(), 201);
+        assert_eq!(long.chars().count(), 200);
         assert!(long.ends_with('…'));
+        assert_eq!(
+            link_failure(&"x".repeat(200), CMUX_LINK, "ibssh_new"),
+            "x".repeat(200)
+        );
     }
 
     /// Mounts a sandbox m1 in `state` for the next read of it, before the ones `cmux_server`

@@ -111,10 +111,11 @@ fn open_failure(code: Option<i32>, stderr: &[u8], url: &str) -> String {
         .unwrap_or("it printed nothing");
     let code = code.map_or_else(|| "a signal".to_string(), |c| c.to_string());
     let text = format!("open exited with {code}: {}", why.replace(url, "the link"));
-    let mut out: String = text.chars().take(200).collect();
-    if out.chars().count() < text.chars().count() {
-        out.push('…');
+    if text.chars().count() <= 200 {
+        return text;
     }
+    let mut out: String = text.chars().take(199).collect();
+    out.push('…');
     out
 }
 
@@ -252,9 +253,14 @@ mod tests {
             open_failure(None, b"", SECRET_LINK),
             "open exited with a signal: it printed nothing"
         );
+        // At most 200 characters, the ellipsis included.
         let long = open_failure(Some(1), "x".repeat(400).as_bytes(), SECRET_LINK);
-        assert_eq!(long.chars().count(), 201);
+        assert_eq!(long.chars().count(), 200);
         assert!(long.ends_with('…'));
+        // "open exited with 1: " is 20 characters: 180 more make exactly 200, kept whole.
+        let full = open_failure(Some(1), "x".repeat(180).as_bytes(), SECRET_LINK);
+        assert_eq!(full.chars().count(), 200);
+        assert!(!full.ends_with('…'));
     }
 
     /// The real `open`, with an app that is not there: it fails at once, and opens nothing.
