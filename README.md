@@ -18,7 +18,7 @@
   <img src="docs/images/list.png" alt="Sandbox list in cmux mode" width="200">
   <img src="docs/images/switcher.png" alt="ADE switcher with No ADE, T3 Code, cmux, Orca, Paradev, Paseo, Herdr and Amp" width="200">
   <img src="docs/images/menu.png" alt="Sandbox actions in Paradev mode" width="200">
-  <img src="docs/images/details.png" alt="Sandbox details with T3 Code and cmux connected, and Orca, Paradev, Paseo, Herdr and Amp to add" width="200">
+  <img src="docs/images/details.png" alt="Sandbox details with the GitHub sign-in offer, and T3 Code and cmux connected" width="200">
 </p>
 
 ## Getting Started
