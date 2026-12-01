@@ -263,7 +263,35 @@ test("repo step: with no GitHub CLI on the sandbox, it goes straight to the pick
   show([step()], [github("missing")]);
   await screen.findByText("name-f");
   expect(items(card())).toEqual([["current", "Choose the repo to work on"]]);
-  expect(within(card()).getByRole("button", { name: "Choose a repo" })).toBeTruthy();
+  // There is nothing to sign in, so no Sign in to GitHub.
+  expect(buttons(card())).toEqual([
+    ["Later", false],
+    ["Choose a repo", false],
+    ["No repo? Open a session", false],
+  ]);
+});
+
+test("repo step: a session error names only a button the block shows", async () => {
+  // The back end's words for a sandbox whose git has no name or email, by what the block offers.
+  const cases: [GithubView, string, string | null][] = [
+    [github("signedOut"), "Click Sign in to GitHub first. It sets them.", "Sign in to GitHub"],
+    [github("missing"), "name-f has no GitHub CLI to set them. Set git's user.name and user.email there, then try again.", null],
+    [github("signedIn", "octocat"), "Set git's user.name and user.email there, then try again.", null],
+  ];
+  for (const [gh, fix, named] of cases) {
+    const message = `Paradev needs git's name and email on name-f for a session. ${fix}`;
+    show([step()], [gh]);
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args: unknown) => (cmd === "open_session" ? Promise.reject({ kind: "other", message }) : base(cmd, args)));
+    await screen.findByText("name-f");
+    await userEvent.click(within(card()).getByRole("button", { name: "No repo? Open a session" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    const shown = buttons(card()).map(([label]) => label);
+    if (named) expect(shown, gh.status).toContain(named);
+    expect(message.includes("Sign in to GitHub"), gh.status).toBe(shown.includes("Sign in to GitHub"));
+    cleanup();
+    invoke.mockReset();
+  }
 });
 
 test("picker: lists gh's repos with when they changed and a Private or Fork tag", async () => {

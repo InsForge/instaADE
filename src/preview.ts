@@ -7,13 +7,15 @@ const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: 
 const SAMPLE_CODE = "4F2A-91BC";
 const SAMPLE_ACCOUNT = { login: "octocat", commitsAs: { name: "The Octocat", email: "583231+octocat@users.noreply.github.com" } };
 
-/** `?github=signedOut`, `signing` or `signedIn` shows that GitHub step on dev-workspace. */
+/** `?github=signedOut`, `signing` or `signedIn` shows that GitHub step on dev-workspace, and
+ * `missing` a sandbox without the GitHub CLI. */
 function seededGithub(): GithubView[] {
   const asked = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("github") : null;
   const sandboxId = fixture.sandboxes[0].id;
   if (asked === "signedOut") return [{ ...SIGNED_OUT, sandboxId }];
   if (asked === "signing") return [{ ...SIGNED_OUT, sandboxId, status: "signing", code: SAMPLE_CODE, url: "https://github.com/login/device", copied: true }];
   if (asked === "signedIn") return [{ ...SIGNED_OUT, sandboxId, status: "signedIn", ...SAMPLE_ACCOUNT }];
+  if (asked === "missing") return [{ ...SIGNED_OUT, sandboxId, status: "missing" }];
   return [];
 }
 
@@ -190,14 +192,15 @@ export async function invokePreview(command: string, args: Record<string, unknow
       state = { ...state, nextSteps: state.nextSteps.map((n) => (n.sandboxId === args.id && n.repo?.status === "cloning" ? { ...n, repo: null } : n)) };
       break;
     // No repo? Open a session: like a new sandbox, git has a name and email only once GitHub
-    // signed in there. Nothing opens in the preview.
+    // signed in there. The error names only what the repo step offers, as in the app. Nothing
+    // opens in the preview.
     case "open_session": {
       const id = String(args.id);
       const name = state.sandboxes.find((s) => s.id === id)?.name ?? id;
-      if (!state.github.some((g) => g.sandboxId === id && g.status === "signedIn")) {
-        throw { kind: "other", message: `Paradev needs git's name and email on ${name} for a session. Click Sign in to GitHub first. It sets them.` };
-      }
-      return undefined;
+      const status = state.github.find((g) => g.sandboxId === id)?.status;
+      if (status === "signedIn") return undefined;
+      const fix = status === "missing" ? `${name} has no GitHub CLI to set them. Set git's user.name and user.email there, then try again.` : "Click Sign in to GitHub first. It sets them.";
+      throw { kind: "other", message: `Paradev needs git's name and email on ${name} for a session. ${fix}` };
     }
     case "ssh_command": return "ssh preview@example.invalid";
     case "sign_in": state = { ...state, signedIn: true }; break;
