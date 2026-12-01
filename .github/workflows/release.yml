@@ -81,7 +81,8 @@ jobs:
         run: printf '%s' "$APPLE_API_PRIVATE_KEY" > "$RUNNER_TEMP/notary.p8"
       # Tauri signs the app with the Developer ID certificate, then notarizes and staples it.
       # Only then does it put that app in the .dmg and in the updater archive (.app.tar.gz),
-      # and sign the archive with the updater key (.sig).
+      # and sign the archive with the updater key (.sig). It signs the .dmg but does not
+      # notarize it: the next step does.
       - name: Build the signed .dmg and updater archive
         if: runner.os == 'macOS'
         run: bun tauri build --target ${{ matrix.target }} --bundles app,dmg
@@ -94,6 +95,40 @@ jobs:
           APPLE_API_KEY_PATH: ${{ runner.temp }}/notary.p8
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # macOS checks a downloaded .dmg itself before it opens it, and reports one without its
+      # own ticket as damaged. So each .dmg is notarized with the same API key, and its ticket
+      # stapled to it in place, before the check and the upload.
+      - name: Notarize and staple the .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg)
+          if [ ${#dmgs[@]} -eq 0 ]; then
+            echo "no .dmg was built" >&2
+            exit 1
+          fi
+          key=(--key "$RUNNER_TEMP/notary.p8" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+          for dmg in "${dmgs[@]}"; do
+            result="$RUNNER_TEMP/notary-$(basename "$dmg" .dmg).json"
+            # The status in the result is the verdict, not the exit code.
+            xcrun notarytool submit "$dmg" "${key[@]}" --wait --output-format json > "$result" || true
+            status=$(plutil -extract status raw -o - "$result" 2>/dev/null || echo "no result")
+            if [ "$status" != Accepted ]; then
+              id=$(plutil -extract id raw -o - "$result" 2>/dev/null || true)
+              message=$(plutil -extract message raw -o - "$result" 2>/dev/null || true)
+              echo "notarization of $(basename "$dmg") finished as $status (id: ${id:-none}): $message" >&2
+              if [ -n "$id" ]; then
+                xcrun notarytool log "$id" "${key[@]}" >&2 || true
+              fi
+              exit 1
+            fi
+            xcrun stapler staple "$dmg"
+          done
       # The Windows installer is not signed yet: SmartScreen asks once before it runs. The
       # updater installs the same installer, signed with the updater key (.sig).
       - name: Build the Windows installer
@@ -102,11 +137,13 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      # A missing secret builds an unsigned app, which macOS reports as damaged. Never publish one.
-      - name: Check the app is signed and notarized
+      # A missing secret builds an unsigned app, and a .dmg without its own ticket also opens
+      # as damaged. Never publish either.
+      - name: Check the .dmg and the app are signed and notarized
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          set -euo pipefail
           shopt -s nullglob
           dmgs=(src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg)
           if [ ${#dmgs[@]} -eq 0 ]; then
@@ -114,6 +151,19 @@ jobs:
             exit 1
           fi
           for dmg in "${dmgs[@]}"; do
+            # The .dmg itself, as Gatekeeper judges it after a download.
+            if ! assessment=$(spctl -a -t open --context context:primary-signature -vv "$dmg" 2>&1); then
+              echo "$assessment" >&2
+              echo "Gatekeeper rejects $dmg" >&2
+              exit 1
+            fi
+            echo "$assessment"
+            if ! grep -qx "source=Notarized Developer ID" <<<"$assessment"; then
+              echo "$dmg is not a notarized Developer ID .dmg" >&2
+              exit 1
+            fi
+            xcrun stapler validate "$dmg"
+            # The app inside it.
             mnt=$(mktemp -d)
             hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt" >/dev/null
             apps=("$mnt"/*.app)
