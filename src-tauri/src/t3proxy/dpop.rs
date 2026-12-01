@@ -253,21 +253,47 @@ pub async fn exchange(
     subject: &str,
     subject_type: &str,
 ) -> Result<(String, i64)> {
+    exchange_with(http, base_url, key, subject, subject_type, GATEWAY_RETRY).await
+}
+
+/// How long to wait before asking again when the gateway answers 502, 503 or 504, once per
+/// try. T3 is often still starting right after a new sandbox's setup, and its gateway then
+/// answers 502 without passing the request on, so the credential is not used up.
+const GATEWAY_RETRY: Duration = Duration::from_secs(1);
+const GATEWAY_TRIES: u32 = 5;
+
+async fn exchange_with(
+    http: &reqwest::Client,
+    base_url: &str,
+    key: &DpopKey,
+    subject: &str,
+    subject_type: &str,
+    retry: Duration,
+) -> Result<(String, i64)> {
     let url = format!("{}/oauth/token", base_url.trim_end_matches('/'));
-    let proof = key.proof("POST", &url, None)?;
-    let res = http
-        .post(&url)
-        .header("dpop", proof)
-        .form(&[
-            ("grant_type", TOKEN_EXCHANGE),
-            ("subject_token", subject),
-            ("subject_token_type", subject_type),
-            ("requested_token_type", ACCESS_TOKEN_TYPE),
-            ("client_label", "InstaADE proxy"),
-        ])
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await?;
+    let mut tries = 1;
+    let res = loop {
+        let proof = key.proof("POST", &url, None)?;
+        let res = http
+            .post(&url)
+            .header("dpop", proof)
+            .form(&[
+                ("grant_type", TOKEN_EXCHANGE),
+                ("subject_token", subject),
+                ("subject_token_type", subject_type),
+                ("requested_token_type", ACCESS_TOKEN_TYPE),
+                ("client_label", "InstaADE proxy"),
+            ])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        let gateway = matches!(res.status().as_u16(), 502..=504);
+        if !gateway || tries == GATEWAY_TRIES {
+            break res;
+        }
+        tokio::time::sleep(retry * tries).await;
+        tries += 1;
+    };
     let status = res.status();
     if !status.is_success() {
         let body: Value = res.json().await.unwrap_or_default();
@@ -457,6 +483,67 @@ pub(crate) mod tests {
             PAIRING_SCRIPT.contains(r#"--base-dir "$HOME/.t3-instabox/$(cat /etc/machine-id)""#)
         );
         assert!(PAIRING_SCRIPT.contains("--json"));
+    }
+
+    #[tokio::test]
+    async fn a_gateway_error_while_t3_starts_is_asked_again() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"access_token": "up-1", "token_type": "DPoP", "expires_in": 60}),
+            ))
+            .mount(&server)
+            .await;
+        let key = DpopKey::generate().unwrap();
+        let http = reqwest::Client::new();
+        let (token, _) = exchange_with(
+            &http,
+            &server.uri(),
+            &key,
+            "pc-1",
+            BOOTSTRAP_TOKEN_TYPE,
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(token, "up-1");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_asked_again() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let key = DpopKey::generate().unwrap();
+        let http = reqwest::Client::new();
+        let e = exchange_with(
+            &http,
+            &server.uri(),
+            &key,
+            "pc-1",
+            BOOTSTRAP_TOKEN_TYPE,
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("HTTP 401"), "{e}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]

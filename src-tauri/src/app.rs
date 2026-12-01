@@ -4640,10 +4640,22 @@ impl Core {
                         match self.t3_proxy_for(ade, &c.machine_id, Some(version)).await {
                             // T3 Code pairs with the sandbox's local proxy instead.
                             Some(hub) => match self.current_client() {
-                                Some(client) => self
-                                    .proxy_pair_link(&hub, &client, &c.machine_id, account)
-                                    .await
-                                    .and_then(|l| self.open_for(account, &l)),
+                                Some(client) => {
+                                    let paired_before = self
+                                        .read_in(account, |i| {
+                                            i.data.connected.contains(&c.machine_id)
+                                        })
+                                        .unwrap_or(true);
+                                    let link = self
+                                        .proxy_pair_link(&hub, &client, &c.machine_id, account)
+                                        .await;
+                                    // T3 Code gets only the proxy's address from here, so it
+                                    // has no published port to switch from.
+                                    if !paired_before {
+                                        hub.finish_switch_guide(&c.machine_id).await;
+                                    }
+                                    link.and_then(|l| self.open_for(account, &l))
+                                }
                                 None => Err(not_signed_in()),
                             },
                             None => self.open_for(account, link),
@@ -8951,6 +8963,18 @@ mod tests {
         let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
         assert_eq!(core.pair_again("m1", None).await, Ok(()));
         assert!(proxy_link(&take(&opened)));
+        assert_eq!(core.state().t3_switch, None);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_first_paired_through_the_t3_proxy_never_shows_the_switch_guide() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
+        assert_eq!(core.connect_sandbox("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
+        // T3 Code has not used the proxy's link yet when the user opens it again.
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1, "the pairing link opens");
         assert_eq!(core.state().t3_switch, None);
     }
 
