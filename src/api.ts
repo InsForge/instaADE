@@ -76,6 +76,9 @@ export const githubRepos = (id: string) => invoke<GitHubRepo[]>("github_repos", 
 export const openRepo = (id: string, repo: string) => invoke<void>("open_repo", { id, repo });
 /** Cancel on the clone: kills Paradev's CLI. The host may finish a clone it started. */
 export const cancelRepo = (id: string) => invoke<void>("cancel_repo", { id });
+/** No repo? Open a session: opens the sandbox's session in Paradev, found or made now, to prompt
+ * without a repo. The repo step stays. */
+export const openSession = (id: string) => invoke<void>("open_session", { id });
 export const sshCommand = (id: string) => invoke<string>("ssh_command", { id });
 export const openSsh = (id: string) => invoke<void>("open_ssh", { id });
 export const addMcp = (client: McpClient) => invoke<void>("add_mcp", { client });

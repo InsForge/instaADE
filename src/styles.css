@@ -2001,6 +2001,19 @@ ul.group {
   padding-bottom: 6px;
 }
 
+/* Paradev's repo step: No repo? Open a session, on a line of its own under the step's buttons */
+.repo-step-more {
+  display: flex;
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+/* Lined up with the text above, with room for its hover background. */
+.repo-step-more .btn.sm.text {
+  min-width: 0;
+  margin-left: -6px;
+  padding: 0 6px;
+}
+
 /* The repo picker of Paradev's repo step: the repos in a box like the ADE menu's */
 .stack.repo-picker {
   gap: 10px;

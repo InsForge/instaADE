@@ -22,7 +22,8 @@
         "transparent": true,
         "visible": false,
         "alwaysOnTop": true,
-        "skipTaskbar": true
+        "skipTaskbar": true,
+        "acceptFirstMouse": true
       }
     ],
     "security": { "csp": null }

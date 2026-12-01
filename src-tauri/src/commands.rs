@@ -248,6 +248,13 @@ pub fn cancel_repo(core: Shared<'_>, id: String) {
     core.cancel_repo(&id);
 }
 
+/// No repo? Open a session, on Paradev's repo step: opens the sandbox's session in Paradev,
+/// found or made now. The step stays.
+#[tauri::command]
+pub async fn open_session(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().open_session(&id).await
+}
+
 #[tauri::command]
 pub async fn ssh_command(core: Shared<'_>, id: String) -> Res<String> {
     core.ssh_command(&id).await

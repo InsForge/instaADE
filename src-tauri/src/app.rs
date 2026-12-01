@@ -341,10 +341,9 @@ pub enum RepoStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepKind {
-    /// The sandbox's session opened: bring a repo into the app.
+    /// The host runs: bring a repo into the app, after the GitHub sign-in on the sandbox, which
+    /// also gives git there a name and email. The app's one step once its host runs.
     AddRepo,
-    /// The session could not be made: git on the sandbox has no name or email.
-    GitIdentity,
     /// Herdr Desktop has no herdr-core yet: install it there, then Open again.
     InstallCore,
 }
@@ -1354,11 +1353,31 @@ enum AddedHost {
     Failed(ErrorView),
 }
 
+/// What a host ADE's CLI said of the sandbox's session (`Core::run_session`), and the app
+/// checked again after it.
+struct SessionRun {
+    session: HostSession,
+    /// Some(true) only for the same bundle at a version read before and after the CLI and found
+    /// equal. None: the same bundle, but a version could not be read, so it is not known to be
+    /// the app whose CLI ran.
+    same: Option<bool>,
+    /// The app that passed its check after the CLI.
+    app: PathBuf,
+}
+
 /// The ADE's app fails its check (`Core::checked_app`), or InstaADE cannot tell it is the app
 /// it checked before.
 fn not_verified(ade: Ade) -> ErrorView {
     ErrorView::other(format!(
         "Could not verify the {} app. Install it again from its official download.",
+        ade.name()
+    ))
+}
+
+/// A host ADE's CLI could not list or make the sandbox's session (`HostSession::Failed`).
+fn session_failed(ade: Ade, why: &str) -> ErrorView {
+    ErrorView::other(format!(
+        "{}'s CLI could not open the sandbox's session: {why}.",
         ade.name()
     ))
 }
@@ -3147,19 +3166,12 @@ impl Core {
     /// (`StepKind::AddRepo`). A new host has no project, and the app's new-workspace page asks
     /// for one before anything else. Else it opens `host.link`, that page with the host picked:
     /// - with nothing more when the CLI cannot be asked (none, or not signed in)
-    /// - with a next step when git on the sandbox has no name or email, which a new session
-    ///   needs (`StepKind::GitIdentity`)
+    /// - with the same repo step when git on the sandbox has no name or email, which a new
+    ///   session needs: the step's GitHub sign-in sets them, and its repo needs no session
     /// - with the error when listing or making the session failed
     ///
-    /// The CLI can run for a minute or more, so the app is found and checked again after it,
-    /// right before any link opens (`checked_app`). With no app, or one that fails the check,
-    /// nothing opens and no step shows. The session's link comes from the CLI of `app`, so it
-    /// opens only in that same bundle, at a version read before and after the CLI and found
-    /// equal. When another bundle or version is the app now, it does not open, and the error
-    /// asks the user to open the sandbox again: the session is on the host by then, so that
-    /// Open finds it at once, with the new app's CLI. When a version cannot be read, it does not
-    /// open either, with the error of an app that fails its check. A link the CLI did not make
-    /// (the new-workspace page) opens in the app that passed. `connect`: as for `open_host`.
+    /// The session's link opens only as `run_session` allows. A link the CLI did not make (the
+    /// new-workspace page) opens in the app that passed. `connect`: as for `open_host`.
     async fn open_running_host(
         self: &Arc<Self>,
         ade: Ade,
@@ -3169,28 +3181,9 @@ impl Core {
         account: u64,
         connect: bool,
     ) -> Res<()> {
-        let name = self.sandbox_name(account, id).await?;
-        let version = local_version(ade, app).await;
-        let sessions = self.sessions.clone();
-        let (cli_app, host_id) = (app.to_path_buf(), host.host_id.clone());
-        // The CLI reaches the host through the app's relay: seconds, off the async runtime.
-        let session = tokio::task::spawn_blocking(move || sessions(ade, &cli_app, &host_id, &name))
-            .await
-            .unwrap_or_else(|_| HostSession::Failed("The CLI run stopped".into()));
-        let checked = self.checked_app(ade).await?;
-        let after = local_version(ade, &checked).await;
-        // Some(true) only for the same bundle at a version read both times and found equal.
-        // None: the same bundle, but a version could not be read, so it is not known to be
-        // the app whose CLI ran.
-        let same = if checked != app {
-            Some(false)
-        } else {
-            match (version, after) {
-                (Some(before), Some(now)) => Some(before == now),
-                _ => None,
-            }
-        };
-        let app = checked.as_path();
+        let SessionRun { session, same, app } =
+            self.run_session(ade, id, app, host, account).await?;
+        let app = app.as_path();
         let step = |kind| NextStepView {
             sandbox_id: id.to_string(),
             ade,
@@ -3202,22 +3195,7 @@ impl Core {
         };
         match session {
             HostSession::Ready { created, .. } if same != Some(true) => {
-                let why = if same.is_none() {
-                    "its version could not be read"
-                } else {
-                    "the app changed while its CLI ran"
-                };
-                self.log(format!(
-                    "{}: the session link of sandbox {id} does not open: {why} (made now: {created})",
-                    ade.name()
-                ));
-                Err(match same {
-                    None => not_verified(ade),
-                    Some(_) => ErrorView::other(format!(
-                        "{name} changed while InstaADE opened the sandbox's session. Click Open in {name} again.",
-                        name = ade.name()
-                    )),
-                })
+                Err(self.session_link_refused(ade, id, same, created))
             }
             HostSession::Ready { link, created } => {
                 if created {
@@ -3244,7 +3222,9 @@ impl Core {
                     "{}: no session for sandbox {id}: git has no name or email there",
                     ade.name()
                 ));
-                self.show_next_step(account, step(StepKind::GitIdentity), connect)?;
+                // The repo step, also after Done: the session the Open was for could not be
+                // made, and the step's GitHub sign-in is what gives git a name and email.
+                self.show_next_step(account, step(StepKind::AddRepo), connect)?;
                 self.check_github_for_step(id, account, connect);
                 let opened = self.open_with(account, &host.link, Some(app));
                 if opened.is_err() {
@@ -3265,18 +3245,165 @@ impl Core {
                     ade.name()
                 ));
                 self.open_with(account, &host.link, Some(app))?;
-                Err(ErrorView::other(format!(
-                    "{}'s CLI could not open the sandbox's session: {why}.",
-                    ade.name()
-                )))
+                Err(session_failed(ade, &why))
             }
         }
     }
 
-    /// After a plain Open showed a host ADE's step that names the GitHub sign-in: checks GitHub
-    /// on sandbox `id` in the background, so the step and the sign-in block under it show what
-    /// is true. Not when the app knows GitHub is signed in there. A connect checks it anyway,
-    /// at its end (`check_github_after_flow`).
+    /// Has the host ADE's CLI in the app at `app`, which was just checked, find or make the
+    /// sandbox's own session on running `host` (`ade::Host::session`). The CLI can run for a
+    /// minute or more, so the app is found and checked again after it (`checked_app`): with no
+    /// app, or one that fails the check, an error. The session's link comes from the CLI of
+    /// `app`, so it may open only in that same bundle, at a version read before and after the
+    /// CLI and found equal (`SessionRun::same`, else `session_link_refused`).
+    async fn run_session(
+        self: &Arc<Self>,
+        ade: Ade,
+        id: &str,
+        app: &Path,
+        host: &connect::RunningHost,
+        account: u64,
+    ) -> Res<SessionRun> {
+        let name = self.sandbox_name(account, id).await?;
+        let version = local_version(ade, app).await;
+        let sessions = self.sessions.clone();
+        let (cli_app, host_id) = (app.to_path_buf(), host.host_id.clone());
+        // The CLI reaches the host through the app's relay: seconds, off the async runtime.
+        let session = tokio::task::spawn_blocking(move || sessions(ade, &cli_app, &host_id, &name))
+            .await
+            .unwrap_or_else(|_| HostSession::Failed("The CLI run stopped".into()));
+        let checked = self.checked_app(ade).await?;
+        let after = local_version(ade, &checked).await;
+        let same = if checked != app {
+            Some(false)
+        } else {
+            match (version, after) {
+                (Some(before), Some(now)) => Some(before == now),
+                _ => None,
+            }
+        };
+        Ok(SessionRun {
+            session,
+            same,
+            app: checked,
+        })
+    }
+
+    /// The error of a session link that does not open (`SessionRun::same` is not Some(true)).
+    /// When another bundle or version is the app now, the error asks the user to open the
+    /// sandbox again: the session is on the host by then, so that Open finds it at once, with
+    /// the new app's CLI. When a version cannot be read, it is the error of an app that fails
+    /// its check.
+    fn session_link_refused(
+        &self,
+        ade: Ade,
+        id: &str,
+        same: Option<bool>,
+        created: bool,
+    ) -> ErrorView {
+        let why = if same.is_none() {
+            "its version could not be read"
+        } else {
+            "the app changed while its CLI ran"
+        };
+        self.log(format!(
+            "{}: the session link of sandbox {id} does not open: {why} (made now: {created})",
+            ade.name()
+        ));
+        match same {
+            None => not_verified(ade),
+            Some(_) => ErrorView::other(format!(
+                "{name} changed while InstaADE opened the sandbox's session. Click Open in {name} again.",
+                name = ade.name()
+            )),
+        }
+    }
+
+    /// No repo? Open a session, on a host ADE's repo step (Paradev): opens the sandbox's own
+    /// session on the host, found or made now, as Open does when git there has a name and
+    /// email, for a user who prompts without a repo. The step stays. It holds the popover as
+    /// an Open does (`open_in_ade`), and one that fails holds nothing.
+    pub async fn open_session(self: &Arc<Self>, id: &str) -> Res<()> {
+        let account = self.account();
+        let number = self.hold_for_open(account);
+        let r = self.open_session_now(id).await;
+        if r.is_err() {
+            self.release_open(account, number);
+        }
+        r
+    }
+
+    /// `open_session`, on a sandbox marked with Paradev. The app is checked before the sandbox
+    /// wakes, and again after the host check and after the CLI, as for Open (`run_session`).
+    /// Only the session's link opens: when the session cannot be made, the error says why and
+    /// nothing opens. Without git's name and email there, the error points at the GitHub
+    /// sign-in, which sets them, or, when GitHub is signed in, at git's own settings.
+    async fn open_session_now(self: &Arc<Self>, id: &str) -> Res<()> {
+        let ade = Ade::Paradev;
+        let (client, account, marked) =
+            self.signed_in_with(|i| i.data.ades_of(id).contains(&ade))?;
+        if !marked {
+            return Err(ErrorView::other(format!(
+                "Click Install {} on the sandbox first.",
+                ade.name()
+            )));
+        }
+        let r = async {
+            self.check_app_first(ade).await?;
+            sandbox::ensure_running(&client, id)
+                .await
+                .map_err(ErrorView::from)?;
+            let host = connect::host_link(&client, ade, id)
+                .await
+                .map_err(ErrorView::from)?;
+            let app = self.checked_app(ade).await?;
+            let SessionRun { session, same, app } =
+                self.run_session(ade, id, &app, &host, account).await?;
+            match session {
+                HostSession::Ready { created, .. } if same != Some(true) => {
+                    Err(self.session_link_refused(ade, id, same, created))
+                }
+                HostSession::Ready { link, created } => {
+                    if created {
+                        self.log(format!("{}: made the session of sandbox {id}", ade.name()));
+                    }
+                    self.open_with(account, &link, Some(&app))
+                }
+                HostSession::NoGitIdentity => {
+                    let name = self.sandbox_name(account, id).await?;
+                    let github = self
+                        .read_in(account, |i| {
+                            matches!(i.data.github.get(id), Some(Github::SignedIn { .. }))
+                        })
+                        .ok_or_else(account_changed)?;
+                    let fix = if github {
+                        "Set git's user.name and user.email there, then try again."
+                    } else {
+                        "Click Sign in to GitHub first. It sets them."
+                    };
+                    Err(ErrorView::other(format!(
+                        "{} needs git's name and email on {name} for a session. {fix}",
+                        ade.name()
+                    )))
+                }
+                HostSession::NotTried(why) => Err(ErrorView::other(format!(
+                    "Could not open a session in {}: {why}.",
+                    ade.name()
+                ))),
+                HostSession::Failed(why) => Err(session_failed(ade, &why)),
+            }
+        };
+        let out = self.act(account, r).await;
+        if out.is_ok() {
+            self.finish_claude_onboarding(ade, id, account);
+        }
+        out
+    }
+
+    /// After a plain Open showed a host ADE's repo step, whose first step signs GitHub in:
+    /// checks GitHub on sandbox `id` in the background, so the step shows what is true. Not
+    /// when the app knows GitHub is signed in there. A connect checks it anyway, at its end
+    /// (`check_github_after_flow`).
     fn check_github_for_step(self: &Arc<Self>, id: &str, account: u64, connect: bool) {
         let signed_in = self
             .read_in(account, |i| {
@@ -3808,14 +3935,29 @@ impl Core {
     }
 
     /// Done on the next step in `ade` on sandbox `id`. An Open of that sandbox in that ADE
-    /// shows the step no more while the app runs; an Install or Reconnect shows it again.
+    /// shows the step no more while the app runs; an Install or Reconnect shows it again. A
+    /// repo step showed the GitHub sign-in in place of its own block, so its Done also ends
+    /// the block that says GitHub signed in there (`github_done`): it does not show after it.
     pub fn dismiss_next_step(&self, id: &str, ade: Ade) {
         self.update(|i| {
-            if i.state.next_steps.iter().any(|s| s.is(id, ade)) {
-                i.state.next_steps.retain(|s| !s.is(id, ade));
-                i.data.steps_holding.remove(&(id.to_string(), ade));
-                i.data.steps_done.insert((id.to_string(), ade));
-                i.data.repos.remove(id);
+            let Some(kind) = i
+                .state
+                .next_steps
+                .iter()
+                .find(|s| s.is(id, ade))
+                .map(|s| s.kind)
+            else {
+                return;
+            };
+            i.state.next_steps.retain(|s| !s.is(id, ade));
+            i.data.steps_holding.remove(&(id.to_string(), ade));
+            i.data.steps_done.insert((id.to_string(), ade));
+            i.data.repos.remove(id);
+            if kind == Some(StepKind::AddRepo)
+                && let Some(Github::SignedIn { just, .. }) = i.data.github.get_mut(id)
+            {
+                *just = None;
+                i.github_views();
             }
         });
     }
@@ -8706,32 +8848,58 @@ mod tests {
         );
     }
 
+    /// A new sandbox's git has no name or email, so its session cannot be made. Open opens the
+    /// new-workspace page with the one repo step, whose GitHub sign-in sets them. A repo needs
+    /// no session: one picked on that step clones and opens with no second Open.
     #[tokio::test]
-    async fn without_git_identity_paradev_opens_its_new_workspace_page_and_says_what_to_do() {
-        let (_server, base) = paradev_marked().await;
-        let (sessions, _) = paradev_sessions(HostSession::NoGitIdentity);
+    async fn without_git_identity_paradev_opens_its_new_workspace_page_with_the_repo_step() {
+        let (_server, base) = repo_server("folder=absent\n").await;
+        let (sessions, asked) = paradev_sessions(HostSession::NoGitIdentity);
+        let (projects, calls) = paradev_projects(|ask, _| match ask {
+            ProjectAsk::Find => Project::Missing,
+            _ => Project::Ready(REPO_PROJECT.into()),
+        });
         let ParadevCore {
             core,
             opened,
             copied: _,
             app,
             _dir,
-        } = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        } = paradev_core_all(&base, CmuxHere::Real, None, Some(sessions), Some(projects));
         core.refresh(false).await;
         assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
         let s = core.state();
-        assert_eq!(s.next_steps, [paradev_step_of(StepKind::GitIdentity)]);
+        assert_eq!(s.next_steps, [paradev_step_of(StepKind::AddRepo)]);
         assert_eq!(s.error, None);
         assert_eq!(
             *opened.lock().unwrap(),
             [format!("{PARADEV_LINK} in {}", app.display())]
+        );
+        assert_eq!(core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
+        let asks: Vec<ProjectAsk> = calls.lock().unwrap().iter().map(|c| c.3).collect();
+        assert_eq!(asks, [ProjectAsk::Find, ProjectAsk::Clone]);
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            1,
+            "no session call but the Open's"
+        );
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [
+                format!("{PARADEV_LINK} in {}", app.display()),
+                format!("{REPO_LINK} in {}", app.display())
+            ]
+        );
+        assert_eq!(
+            core.state().next_steps,
+            [repo_step(RepoStatus::Ready, None)]
         );
         // The session still cannot be made: the step shows again on the next Open, Done or not.
         core.dismiss_next_step("m1", Ade::Paradev);
         assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
         assert_eq!(
             core.state().next_steps,
-            [paradev_step_of(StepKind::GitIdentity)]
+            [paradev_step_of(StepKind::AddRepo)]
         );
         // The Open holds the popover, as every Open does. Its step holds nothing itself.
         assert!(core.holds_popover(), "the Open holds the popover");
@@ -8750,12 +8918,171 @@ mod tests {
         );
         assert_eq!(
             p.core.state().next_steps,
-            [paradev_step_of(StepKind::GitIdentity)]
+            [paradev_step_of(StepKind::AddRepo)]
         );
         assert!(
             p.core.holds_popover(),
             "a Reconnect's step holds the popover"
         );
+    }
+
+    /// A stand-in for Paradev's CLI that answers each session call with the next of `answers`,
+    /// and counts the calls.
+    fn paradev_sessions_in_turn(answers: Vec<HostSession>) -> (HostSessions, Arc<Mutex<usize>>) {
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from(answers)));
+        let count = Arc::new(Mutex::new(0));
+        let sink = count.clone();
+        let sessions: HostSessions = Arc::new(move |ade, _, _, _| {
+            assert_eq!(ade, Ade::Paradev);
+            *sink.lock().unwrap() += 1;
+            answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("no more session calls")
+        });
+        (sessions, count)
+    }
+
+    /// No repo? Open a session, on the repo step: the sandbox's session opens as Open opens it
+    /// when git has a name and email, and the step stays. Without them nothing opens, and the
+    /// error says what sets them: the step's GitHub sign-in, or git itself once GitHub is
+    /// signed in.
+    #[tokio::test]
+    async fn no_repo_open_a_session_opens_the_session_and_the_repo_step_stays() {
+        let (_server, base) = paradev_marked().await;
+        let (sessions, asked) = paradev_sessions_in_turn(vec![
+            HostSession::NoGitIdentity,
+            HostSession::NoGitIdentity,
+            HostSession::NoGitIdentity,
+            ready(true),
+        ]);
+        let ParadevCore {
+            core,
+            opened,
+            copied: _,
+            app,
+            _dir,
+        } = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        core.refresh(false).await;
+        assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
+        core.release_popover();
+        let step = [paradev_step_of(StepKind::AddRepo)];
+        let e = core.open_session("m1").await.unwrap_err();
+        assert_eq!(
+            e.message,
+            "Paradev needs git's name and email on dev 1 for a session. Click Sign in to GitHub first. It sets them."
+        );
+        assert!(!core.holds_popover(), "a session that fails holds nothing");
+        core.update(|i| {
+            i.data.github.insert(
+                "m1".into(),
+                Github::SignedIn {
+                    login: Some("octocat".into()),
+                    just: None,
+                },
+            );
+            i.github_views();
+        });
+        let e = core.open_session("m1").await.unwrap_err();
+        assert_eq!(
+            e.message,
+            "Paradev needs git's name and email on dev 1 for a session. Set git's user.name and user.email there, then try again."
+        );
+        assert_eq!(opened.lock().unwrap().len(), 1, "nothing opened");
+        assert_eq!(core.state().next_steps, step);
+        assert_eq!(core.open_session("m1").await, Ok(()));
+        assert_eq!(*asked.lock().unwrap(), 4);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [
+                format!("{PARADEV_LINK} in {}", app.display()),
+                format!("{SESSION_LINK} in {}", app.display())
+            ]
+        );
+        let s = core.state();
+        assert_eq!((s.next_steps.as_slice(), s.error), (step.as_slice(), None));
+        assert!(core.holds_popover(), "it holds the popover as an Open does");
+    }
+
+    /// No repo? Open a session needs Paradev on the sandbox: else nothing wakes and the CLI is
+    /// not asked.
+    #[tokio::test]
+    async fn no_repo_open_a_session_needs_paradev_on_the_sandbox() {
+        let (server, base) =
+            paradev_server(serde_json::json!({"instabox-bridge": "t3"}), "active").await;
+        let (sessions, asked) = paradev_sessions(ready(false));
+        let p = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        p.core.refresh(false).await;
+        let e = p.core.open_session("m1").await.unwrap_err();
+        assert_eq!(e.message, "Click Install Paradev on the sandbox first.");
+        assert!(asked.lock().unwrap().is_empty());
+        assert!(p.opened.lock().unwrap().is_empty());
+        assert!(!requests(&server).await.iter().any(|x| x.ends_with("/exec")));
+        assert!(!p.core.holds_popover());
+    }
+
+    /// No repo? Open a session keeps Open's checks of the app: after the CLI, the app is found
+    /// and checked again, and a link from the CLI of an app that failed, moved or changed its
+    /// version never opens.
+    #[tokio::test]
+    async fn no_repo_open_a_session_checks_the_app_again_after_the_cli() {
+        for change in [AppChange::Fails, AppChange::Moves, AppChange::Updates] {
+            let (_server, base) = paradev_marked().await;
+            let switch = Switch::new();
+            let flip = switch.change(change);
+            let sessions: HostSessions = Arc::new(move |_, _, _, _| {
+                flip();
+                ready(true)
+            });
+            let (core, opened, _) = switch.core(&base, None, Some(sessions));
+            core.refresh(false).await;
+            let e = core.open_session("m1").await.unwrap_err();
+            let want = if change == AppChange::Fails {
+                "Could not verify the Paradev app. Install it again from its official download."
+            } else {
+                "Paradev changed while InstaADE opened the sandbox's session. Click Open in Paradev again."
+            };
+            assert_eq!(e.message, want, "{change:?}");
+            assert!(opened.lock().unwrap().is_empty(), "{change:?}");
+            assert!(!core.holds_popover(), "{change:?}");
+        }
+    }
+
+    /// The repo step shows the GitHub sign-in in place of the GitHub block, so its Done also
+    /// ends the block that says GitHub signed in: that block never shows once the step goes.
+    /// Done on another step leaves it.
+    #[tokio::test]
+    async fn done_on_the_repo_step_ends_the_github_signed_in_block() {
+        let (_server, base) = paradev_marked().await;
+        let p = paradev_core(&base, CmuxHere::Real);
+        p.core.refresh(false).await;
+        let signed_in = |p: &ParadevCore| {
+            p.core.update(|i| {
+                i.data.github.insert(
+                    "m1".into(),
+                    Github::SignedIn {
+                        login: Some("octocat".into()),
+                        just: Some(CommitsAs {
+                            name: "The Octocat".into(),
+                            email: "583231+octocat@users.noreply.github.com".into(),
+                        }),
+                    },
+                );
+                i.github_views();
+            });
+        };
+        let commits_as = |p: &ParadevCore| p.core.state().github[0].commits_as.is_some();
+        signed_in(&p);
+        p.core.update(|i| i.state.next_steps.push(paradev_step()));
+        p.core.dismiss_next_step("m1", Ade::Paradev);
+        assert!(commits_as(&p), "the host's set-up step leaves it");
+        p.core
+            .update(|i| i.state.next_steps.push(paradev_step_of(StepKind::AddRepo)));
+        p.core.dismiss_next_step("m1", Ade::Paradev);
+        assert!(!commits_as(&p), "the repo step ends it");
+        assert_eq!(p.core.state().github[0].status, GithubStatus::SignedIn);
+        assert_eq!(p.core.state().next_steps, []);
     }
 
     #[tokio::test]
@@ -9109,7 +9436,7 @@ mod tests {
                     assert_eq!(r, Ok(()));
                     let new = found.lock().unwrap().clone();
                     assert_eq!(opened, [format!("{PARADEV_LINK} in {}", new.display())]);
-                    assert_eq!(steps, [paradev_step_of(StepKind::GitIdentity)]);
+                    assert_eq!(steps, [paradev_step_of(StepKind::AddRepo)]);
                 }
             }
         }
@@ -9809,9 +10136,9 @@ mod tests {
             .count()
     }
 
-    /// A plain Open that shows a Paradev step which names the GitHub sign-in checks GitHub
-    /// once, so the UI knows whether to name it. Not again once it knows gh is signed in, and
-    /// not for an Open without a step.
+    /// A plain Open that shows Paradev's repo step, whose first step is the GitHub sign-in,
+    /// checks GitHub once, so the step shows whether it is done. Not again once it knows gh is
+    /// signed in, and not for an Open without a step.
     #[tokio::test]
     async fn a_paradev_step_on_open_checks_github_until_it_is_known_signed_in() {
         let (server, base) = paradev_marked().await;

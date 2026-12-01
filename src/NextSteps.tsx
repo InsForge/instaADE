@@ -5,7 +5,6 @@ import { adeName } from "./ades";
 import { copyText } from "./common";
 import type { Run } from "./common";
 import FollowedSteps from "./FollowedSteps";
-import { githubOf } from "./GitHubSignIn";
 import { Check, Copy } from "./icons";
 import ParadevRepoStep from "./ParadevRepoStep";
 import type { AdeId, AppState, NextStepView } from "./types";
@@ -28,45 +27,10 @@ const ORCA_DONE = { notListed: 0, listed: 2, connected: 3, ready: 4 };
 /** Every step of a followed next step is done: the block turns green, until Done. */
 export const allDone = (text: StepText) => text.done !== null && text.done >= text.steps.length;
 
-/** Where the user signs GitHub in on the step's sandbox, as far as the app knows. signedIn: it is.
- * below: the sign-in block under the step offers it. details: the sandbox's details do. missing:
- * the sandbox has no GitHub CLI. */
-export type GitHubHint = "signedIn" | "below" | "details" | "missing";
-
-/** `GitHubHint` for sandbox `id`, from what the app last checked. The block under the step shows
- * while a sign-in runs, and offers it on a running sandbox until Later. */
-export function githubHint(state: AppState, id: string): GitHubHint {
-  const g = githubOf(state, id);
-  const running = state.sandboxes.some((s) => s.id === id && s.state === "running");
-  switch (g?.status) {
-    case "signedIn":
-    case "missing":
-      return g.status;
-    case "starting":
-    case "stopping":
-    case "signing":
-      return "below";
-    case "signedOut":
-      return running && !g.later ? "below" : "details";
-    default:
-      return "details";
-  }
-}
-
-/** The step that signs GitHub in, in the labels of the block below or the details. */
-const signIn = (hint: GitHubHint) => (hint === "below" ? "Click Sign in to GitHub below" : "In this sandbox's details, click Sign in under GitHub");
-
-/** Paradev's steps: set the host up, or, once its host runs, give git a name and email so
- * Paradev can make the session. Bringing a repo is a block of its own (`ParadevRepoStep`), so it
- * has no text here. */
-function paradevText(step: NextStepView, connect: string, github: GitHubHint): StepText | null {
-  const plain = (title: string, steps: string[]): StepText => ({ title, steps, note: null, copy: null, done: null });
-  const canSignIn = github === "below" || github === "details";
+/** Paradev's steps: set the host up. Once its host runs, its one step is the block that signs
+ * GitHub in and brings a repo (`ParadevRepoStep`), so that step has no text here. */
+function paradevText(step: NextStepView, connect: string): StepText | null {
   if (step.kind === "addRepo") return null;
-  if (step.kind === "gitIdentity") {
-    const set = canSignIn ? `${signIn(github)}. It sets them.` : "Set git's user.name and user.email on the sandbox";
-    return plain("Paradev needs git's name and email on the sandbox", [set, "Click Open in Paradev again"]);
-  }
   // The SSH address holds a token, so the UI never shows it or copies it.
   return {
     title: "Set up the host in Paradev",
@@ -78,9 +42,8 @@ function paradevText(step: NextStepView, connect: string, github: GitHubHint): S
 }
 
 /** The words of each ADE's next step, from the facts the back end sends, in the apps' own
- * labels. `connect` names the button on this screen that sets the ADE up again. `github`: where
- * the user signs GitHub in on the step's sandbox. */
-const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string, github: GitHubHint) => StepText | null>> = {
+ * labels. `connect` names the button on this screen that sets the ADE up again. */
+const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string) => StepText | null>> = {
   orca: ({ alias, seen }) => ({
     title: `Connect ${alias} in Orca`,
     steps: [
@@ -122,8 +85,7 @@ const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string, github: 
       : null,
 };
 
-export const stepText = (step: NextStepView, connect = "Connect", github: GitHubHint = "details"): StepText | null =>
-  TEXT[step.ade]?.(step, connect, github) ?? null;
+export const stepText = (step: NextStepView, connect = "Connect"): StepText | null => TEXT[step.ade]?.(step, connect) ?? null;
 
 /** Finds a step's block on the screen, such as to scroll a new one into view. */
 export const stepKey = (step: NextStepView) => `${step.sandboxId}:${step.ade}`;
@@ -202,7 +164,7 @@ export default function NextSteps({
     if (step.sandboxId !== id) return [];
     if (bringsRepo(step)) return [{ step, text: null }];
     const label = step.ade === connect ? "Connect" : `Install ${adeName(state, step.ade)}`;
-    const text = stepText(step, label, githubHint(state, id));
+    const text = stepText(step, label);
     return text ? [{ step, text }] : [];
   });
   if (!steps.length) return null;
