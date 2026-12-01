@@ -74,7 +74,7 @@ Every **Open in** wakes the sandbox first.
 - **[Herdr](docs/ades.md#herdr)** · runs in your terminal, or in Herdr Desktop (macOS)
   - Installs Herdr on the sandbox and opens it in your terminal over SSH.
   - Closing the terminal leaves Herdr and its agents running. The next **Open in Herdr** attaches again.
-  - With [Herdr Desktop](docs/ades.md#herdr-desktop) on your Mac, **Open in Herdr** adds the sandbox as a machine there and opens its space. **Terminal** in the sandbox's details still opens Herdr in your terminal.
+  - With [Herdr Desktop](docs/ades.md#herdr-desktop) on your Mac, **Open in Herdr** adds the sandbox as a machine there and opens its space. **Terminal** in the sandbox's details still opens Herdr in your terminal. The two keep separate sessions, each with its own agents.
 - **[Amp](docs/ades.md#amp)** · no app, runs in your terminal
   - Installs Amp on the sandbox and opens it in your terminal over SSH.
   - First time: press `y` when Amp asks to log in, open the link it shows on your computer, sign in and check the code.
