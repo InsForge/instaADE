@@ -1718,8 +1718,11 @@ test("Herdr with Herdr Desktop: Open goes there, and Terminal in the details ope
     open_ade_in_terminal: () => null,
   });
   await userEvent.click(await screen.findByText("web"));
-  // The row says where Open goes, and Terminal is the second button.
-  expect(screen.getByText("Opens in Herdr Desktop")).toBeTruthy();
+  // The row has Herdr's logo and name, Terminal and Open, and no line under the name.
+  const row = screen.getByRole("button", { name: "Open in Herdr" }).closest(".connected-ade-row") as HTMLElement;
+  expect(row.querySelector('.card-ade-logo[data-ade="herdr"]')).toBeTruthy();
+  expect(row.textContent).toBe("HerdrTerminalOpen");
+  expect(screen.queryByText(/Opens in/)).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Open in Herdr" }));
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "herdr" });
   const terminal = screen.getByRole("button", { name: "Open Herdr in Terminal" });
@@ -1776,9 +1779,8 @@ test("a Herdr Desktop that fails its signature check still has the Terminal butt
     open_ade_in_terminal: () => null,
   });
   await userEvent.click(await screen.findByText("web"));
-  // The row says it is here but not verified, instead of where Open goes.
+  // The row says it is here but not verified, since Open fails.
   expect(screen.getByText("Herdr Desktop could not be verified")).toBeTruthy();
-  expect(screen.queryByText("Opens in Herdr Desktop")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Open in Herdr" }));
   expect((await screen.findByRole("alert")).textContent).toBe(message);
   // The button the error names is on screen, and opens Herdr in Terminal.
