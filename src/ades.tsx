@@ -1,6 +1,6 @@
 import { adeLogoUrl } from "./hero/ade-logo";
 import { MarkTile } from "./icons";
-import type { AdeId, AppState, AppView, SandboxView } from "./types";
+import type { AdeId, AppState, AppView, NextStepView, SandboxView } from "./types";
 
 /** What the popover is for: plain Instabox (sandboxes only) or opening sandboxes in an ADE. */
 export type Mode = "instabox" | AdeId;
@@ -42,6 +42,11 @@ export const modeName = (state: AppState, mode: Mode) => (mode === "instabox" ? 
 
 /** True when the ADE is set up on the sandbox (its mark lists it). */
 export const hasAde = (s: SandboxView, id: AdeId) => s.ades.includes(id);
+
+/** A next step shows while the switcher picks its ADE, or the pick it came in, such as cmux or
+ * No ADE for an Open in Orca from a sandbox's details. Another pick hides it, but it stays:
+ * picking either again shows it as it is, and only Done takes it off. */
+export const stepShows = (step: NextStepView, mode: Mode) => mode === step.ade || mode === (step.cameIn ?? "instabox");
 
 /** T3 pairs with a server it installs, and keeps its version in step; cmux opens a link; Orca
  * connects an SSH host InstaADE writes; Paradev runs the sandbox as a host it sets up; Paseo

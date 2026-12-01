@@ -269,6 +269,7 @@ pub fn run() {
             commands::create_sandbox,
             commands::connect_sandbox,
             commands::dismiss_progress,
+            commands::ade_switched,
             commands::refresh_t3,
             commands::open_in_t3,
             commands::open_ade_in_terminal,

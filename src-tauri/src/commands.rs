@@ -79,6 +79,12 @@ pub fn dismiss_progress(core: Shared<'_>) {
     core.dismiss_progress();
 }
 
+/// The user switched the ADE the sandboxes open in: the errors about the ADE they left go.
+#[tauri::command]
+pub fn ade_switched(core: Shared<'_>) {
+    core.ade_switched();
+}
+
 /// Looks for the ADEs' desktop apps (T3 Code, cmux, Orca, Paradev, Paseo, and the OpenSSH
 /// client for Herdr and Amp) on this computer again, now.
 #[tauri::command]
@@ -117,10 +123,13 @@ pub fn hide_popover(app: AppHandle) {
     crate::tray::hide_popover(&app);
 }
 
-/// The popover's screen changed: the list (`list`) shows every next step, a sandbox's details
-/// (`sandbox`) its own, any other screen none. Only a step it shows holds the popover.
+/// The popover's screen or its switcher's pick changed: the list (`list`) shows every next
+/// step, a sandbox's details (`sandbox`) its own, any other screen none, and each only in the
+/// ADE the switcher picks (`ade`; None: No ADE) or the one it came in. Only a step it shows
+/// holds the popover.
 #[tauri::command]
-pub fn set_screen(core: Shared<'_>, list: bool, sandbox: Option<String>) {
+pub fn set_screen(core: Shared<'_>, list: bool, sandbox: Option<String>, ade: Option<Ade>) {
+    core.set_picked(ade);
     core.set_screen(match (list, sandbox) {
         (true, _) => StepsShown::All,
         (false, Some(id)) => StepsShown::Of(id),

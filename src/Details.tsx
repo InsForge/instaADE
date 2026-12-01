@@ -165,8 +165,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
     <>
       <div className="scroll">
         <div className="stack">
-          <NextSteps state={state} id={s.id} run={run} onChooseRepo={onChooseRepo} />
-          <GitHubStep state={state} id={s.id} run={run} />
+          <NextSteps state={state} id={s.id} run={run} mode={mode} onChooseRepo={onChooseRepo} />
+          <GitHubStep state={state} id={s.id} run={run} mode={mode} />
           <section className="section" aria-labelledby={powerId}>
             <h2 id={powerId} className="section-label">Power</h2>
             <div className="group">
@@ -255,6 +255,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
               {s.ades.length ? s.ades.map((id) => {
                 const needsUpdate = id === "t3" && (s.updatePending || s.desktopBehind);
                 // Herdr opens in Herdr Desktop when it is here, and in Terminal one click away.
+                // The row names Herdr Desktop only when it fails its check, so Open fails.
                 const app = terminalApp(state, id);
                 return (
                   <div className="group-row connected-ade-row" key={id}>
@@ -266,9 +267,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                           {needsUpdate && <span className="small amber">Needs update</span>}
                         </span>
                         {id === "t3" && s.t3Version && <span className="small muted">{s.t3Version}</span>}
-                        {app && (app.verified
-                          ? <span className="small muted">Opens in {app.name}</span>
-                          : <span className="small amber">{app.name} could not be verified</span>)}
+                        {app && !app.verified && <span className="small amber">{app.name} could not be verified</span>}
                       </div>
                     </div>
                     <div className="connected-ade-state">

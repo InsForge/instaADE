@@ -150,6 +150,9 @@ export interface NextStepView {
   /** addRepo: the repo the user chose in InstaADE and how its clone goes. null: none chosen
    * yet, or the user cancelled. */
   repo: RepoStepView | null;
+  /** The ADE the switcher picked when the step came; null: No ADE. The step shows only while
+   * the switcher picks its own ADE or this one (`ades.stepShows`). */
+  cameIn: AdeId | null;
 }
 
 /**

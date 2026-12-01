@@ -25,7 +25,7 @@ use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, T
 use crate::auth::{self, Provider, Session};
 use crate::clipboard::SecretClipboard;
 use crate::connected::ConnectedStore;
-use crate::errors::ErrorView;
+use crate::errors::{ErrorKind, ErrorView};
 use crate::gate::{Gate, guarded};
 use crate::github::{self, CommitsAs};
 use crate::mcp::{self, KeyStore, McpClient};
@@ -325,6 +325,10 @@ pub struct NextStepView {
     /// `StepKind::AddRepo`: the repo the user chose in InstaADE and how its clone goes
     /// (`Core::open_repo`). None: none chosen yet, or the user cancelled.
     pub repo: Option<RepoStepView>,
+    /// The ADE the popover's switcher picked when the step came (`Core::set_picked`). None: No
+    /// ADE. The step shows only while the switcher picks its own ADE or this one, so a step
+    /// that an Open or Install of another ADE brought shows where the user is.
+    pub came_in: Option<Ade>,
 }
 
 /// The repo the user chose for a host ADE's repo step, and where its clone on the sandbox is
@@ -366,6 +370,12 @@ pub enum StepKind {
 impl NextStepView {
     fn is(&self, id: &str, ade: Ade) -> bool {
         self.sandbox_id == id && self.ade == ade
+    }
+
+    /// Whether the step shows while the switcher picks `picked` (None: No ADE): its own ADE, or
+    /// the pick it came in.
+    fn shows_in(&self, picked: Option<Ade>) -> bool {
+        picked == Some(self.ade) || picked == self.came_in
     }
 }
 
@@ -552,6 +562,10 @@ pub struct Data {
     /// until the user clicks the menu bar icon or presses Escape (`release_popover`). An Open
     /// that fails takes out only its own number, so an Open that worked meanwhile still holds.
     pub open_holds: HashSet<u64>,
+    /// The last error an ADE's own action left on the error line, when it is about that ADE
+    /// (`about_ade`). A switch of the ADE in the UI clears it while the line still shows it
+    /// (`Core::ade_switched`).
+    pub ade_error: Option<ErrorView>,
     /// The number of the watch that follows each next step (`Core::watch_host`). A new watch
     /// of the same step gets a new number, and an older one stops at its next look.
     pub step_watches: HashMap<(String, Ade), u64>,
@@ -998,6 +1012,9 @@ struct Inner {
     refresh_error: Option<ErrorView>,
     /// Which next steps the popover's screen shows (`Core::set_screen`). Only those hold it.
     steps_shown: StepsShown,
+    /// The ADE the popover's switcher picks (`Core::set_picked`). None: No ADE. Of the steps
+    /// the screen shows, only those of this ADE, or that came in it, show and hold the popover.
+    picked: Option<Ade>,
 }
 
 /// Which next steps the popover's screen shows: every one (the list), those of one sandbox
@@ -1033,6 +1050,26 @@ impl Inner {
         let holding = std::mem::take(&mut self.data.github_holding);
         self.data.github_holding = holding.into_iter().filter(|id| self.in_view(id)).collect();
         self.github_views();
+    }
+
+    /// Whether the popover shows the next step in `ade` on sandbox `id`: the step is there, the
+    /// screen shows the sandbox's steps, and the switcher picks its ADE or the one it came in.
+    fn shows_step(&self, id: &str, ade: Ade) -> bool {
+        self.steps_shown.show(id)
+            && self
+                .state
+                .next_steps
+                .iter()
+                .any(|s| s.is(id, ade) && s.shows_in(self.picked))
+    }
+
+    /// A step the popover no longer shows holds it no more, also once it shows again.
+    fn release_hidden_steps(&mut self) {
+        let holding = std::mem::take(&mut self.data.steps_holding);
+        self.data.steps_holding = holding
+            .into_iter()
+            .filter(|(id, ade)| self.shows_step(id, *ade))
+            .collect();
     }
 
     /// `state.github` from what the app knows, for the sandboxes the list shows.
@@ -1383,6 +1420,16 @@ struct SessionRun {
     app: PathBuf,
 }
 
+/// Whether an error of an ADE's action is about that ADE: its app, its setup, its CLI, or an
+/// agent of it at work. Not one about the account, the plan, the sandbox's power (a wake that
+/// timed out) or the API and the connection, which an action of any ADE can get.
+fn about_ade(e: &ErrorView) -> bool {
+    matches!(
+        e.kind,
+        ErrorKind::Other | ErrorKind::Setup | ErrorKind::AdeBusy
+    )
+}
+
 /// The ADE's app fails its check (`Core::checked_app`), or InstaADE cannot tell it is the app
 /// it checked before.
 fn not_verified(ade: Ade) -> ErrorView {
@@ -1555,6 +1602,7 @@ impl Core {
                 account: 0,
                 refresh_error: None,
                 steps_shown: StepsShown::default(),
+                picked: None,
             }),
         }
     }
@@ -2677,7 +2725,16 @@ impl Core {
     /// A host ADE (Paradev) is checked: once its host runs, the sandbox is marked and opens in
     /// it; else the app's CLI, or the user in the app, sets the host up (`open_host`). A
     /// terminal ADE (Herdr, Amp) is installed, then opens in a terminal (`open_terminal`).
+    /// Its error, when it is about the ADE, goes when the user switches the ADE
+    /// (`ade_switched`).
     pub async fn connect_sandbox(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
+        let account = self.account();
+        let r = self.connect_sandbox_now(id, ade).await;
+        self.note_ade_error(account, &r);
+        r
+    }
+
+    async fn connect_sandbox_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = match self.signed_in() {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
@@ -2715,6 +2772,8 @@ impl Core {
     /// hold only keeps the popover: it never shows it or takes the focus. An Open that fails
     /// opens nothing and holds nothing. Opens can run side by side (the popover and the tray
     /// menu), so each holds under its own number, and a failed one ends only its own hold.
+    /// Its error, when it is about the ADE, goes when the user switches the ADE
+    /// (`ade_switched`).
     pub async fn open_in_ade(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
         let account = self.account();
         let number = self.hold_for_open(account);
@@ -2722,7 +2781,47 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        self.note_ade_error(account, &r);
         r
+    }
+
+    /// After an action of one ADE (Install, Reconnect, Open, Terminal, Pair again, Reinstall,
+    /// the session) of `account`: keeps its error when it is about the ADE (`about_ade`), so
+    /// that a switch of the ADE clears it (`ade_switched`).
+    fn note_ade_error<T>(&self, account: u64, r: &Res<T>) {
+        if let Err(e) = r
+            && about_ade(e)
+        {
+            self.update_in(account, |i| i.data.ade_error = Some(e.clone()));
+        }
+    }
+
+    /// The user switched the ADE the sandboxes open in: the error line and a failed setup's
+    /// line are about the ADE they left, so they go:
+    /// - the error an ADE's action left on the error line (`Data::ade_error`), while the line
+    ///   still shows it;
+    /// - a progress of an ADE that ended in an error about the ADE: a failed Install or
+    ///   Reconnect, or a create that failed once its sandbox existed (`fail_progress` keeps no
+    ///   other). Its Retry would set up the ADE the user left.
+    ///
+    /// Errors about the account, the plan, the sandbox's power or the connection stay. Next
+    /// steps stay too: each waits for its Done.
+    pub fn ade_switched(&self) {
+        self.update(|i| {
+            if let Some(e) = i.data.ade_error.take()
+                && i.state.error.as_ref() == Some(&e)
+            {
+                i.state.error = None;
+            }
+            let ade_failed = i
+                .state
+                .progress
+                .as_ref()
+                .is_some_and(|p| p.ade.is_some() && p.error.as_ref().is_some_and(about_ade));
+            if ade_failed {
+                i.clear_progress();
+            }
+        });
     }
 
     /// Holds the popover for an Open of `account` that is about to start, under a new number
@@ -3069,6 +3168,7 @@ impl Core {
                     seen: None,
                     kind: None,
                     repo: None,
+                    came_in: None,
                 };
                 let shown = connect || !done;
                 if shown {
@@ -3244,6 +3344,7 @@ impl Core {
             seen: None,
             kind: None,
             repo: None,
+            came_in: None,
         };
         self.show_next_step(account, step, true)?;
         let opened = self.open_with(account, h.setup_link, Some(&app));
@@ -3308,6 +3409,7 @@ impl Core {
             seen: None,
             kind: Some(StepKind::AddRepo),
             repo: None,
+            came_in: None,
         };
         self.show_next_step(account, step, connect)?;
         self.check_github_for_step(id, account, connect);
@@ -3398,6 +3500,7 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        self.note_ade_error(account, &r);
         r
     }
 
@@ -3727,6 +3830,7 @@ impl Core {
                         seen: None,
                         kind: Some(StepKind::InstallCore),
                         repo: None,
+                        came_in: None,
                     };
                     self.show_next_step(account, step, connect)?;
                 }
@@ -3776,6 +3880,7 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        self.note_ade_error(account, &r);
         r
     }
 
@@ -3848,6 +3953,13 @@ impl Core {
     /// Makes a new pairing link for a connected sandbox and opens it. Like Open, it makes none
     /// when the sandbox's old setup would refuse the pairing and could not be brought up to date.
     pub async fn pair_again(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
+        let account = self.account();
+        let r = self.pair_again_now(id, ade).await;
+        self.note_ade_error(account, &r);
+        r
+    }
+
+    async fn pair_again_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = self.signed_in()?;
         let linked = std::sync::atomic::AtomicBool::new(false);
         let r = async {
@@ -3985,12 +4097,21 @@ impl Core {
                         step.kind == Some(StepKind::AddRepo) && r.status != RepoStatus::Failed
                     })
                     .cloned();
+                // It came in the ADE the switcher picks now, so it shows there, also when the
+                // user opened or installed another ADE than the pick (from the details or the
+                // tray menu).
+                let came_in = i.picked;
                 i.state.next_steps.retain(|s| !s.is(&key.0, key.1));
-                i.state.next_steps.push(NextStepView { seen, repo, ..step });
+                i.state.next_steps.push(NextStepView {
+                    seen,
+                    repo,
+                    came_in,
+                    ..step
+                });
                 // As for a step that came before the user went to another screen or workspace:
                 // only one the screen shows holds the popover. A plain Open's step holds nothing
                 // itself, and ends an earlier step's hold: the Open holds the popover instead.
-                let hold = connect && i.steps_shown.show(&key.0) && i.in_view(&key.0);
+                let hold = connect && i.shows_step(&key.0, key.1) && i.in_view(&key.0);
                 if hold {
                     i.data.steps_holding.insert(key);
                 } else {
@@ -4204,9 +4325,29 @@ impl Core {
     /// it shows.
     pub fn set_screen(&self, shown: StepsShown) {
         let mut i = self.lock();
-        i.data.steps_holding.retain(|(id, _)| shown.show(id));
         i.data.github_holding.retain(|id| shown.show(id));
         i.steps_shown = shown;
+        i.release_hidden_steps();
+    }
+
+    /// The popover's switcher picks `ade` (None: No ADE). A step shows only in its own ADE and
+    /// in the pick it came in, so a step another pick hides holds the popover no more, also
+    /// once its ADE is picked again. It stays on its sandbox, and its watch goes on. GitHub's
+    /// offers belong to no ADE, so a pick leaves their holds.
+    pub fn set_picked(&self, ade: Option<Ade>) {
+        let mut i = self.lock();
+        i.picked = ade;
+        i.release_hidden_steps();
+    }
+
+    /// Whether the next step in `ade` on sandbox `id` is there and shows in the switcher's pick,
+    /// on whatever screen.
+    pub fn step_in_pick(&self, id: &str, ade: Ade) -> bool {
+        let i = self.lock();
+        i.state
+            .next_steps
+            .iter()
+            .any(|s| s.is(id, ade) && s.shows_in(i.picked))
     }
 
     /// Adds the sandbox to the set the user connected from this computer, on disk and in
@@ -4540,6 +4681,13 @@ impl Core {
 
     /// Sets the ADE up again on the sandbox at the desktop version.
     pub async fn reinstall(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
+        let account = self.account();
+        let r = self.reinstall_now(id, ade).await;
+        self.note_ade_error(account, &r);
+        r
+    }
+
+    async fn reinstall_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = self.signed_in()?;
         let r = async {
             let ade = self.ade_for(id, ade)?;
@@ -5385,6 +5533,7 @@ mod tests {
             steps_done: HashSet::new(),
             steps_holding: HashSet::new(),
             open_holds: HashSet::new(),
+            ade_error: None,
             step_watches: HashMap::new(),
             github: HashMap::new(),
             github_later: HashSet::new(),
@@ -5437,7 +5586,8 @@ mod tests {
             old_address: "https://3774-e.instabox.sh".into(),
             new_address: "http://localhost:37800".into(),
         });
-        // a waits for its host in Paseo, f for its host set-up in Paradev.
+        // a waits for its host in Paseo, whose step came while Paseo was picked, f for its host
+        // set-up in Paradev, whose step came in No ADE.
         s.next_steps = vec![
             NextStepView {
                 sandbox_id: "a".into(),
@@ -5447,6 +5597,7 @@ mod tests {
                 seen: None,
                 kind: None,
                 repo: None,
+                came_in: Some(Ade::Paseo),
             },
             NextStepView {
                 sandbox_id: "f".into(),
@@ -5456,6 +5607,7 @@ mod tests {
                 seen: None,
                 kind: None,
                 repo: None,
+                came_in: None,
             },
         ];
         // GitHub on b and d, which this workspace's list does not show, so the UI tests that
@@ -8504,6 +8656,7 @@ mod tests {
             seen: None,
             kind: None,
             repo: None,
+            came_in: None,
         }
     }
 
@@ -9135,6 +9288,96 @@ mod tests {
         let s = core.state();
         assert_eq!((s.next_steps.as_slice(), s.error), (step.as_slice(), None));
         assert!(core.holds_popover(), "it holds the popover as an Open does");
+    }
+
+    /// An error of one ADE's action that is about the ADE goes when the user switches the ADE:
+    /// it says nothing about the ADE they switched to. One about the account, the plan, the
+    /// sandbox or the connection stays, as does a later action's error on the line.
+    #[tokio::test]
+    async fn switching_the_ade_clears_the_error_of_an_ade_action_and_keeps_the_others() {
+        let (_server, base) = paradev_marked().await;
+        let (sessions, _) = paradev_sessions(HostSession::NoGitIdentity);
+        let p = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        p.core.refresh(false).await;
+        let account = p.core.account();
+        let error = || p.core.state().error.map(|e| e.message);
+        let e = p.core.open_session("m1").await.unwrap_err();
+        assert_eq!(error().as_deref(), Some(e.message.as_str()));
+        p.core.ade_switched();
+        assert_eq!(error(), None, "the session's error is about Paradev");
+        // The line shows another action's error since: it stays.
+        let e = p.core.open_session("m1").await.unwrap_err();
+        let other = ErrorView::no_connection();
+        let _ = p.core.settle_in(account, Err::<(), _>(other.clone()));
+        p.core.ade_switched();
+        assert_eq!(error(), Some(other.message.clone()));
+        // An ADE action's error about the sandbox, the plan or the connection stays.
+        for kept in [
+            ErrorView::no_connection(),
+            ErrorView::from(SandboxError::Cooldown { minutes: 5 }),
+            ErrorView::from(SandboxError::Timeout),
+            ErrorView::from(SandboxError::FreeLimit),
+        ] {
+            let r = p.core.settle_in(account, Err::<(), _>(kept.clone()));
+            p.core.note_ade_error(account, &r);
+            p.core.ade_switched();
+            assert_eq!(error(), Some(kept.message.clone()), "{kept:?}");
+        }
+        // A switch with nothing of an ADE on the line changes nothing.
+        let _ = p.core.settle_in(account, Ok(()));
+        p.core.ade_switched();
+        assert_eq!(error(), None);
+        assert!(e.message.starts_with("Paradev needs git's name and email"));
+    }
+
+    /// A failed Install or Reconnect, or a create that failed once its sandbox existed, is
+    /// about its ADE when its error is: its line goes with a switch, Retry and all. A failure
+    /// about the sandbox, the plan or the connection stays.
+    #[tokio::test]
+    async fn switching_the_ade_ends_a_failed_setup_of_the_ade_it_left() {
+        let (_server, base) = paradev_marked().await;
+        let p = paradev_core(&base, CmuxHere::Real);
+        p.core.refresh(false).await;
+        let account = p.core.account();
+        let fail = |kind: &str, e: ErrorView| {
+            p.core.begin_progress(
+                kind,
+                "connecting",
+                Some("m1".to_string()),
+                Some(Ade::Paradev),
+                account,
+            );
+            p.core.update(|i| {
+                i.state.progress = fail_progress(i.state.progress.as_ref(), &e);
+                i.state.error = Some(e.clone());
+            });
+        };
+        let setup = ErrorView::from(SandboxError::Setup {
+            ade: Ade::Paradev,
+            stderr_tail: "boom".into(),
+        });
+        for kind in ["connect", "create"] {
+            fail(kind, setup.clone());
+            p.core.ade_switched();
+            let s = p.core.state();
+            assert_eq!((s.progress, s.error), (None, None), "{kind}");
+        }
+        let kept = [
+            ("connect", ErrorView::from(SandboxError::Timeout)),
+            (
+                "connect",
+                ErrorView::from(SandboxError::Cooldown { minutes: 5 }),
+            ),
+            ("create", ErrorView::no_connection()),
+        ];
+        for (kind, e) in kept {
+            fail(kind, e.clone());
+            p.core.ade_switched();
+            let s = p.core.state();
+            assert_eq!(s.progress.and_then(|p| p.error), Some(e.clone()), "{kind}");
+            assert_eq!(s.error, Some(e), "{kind}");
+            p.core.dismiss_progress();
+        }
     }
 
     /// No repo? Open a session needs Paradev on the sandbox: else nothing wakes and the CLI is
@@ -12325,6 +12568,7 @@ mod tests {
             seen: None,
             kind: None,
             repo: None,
+            came_in: None,
         }
     }
 
@@ -14477,6 +14721,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_pick_hides_a_step_and_ends_its_hold_for_good() {
+        let (o, count, _server) = orca_core_counting().await;
+        o.core.set_picked(Some(Ade::Orca));
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        let step = NextStepView {
+            came_in: Some(Ade::Orca),
+            ..orca_step("m1")
+        };
+        let steps = std::slice::from_ref(&step);
+        assert_eq!(o.core.state().next_steps, steps);
+        assert!(o.core.holds_popover());
+        assert_eq!(shows(&count), 1);
+        // cmux, then No ADE: the step hides and holds the popover no more. It stays on its
+        // sandbox as it was.
+        for other in [Some(Ade::Cmux), None] {
+            o.core.set_picked(other);
+            assert!(!o.core.step_in_pick("m1", Ade::Orca), "{other:?}");
+            assert!(!o.core.holds_popover(), "{other:?}");
+            assert_eq!(o.core.state().next_steps, steps, "{other:?}");
+        }
+        // Orca again: the step shows as it was, and does not hold the popover again.
+        o.core.set_picked(Some(Ade::Orca));
+        assert!(o.core.step_in_pick("m1", Ade::Orca));
+        assert_eq!(o.core.state().next_steps, steps);
+        assert!(!o.core.holds_popover());
+        assert_eq!(shows(&count), 1);
+        // Done takes it off, as before.
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        assert_eq!(o.core.state().next_steps, []);
+    }
+
+    #[tokio::test]
+    async fn a_step_that_comes_in_another_pick_shows_and_holds_there() {
+        // An Install from a sandbox's details, or an Open from the tray menu, of another ADE
+        // than the switcher's pick.
+        let (o, count, _server) = orca_core_counting().await;
+        o.core.set_picked(Some(Ade::Cmux));
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        let step = NextStepView {
+            came_in: Some(Ade::Cmux),
+            ..orca_step("m1")
+        };
+        assert_eq!(o.core.state().next_steps, [step]);
+        assert!(o.core.step_in_pick("m1", Ade::Orca));
+        assert!(o.core.holds_popover());
+        assert_eq!(shows(&count), 1);
+        // It shows in Orca and in cmux, and hides in any other pick.
+        o.core.set_picked(Some(Ade::Orca));
+        assert!(o.core.holds_popover(), "it still shows");
+        o.core.set_picked(Some(Ade::T3));
+        assert!(!o.core.step_in_pick("m1", Ade::Orca));
+        assert!(!o.core.holds_popover());
+        o.core.set_picked(Some(Ade::Cmux));
+        assert!(o.core.step_in_pick("m1", Ade::Orca));
+        // In No ADE, an Open in Orca, such as from the details, brings it there.
+        o.core.set_picked(None);
+        assert!(!o.core.step_in_pick("m1", Ade::Orca));
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        assert!(o.core.step_in_pick("m1", Ade::Orca));
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
     async fn only_a_step_on_a_listed_sandbox_holds_the_popover() {
         let (o, _count, _server) = orca_core_counting().await;
         o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
@@ -15452,6 +15760,9 @@ mod tests {
             c.core.check_github(&client, "m1", account, true).await;
             assert!(c.core.holds_popover());
             assert_eq!(c.shown.load(SeqCst), 1);
+            // It belongs to no ADE: another pick in the switcher keeps it.
+            c.core.set_picked(Some(Ade::Cmux));
+            assert!(c.core.holds_popover());
             // Hiding the popover lets go.
             c.core.release_popover();
             assert!(!c.core.holds_popover());

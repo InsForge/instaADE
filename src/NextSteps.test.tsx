@@ -21,12 +21,16 @@ import App from "./App";
 afterEach(() => {
   cleanup();
   invoke.mockReset();
+  // A test that picks an ADE leaves the next one the fixture's pick.
+  localStorage.clear();
   vi.restoreAllMocks();
 });
 
-const orca: NextStepView = { sandboxId: "e", ade: "orca", alias: "instabox-dev-1", address: null, seen: null, kind: null, repo: null };
-const paseo: NextStepView = { sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1", seen: null, kind: null, repo: null };
-const paradev: NextStepView = { sandboxId: "f", ade: "paradev", alias: null, address: null, seen: null, kind: null, repo: null };
+// Each came while T3 Code, the fixture's pick, was picked, such as after an Install from a
+// sandbox's details: it shows in T3 Code too.
+const orca: NextStepView = { sandboxId: "e", ade: "orca", alias: "instabox-dev-1", address: null, seen: null, kind: null, repo: null, cameIn: "t3" };
+const paseo: NextStepView = { sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1", seen: null, kind: null, repo: null, cameIn: "t3" };
+const paradev: NextStepView = { sandboxId: "f", ade: "paradev", alias: null, address: null, seen: null, kind: null, repo: null, cameIn: "t3" };
 
 function show(nextSteps: NextStepView[]) {
   const state: AppState = { ...(structuredClone(fixture) as AppState), progress: null, oldApp: null, error: null, update: null, t3Switch: null, nextSteps };
@@ -77,7 +81,7 @@ test("next steps: Paradev's names the button on this screen and copies nothing, 
 });
 
 test("next steps: Herdr's says to install herdr-core in Herdr Desktop, then Open again", async () => {
-  const herdr: NextStepView = { sandboxId: "a", ade: "herdr", alias: "instabox-dev-1", address: null, seen: null, kind: "installCore", repo: null };
+  const herdr: NextStepView = { sandboxId: "a", ade: "herdr", alias: "instabox-dev-1", address: null, seen: null, kind: "installCore", repo: null, cameIn: "t3" };
   expect(stepText(herdr)).toEqual({
     title: "Install herdr-core in Herdr Desktop",
     steps: ["Install herdr-core when Herdr Desktop asks for it", "Click Open in Herdr here again"],
@@ -192,16 +196,23 @@ test("next steps: each screen tells the back end which steps it shows, so only t
   show([paseo, paradev]);
   const screens = () => invoke.mock.calls.filter((c) => c[0] === "set_screen").map((c) => c[1]);
   await screen.findByText("name-a");
-  // The list shows every step.
-  expect(screens().at(-1)).toEqual({ list: true, sandbox: null });
+  // The list shows every step, in the picked ADE.
+  expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: "t3" });
   // A sandbox's details show its own step only.
   await userEvent.click(screen.getByText("name-a"));
-  expect(screens().at(-1)).toEqual({ list: false, sandbox: "a" });
+  expect(screens().at(-1)).toEqual({ list: false, sandbox: "a", ade: "t3" });
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
-  expect(screens().at(-1)).toEqual({ list: true, sandbox: null });
+  expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: "t3" });
+  // Another pick shows other steps: the back end hears of it too. No ADE is none.
+  await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /cmux/ }));
+  expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: "cmux" });
+  await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /No ADE/ }));
+  expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: null });
   // Settings shows none.
   await userEvent.click(screen.getByRole("button", { name: "Settings" }));
-  expect(screens().at(-1)).toEqual({ list: false, sandbox: null });
+  expect(screens().at(-1)).toEqual({ list: false, sandbox: null, ade: null });
 });
 
 test("next steps: signed out, Escape hides the popover though a menu was open at sign-out", async () => {

@@ -398,7 +398,8 @@ fn build_menu(app: &AppHandle, rows: &[TrayRow]) -> tauri::Result<Menu<tauri::Wr
 /// in the app's error line, as when the popover runs it. An Open that leaves the sandbox with a
 /// next step in the ADE it opened (Orca: the host to connect; Paseo: the host to add) calls
 /// `show`, which shows the popover with it, without the focus. A step of another ADE on the
-/// sandbox is not this Open's. Like any Open, it holds the popover (`Core::open_in_ade`).
+/// sandbox is not this Open's, and nor is one the switcher's pick hides. Like any Open, it
+/// holds the popover (`Core::open_in_ade`).
 pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, show: impl FnOnce()) {
     // The ADE the Open picks: it names none, so the sandbox's own.
     let ade = core.ade_for(sandbox, None).ok();
@@ -408,12 +409,7 @@ pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, show: impl 
         "open" => core.open_in_ade(sandbox, None).await.map(|()| true),
         _ => Ok(false),
     };
-    let left = || {
-        core.state()
-            .next_steps
-            .iter()
-            .any(|s| s.sandbox_id == sandbox && Some(s.ade) == ade)
-    };
+    let left = || ade.is_some_and(|ade| core.step_in_pick(sandbox, ade));
     if opened == Ok(true) && left() {
         show();
     }

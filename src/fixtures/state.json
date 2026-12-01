@@ -166,7 +166,8 @@
       "address": "ssh://instabox-name-a",
       "seen": null,
       "kind": null,
-      "repo": null
+      "repo": null,
+      "cameIn": "paseo"
     },
     {
       "sandboxId": "f",
@@ -175,7 +176,8 @@
       "address": null,
       "seen": null,
       "kind": null,
-      "repo": null
+      "repo": null,
+      "cameIn": null
     }
   ],
   "github": [
