@@ -396,10 +396,16 @@ impl Hub {
                 .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
                 .map(|r| r.port),
         };
-        if let Some(port) = port {
-            self.retire_port(port);
+        let retired = match port.map(|p| self.retire_port(p)) {
+            Some(Err(e)) => {
+                log_warn!("{id}: retiring its port: {e:#}; its record stays to hold the port");
+                false
+            }
+            _ => true,
+        };
+        if retired {
+            let _ = std::fs::remove_dir_all(self.dir.join(id));
         }
-        let _ = std::fs::remove_dir_all(self.dir.join(id));
         if let Err(e) = self.tokens.remove(id) {
             log_warn!("{id}: removing its token: {e}");
         }
@@ -410,7 +416,7 @@ impl Hub {
     /// no other proxy takes it before this one serves on it.
     async fn free_port(&self) -> Result<TcpListener> {
         let mut taken: Vec<u16> = self.records().iter().map(|r| r.port).collect();
-        taken.extend(self.retired_ports());
+        taken.extend(self.retired_ports()?);
         for port in BASE_PORT..BASE_PORT + PORT_RANGE {
             if taken.contains(&port) {
                 continue;
@@ -426,27 +432,32 @@ impl Hub {
         self.dir.join(RETIRED_PORTS)
     }
 
-    /// The ports of deleted sandboxes (`forget`).
-    fn retired_ports(&self) -> Vec<u16> {
-        std::fs::read(self.retired_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// The ports of deleted sandboxes (`forget`). A file that cannot be read is an error, not
+    /// an empty list, so no port in it is given out again.
+    fn retired_ports(&self) -> Result<Vec<u16>> {
+        let path = self.retired_path();
+        match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("{}", path.display()))),
+        }
     }
 
-    fn retire_port(&self, port: u16) {
+    /// Adds the port to the retired ports. It writes a new file and renames it over the old
+    /// one, so a failed write leaves the old list whole.
+    fn retire_port(&self, port: u16) -> Result<()> {
         let _retiring = self.retiring.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut ports = self.retired_ports();
+        let mut ports = self.retired_ports()?;
         if ports.contains(&port) {
-            return;
+            return Ok(());
         }
         ports.push(port);
-        let write = serde_json::to_vec(&ports)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| Ok(std::fs::write(self.retired_path(), b)?));
-        if let Err(e) = write {
-            log_warn!("retiring port {port}: {e:#}");
-        }
+        let path = self.retired_path();
+        let partial = path.with_extension("json.partial");
+        std::fs::write(&partial, serde_json::to_vec(&ports)?)
+            .with_context(|| format!("{}", partial.display()))?;
+        std::fs::rename(&partial, &path).with_context(|| format!("{}", path.display()))?;
+        Ok(())
     }
 
     async fn environment_id(&self, upstream: &str) -> Result<String> {
@@ -831,7 +842,7 @@ mod tests {
         hub.forget("m_gone").await;
         hub.forget("m_gone").await;
         assert!(!d.exists());
-        assert_eq!(hub.retired_ports(), [port], "listed once");
+        assert_eq!(hub.retired_ports().unwrap(), [port], "listed once");
         let next = hub.free_port().await.unwrap();
         assert_ne!(next.local_addr().unwrap().port(), port);
     }
@@ -849,15 +860,50 @@ mod tests {
         let threads: Vec<_> = (0..16u16)
             .map(|n| {
                 let hub = hub.clone();
-                std::thread::spawn(move || hub.retire_port(BASE_PORT + n))
+                std::thread::spawn(move || hub.retire_port(BASE_PORT + n).unwrap())
             })
             .collect();
         for t in threads {
             t.join().unwrap();
         }
-        let mut ports = hub.retired_ports();
+        let mut ports = hub.retired_ports().unwrap();
         ports.sort_unstable();
         assert_eq!(ports, (0..16).map(|n| BASE_PORT + n).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_retired_list_gives_out_no_port_and_keeps_the_deleted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(control_with_no_answer().await),
+            Arc::new(MemoryTokenStore::default()),
+            Tuning::default(),
+            false,
+        );
+        std::fs::write(dir.path().join(RETIRED_PORTS), b"[37800, 378").unwrap();
+        assert!(
+            hub.free_port().await.is_err(),
+            "a cut-off list is not an empty one"
+        );
+        let d = dir.path().join("m_gone");
+        std::fs::create_dir_all(&d).unwrap();
+        let r = Record {
+            id: "m_gone".into(),
+            port: BASE_PORT + 1,
+            ..Record::default()
+        };
+        std::fs::write(runtime::record_path(&d), serde_json::to_vec(&r).unwrap()).unwrap();
+        hub.forget("m_gone").await;
+        assert!(
+            runtime::record_path(&d).exists(),
+            "the record holds the port"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(RETIRED_PORTS)).unwrap(),
+            b"[37800, 378",
+            "the list is not overwritten"
+        );
     }
 
     #[tokio::test]
