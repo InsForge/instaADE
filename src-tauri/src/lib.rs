@@ -34,7 +34,6 @@ use crate::connected::FileConnectedStore;
 use crate::mcp::KeyringKeyStore;
 use crate::settings::FileSettings;
 use crate::ssh::KeyringSshStore;
-use crate::ssh_config::SyncedStore;
 use crate::updater::{PluginSource, Updater};
 
 /// InstaBox's bundle identifier. Instabox Preview has its own.
@@ -101,12 +100,10 @@ pub fn run() {
             let core = Arc::new(Core::new(
                 api_base(std::env::var("INSTABOX_API_URL").ok()),
                 Arc::new(KeyringKeyStore),
-                // A new token also rewrites the sandbox's SSH host (Orca, Paseo). A sign-out
-                // removes the hosts of its account (`Core::transition`).
-                Arc::new(SyncedStore::new(
-                    KeyringSshStore,
-                    dirs::home_dir().unwrap_or_default(),
-                )),
+                // Each flow wraps it so a new background token also rewrites the sandbox's SSH
+                // host (Orca, Paseo) of the flow's account only (`Core::token_store`). A
+                // sign-out removes the hosts of its account (`Core::transition`).
+                Arc::new(KeyringSshStore),
                 Arc::new(FileConnectedStore::new(
                     handle
                         .path()

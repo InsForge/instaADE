@@ -2294,11 +2294,26 @@ impl Core {
         account: u64,
     ) -> Res<crate::api::SshToken> {
         let kind = ade.ssh_token().unwrap_or(Kind::Ordinary);
-        let t = ssh::token(client, &*self.ssh, id, kind, &self.gate(account))
-            .await
-            .map_err(ErrorView::from)?;
+        let t = ssh::token(
+            client,
+            &self.token_store(account),
+            id,
+            kind,
+            &self.gate(account),
+        )
+        .await
+        .map_err(ErrorView::from)?;
         self.note_ordinary(kind, &t);
         Ok(t)
+    }
+
+    /// The app's token store for a flow of `account`: a new background token it saves also
+    /// becomes the `User` of the sandbox's SSH host, only when that host names the account's
+    /// user (`ssh_config::SyncedStore`). The hosts file is shared with other accounts, and a
+    /// host of another account must keep its own token.
+    fn token_store(&self, account: u64) -> ssh_config::SyncedStore<&dyn SshTokenStore> {
+        let owner = self.read_in(account, |i| i.data.user()).flatten();
+        ssh_config::SyncedStore::new(&*self.ssh, self.home.clone(), owner)
     }
 
     /// Logs, once per run, that the server made an ordinary token where `kind` asked for a
@@ -2414,7 +2429,8 @@ impl Core {
                 continue;
             }
             let kind = Kind::Background;
-            match ssh::token_and_save(&client, &*self.ssh, &id, kind, &gate, margin).await {
+            let store = ssh_config::SyncedStore::new(&*self.ssh, self.home.clone(), Some(user));
+            match ssh::token_and_save(&client, &store, &id, kind, &gate, margin).await {
                 // The store refused the new token, as it does when the host cannot take it. The
                 // host may hold it all the same (it is written before the keychain), so an
                 // ordinary token in place of a background one is still said once.
@@ -2428,7 +2444,7 @@ impl Core {
                     self.note_ordinary(kind, &t);
                     let home = self.home.clone();
                     if let Some(Err(e)) =
-                        guarded(&gate, || ssh_config::update_login(&home, &id, &t))
+                        guarded(&gate, || ssh_config::update_login(&home, &id, &t, user))
                     {
                         log(format!(
                             "SSH host of sandbox {id}: could not update it: {e:#}"
@@ -3652,9 +3668,15 @@ impl Core {
         let title = if m.name.is_empty() { listed } else { m.name };
         let app = self.checked_terminal_app(ade).await?;
         let kind = Kind::Background;
-        let t = ssh::token(&client, &*self.ssh, id, kind, &self.gate(account))
-            .await
-            .map_err(ErrorView::from)?;
+        let t = ssh::token(
+            &client,
+            &self.token_store(account),
+            id,
+            kind,
+            &self.gate(account),
+        )
+        .await
+        .map_err(ErrorView::from)?;
         self.note_ordinary(kind, &t);
         // Written only while the account is current, so a sign-out leaves no token. The host
         // names the account, so other accounts' passes leave it alone.
@@ -11017,10 +11039,7 @@ mod tests {
         let (core, opened) = recording_core(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
-            Arc::new(ssh_config::SyncedStore::new(
-                MemorySshStore::default(),
-                home.path().to_path_buf(),
-            )),
+            Arc::new(MemorySshStore::default()),
             home.path().to_path_buf(),
         );
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -11516,10 +11535,7 @@ mod tests {
         let (core, opened) = recording_core(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
-            Arc::new(ssh_config::SyncedStore::new(
-                MemorySshStore::default(),
-                home.path().to_path_buf(),
-            )),
+            Arc::new(MemorySshStore::default()),
             home.path().to_path_buf(),
         );
         // Here at the first look, gone at the next.
@@ -12224,10 +12240,7 @@ mod tests {
         let (core, opened) = recording_core(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
-            Arc::new(ssh_config::SyncedStore::new(
-                MemorySshStore::default(),
-                home.path().to_path_buf(),
-            )),
+            Arc::new(MemorySshStore::default()),
             home.path().to_path_buf(),
         );
         let located = Arc::new(Mutex::new(found.then(|| app.clone())));
@@ -12476,8 +12489,11 @@ mod tests {
                 .await;
         let home = tempfile::tempdir().unwrap();
         // The store the app uses: the keychain, wrapped to keep the hosts in step.
-        let store =
-            ssh_config::SyncedStore::new(MemorySshStore::default(), home.path().to_path_buf());
+        let store = ssh_config::SyncedStore::new(
+            MemorySshStore::default(),
+            home.path().to_path_buf(),
+            Some(7),
+        );
         let soon = chrono::Duration::hours(2);
         let old = token_left("ibssh_old", soon);
         let bg = token_left("ibssh_bg", soon);
@@ -12504,6 +12520,51 @@ mod tests {
         assert!(hosts.contains("Host instabox-dev-1\n"), "{hosts}");
         assert!(hosts.contains("  User ibssh_new\n"), "{hosts}");
         assert!(!hosts.contains("ibssh_bg"), "{hosts}");
+    }
+
+    /// Account 8's host of a sandbox it shares with account 7 stays in the shared hosts file
+    /// while 7 is signed in. When 7 opens that sandbox in cmux, the new background token is
+    /// 7's: it is stored, and cmux gets it, but 8's host keeps 8's token and account byte for
+    /// byte. A host of 7's own takes the token, as before.
+    #[tokio::test]
+    async fn a_background_token_never_goes_into_another_account_s_host() {
+        let md = serde_json::json!({"instabox-bridge": "cmux", "instabox-ades": "cmux"});
+        for (owner, rewritten) in [(8, false), (7, true)] {
+            let (_server, base) = cmux_server(md.clone()).await;
+            let apps = tempfile::tempdir().unwrap();
+            let cmux = ade::cmux::test_bundle(apps.path(), ade::cmux::BUNDLE_ID, "0.64.25", false);
+            let home = tempfile::tempdir().unwrap();
+            let ssh = Arc::new(MemorySshStore::default());
+            let (core, opened) = recording_core(
+                base.clone(),
+                Arc::new(MemoryKeyStore::default()),
+                ssh.clone(),
+                home.path().to_path_buf(),
+            );
+            let found = cmux.clone();
+            let core = Arc::new(core.with_apps(
+                Arc::new(move |ade| (ade == Ade::Cmux).then(|| found.clone())),
+                Arc::new(|ade, path| ade == Ade::Cmux && ade::cmux::verify_with(path, |_| true)),
+            ));
+            sign_in_as(&core, &base, 7);
+            let theirs = token_left("ibssh_theirs", chrono::Duration::days(20));
+            ssh_config::write_host(home.path(), "m1", "dev 1", &theirs, Some(owner)).unwrap();
+            let before = hosts_of(home.path());
+            core.refresh(false).await;
+            core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
+            assert_eq!(opened.lock().unwrap().len(), 1, "cmux opened");
+            let stored = ssh.load("m1", Kind::Background).unwrap().unwrap();
+            assert_eq!(stored.token, "ibssh_new", "{owner}");
+            let after = hosts_of(home.path());
+            if rewritten {
+                // The new login (user and port) is 7's, and the host still names 7.
+                assert!(after.contains("  User ibssh_new\n"), "{after}");
+                assert!(after.ends_with("  # instabox-account 7\n"), "{after}");
+                assert_ne!(after, before);
+            } else {
+                assert_eq!(after, before, "account {owner}'s host, byte for byte");
+            }
+        }
     }
 
     // ---- Orca: renewing the hosts' tokens ----
@@ -12882,10 +12943,7 @@ mod tests {
         let (core, opened) = recording_core(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
-            Arc::new(ssh_config::SyncedStore::new(
-                MemorySshStore::default(),
-                home.path().to_path_buf(),
-            )),
+            Arc::new(MemorySshStore::default()),
             home.path().to_path_buf(),
         );
         let copied = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -13494,10 +13552,7 @@ mod tests {
         let (core, opened) = recording_core(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
-            Arc::new(ssh_config::SyncedStore::new(
-                MemorySshStore::default(),
-                home.path().to_path_buf(),
-            )),
+            Arc::new(MemorySshStore::default()),
             home.path().to_path_buf(),
         );
         let (c, o) = (cmux.clone(), orca.clone());
@@ -13729,10 +13784,7 @@ mod tests {
         let core = Core::new(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
-            Arc::new(ssh_config::SyncedStore::new(
-                MemorySshStore::default(),
-                home.path().to_path_buf(),
-            )),
+            Arc::new(MemorySshStore::default()),
             Arc::new(MemoryConnectedStore::default()),
             Arc::new(|_: &str, _: Option<&Path>| Err("no such app".to_string())),
             Arc::new(|_| {}),
@@ -14498,10 +14550,7 @@ mod tests {
         let core = Core::new(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
-            Arc::new(ssh_config::SyncedStore::new(
-                MemorySshStore::default(),
-                home.path().to_path_buf(),
-            )),
+            Arc::new(MemorySshStore::default()),
             Arc::new(MemoryConnectedStore::default()),
             Arc::new(|_: &str, _: Option<&Path>| Err("no such app".to_string())),
             Arc::new(|_| {}),
@@ -14533,10 +14582,7 @@ mod tests {
         let (core, opened) = recording_core(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
-            Arc::new(ssh_config::SyncedStore::new(
-                MemorySshStore::default(),
-                home.path().to_path_buf(),
-            )),
+            Arc::new(MemorySshStore::default()),
             home.path().to_path_buf(),
         );
         // Paradev passes the check before the sandbox is read, then fails the one right before

@@ -46,6 +46,20 @@ pub trait SshTokenStore: Send + Sync {
     fn clear_all(&self) -> std::result::Result<(), String>;
 }
 
+/// A borrowed store is the store, so a flow can wrap the app's store for one call
+/// (`ssh_config::SyncedStore`).
+impl<S: SshTokenStore + ?Sized> SshTokenStore for &S {
+    fn load(&self, id: &str, kind: Kind) -> std::result::Result<Option<SshToken>, String> {
+        (**self).load(id, kind)
+    }
+    fn save(&self, id: &str, kind: Kind, token: &SshToken) -> std::result::Result<(), String> {
+        (**self).save(id, kind, token)
+    }
+    fn clear_all(&self) -> std::result::Result<(), String> {
+        (**self).clear_all()
+    }
+}
+
 /// The OS keychain: one entry per kind, account `ssh-tokens` (ordinary) or
 /// `ssh-tokens-background`, each holding a JSON map from sandbox id to token, so sign-out can
 /// remove them all. The ordinary entry is the one older releases keep every token in.
