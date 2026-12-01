@@ -124,8 +124,9 @@ export interface NextStepView {
   alias: string | null;
   /** What the user adds the host by in the app (Paseo's ssh://<alias>). It holds no token. */
   address: string | null;
-  /** What the ADE's app last said about the host while InstaADE follows the step (Orca). null: not followed. */
-  seen: "notListed" | "listed" | "connected" | null;
+  /** What the ADE's app last said about the host while InstaADE follows the step (Orca). ready: a
+   * project is ready on it, so every step is done. null: not followed. */
+  seen: "notListed" | "listed" | "connected" | "ready" | null;
   /** Paradev's step once its host runs: addRepo once the sandbox's session opened, gitIdentity
    * when the session needs git's name and email. null: the ADE's first step. */
   kind: "addRepo" | "gitIdentity" | null;

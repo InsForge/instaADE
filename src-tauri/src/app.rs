@@ -248,7 +248,7 @@ pub struct NextStepView {
     /// What the user adds the host by in the app (Paseo's `ssh://<alias>`). It holds no token.
     pub address: Option<String>,
     /// What the ADE's app last said about the host while InstaADE follows the step
-    /// (`watch_host`): `NotListed`, `Listed` or `Connected`, never `CannotSay` or `NotRunning`,
+    /// (`watch_host`): `NotListed`, `Listed`, `Connected` or `Ready`, never `CannotSay` or `NotRunning`,
     /// which the UI does not know. None: the step is not followed, since the app cannot be
     /// asked, does not answer, or the watch ended.
     pub seen: Option<HostSeen>,
@@ -3395,8 +3395,9 @@ impl Core {
     ///   it) for `watch_grace`;
     /// - after `watch_for` while the popover shows.
     ///
-    /// Once the app has an SSH connection to the host, the watch ends with that answer. It
-    /// ends too when the step goes, the account changes or a newer watch of the step starts,
+    /// Once the app has a project ready on the host (`HostSeen::Ready`), every step is done, and
+    /// the watch ends with that answer. It ends too when the step goes, the account changes or
+    /// a newer watch of the step starts,
     /// such as for a new step from a Reconnect, which then has a whole `watch_for` again.
     fn watch_host(self: &Arc<Self>, account: u64, id: &str, ade: Ade) {
         if !matches!(ade.open(), Open::SshHost(h) if h.watch.is_some()) {
@@ -3451,7 +3452,7 @@ impl Core {
                     answer => {
                         silent = None;
                         core.set_seen(account, &key, number, Some(answer));
-                        if answer == HostSeen::Connected {
+                        if answer == HostSeen::Ready {
                             break;
                         }
                     }
@@ -12479,14 +12480,22 @@ mod tests {
         say(&o, HostSeen::NotRunning);
         tokio::time::sleep(A_FEW_ASKS).await;
         assert_eq!(seen(&o), Some(HostSeen::Listed));
-        // Orca reached the host over SSH: that is the last answer, and Orca is asked no more.
+        // Orca reached the host over SSH: the project is left, so Orca is asked on.
         say(&o, HostSeen::Connected);
         seen_becomes(&o, Some(HostSeen::Connected)).await;
         let asks = o.asked.lock().unwrap().len();
+        tokio::time::sleep(A_FEW_ASKS).await;
+        assert!(o.asked.lock().unwrap().len() > asks, "asked on");
+        // A project is ready on the host: that is the last answer, and Orca is asked no more.
+        say(&o, HostSeen::Ready);
+        seen_becomes(&o, Some(HostSeen::Ready)).await;
+        let asks = o.asked.lock().unwrap().len();
         say(&o, HostSeen::Listed);
         tokio::time::sleep(A_FEW_ASKS).await;
-        assert_eq!(seen(&o), Some(HostSeen::Connected));
+        assert_eq!(seen(&o), Some(HostSeen::Ready));
         assert_eq!(o.asked.lock().unwrap().len(), asks);
+        // The step stays until Done.
+        assert_eq!(o.core.state().next_steps.len(), 1);
     }
 
     #[tokio::test]

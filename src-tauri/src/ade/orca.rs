@@ -56,13 +56,33 @@ pub fn host_seen(app: &Path, alias: &str) -> HostSeen {
     host_seen_with(&app.join(CLI_IN_BUNDLE), alias, CLI_TIMEOUT)
 }
 
-/// `host_seen` with the CLI at `cli` and its time limit.
+/// `host_seen` with the CLI at `cli` and its time limit. Once Orca has an SSH connection to the
+/// host, and only then, it also asks `orca project setups --json`, with the same environment
+/// and time limit: a project ready on that host gives `Ready`. That call failing, or answering
+/// in a form InstaADE does not know, leaves `Connected`.
 pub fn host_seen_with(cli: &Path, alias: &str, timeout: Duration) -> HostSeen {
     if !cli.is_file() {
         return HostSeen::CannotSay;
     }
+    let Some((out, succeeded)) = ask_cli(cli, &["host", "list", "--json"], timeout) else {
+        return HostSeen::CannotSay;
+    };
+    let seen = parse_host_list(&out, succeeded, alias);
+    if seen != HostSeen::Connected {
+        return seen;
+    }
+    let ids = connected_host_ids(&out, alias);
+    match ask_cli(cli, &["project", "setups", "--json"], timeout) {
+        Some((setups, ok)) if parse_project_setups(&setups, ok, &ids) => HostSeen::Ready,
+        _ => HostSeen::Connected,
+    }
+}
+
+/// Runs the CLI at `cli` with `args` in a bare environment, at most `timeout`: what it printed,
+/// and whether it exited with 0. None when it could not start, was killed or ran too long.
+fn ask_cli(cli: &Path, args: &[&str], timeout: Duration) -> Option<(String, bool)> {
     let mut cmd = command(cli);
-    cmd.args(["host", "list", "--json"]).env_clear();
+    cmd.args(args).env_clear();
     if let Some(home) = dirs::home_dir() {
         cmd.env("HOME", home);
     }
@@ -75,10 +95,52 @@ pub fn host_seen_with(cli: &Path, alias: &str, timeout: Duration) -> HostSeen {
             } else {
                 out
             };
-            parse_host_list(&String::from_utf8_lossy(&out), code == 0, alias)
+            Some((String::from_utf8_lossy(&out).into_owned(), code == 0))
         }
-        _ => HostSeen::CannotSay,
+        _ => None,
     }
+}
+
+/// The `id` of each row of `orca host list --json` for the SSH host `alias` that Orca has a
+/// connection to, such as `ssh-1796076586231-04jr7m`.
+fn connected_host_ids(out: &str, alias: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(out) else {
+        return Vec::new();
+    };
+    v["result"]["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| h["kind"] == "ssh" && h["name"] == alias && h["connected"] == true)
+        .filter_map(|h| h["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Whether what `orca project setups --json` printed, and whether it exited with 0
+/// (`succeeded`), holds a project ready on one of the hosts `ids`. The form InstaADE relies on,
+/// as Orca 1.4.217 prints it: `ok` is true and `result.setups` is a list, where a setup on an
+/// SSH host has `hostId` `ssh:` and the host's `id` (a local one has `local`), and a project
+/// that is set up has `setupState` `ready`. Any path counts: the user may add a repository of
+/// theirs in place of /data/home, and either way agents run in a project there. An error, or
+/// any other form, says no.
+pub fn parse_project_setups(out: &str, succeeded: bool, ids: &[String]) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(out) else {
+        return false;
+    };
+    if !succeeded || v["ok"] != true {
+        return false;
+    }
+    let on_host = |s: &serde_json::Value| {
+        s["hostId"]
+            .as_str()
+            .and_then(|h| h.strip_prefix("ssh:"))
+            .is_some_and(|h| ids.iter().any(|id| id == h))
+    };
+    v["result"]["setups"].as_array().is_some_and(|setups| {
+        setups
+            .iter()
+            .any(|s| on_host(s) && s["setupState"] == "ready")
+    })
 }
 
 /// Reads what `orca host list --json` printed, and whether it exited with 0 (`succeeded`). The
@@ -1363,5 +1425,172 @@ mod tests {
             HostSeen::CannotSay
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    // ---- a project on the host: `orca project setups --json` ----
+
+    /// A setup row as `orca project setups --json` of Orca 1.4.217 prints it.
+    fn setup(host_id: &str, path: &str, state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": format!("setup-{path}"), "projectId": "p1", "hostId": host_id,
+            "repoId": "r1", "path": path, "displayName": "instabox-dev-1", "kind": "folder",
+            "gitUsername": null, "setupState": state, "setupMethod": "legacy-repo",
+            "createdAt": 1796076586231u64, "updatedAt": 1796076586231u64
+        })
+    }
+
+    /// What `orca project setups --json` of Orca 1.4.217 prints, with a local project first.
+    fn project_setups(rows: Vec<serde_json::Value>) -> String {
+        let mut setups = vec![setup("local", "/Users/me/repo", "ready")];
+        setups.extend(rows);
+        serde_json::json!({
+            "id": "local", "ok": true, "result": {"setups": setups},
+            "_meta": {"runtimeId": "de4075d1-84e6-4dfd-8c6a-e9ae517518a7"}
+        })
+        .to_string()
+    }
+
+    fn ids() -> Vec<String> {
+        vec!["ssh-2-b".to_string()]
+    }
+
+    #[test]
+    fn a_ready_project_on_the_host_itself_is_what_counts() {
+        let ready = |out: &str| parse_project_setups(out, true, &ids());
+        // The host's id from `host list`, behind `ssh:`, and any path on it.
+        assert!(ready(&project_setups(vec![setup(
+            "ssh:ssh-2-b",
+            "/data/home",
+            "ready"
+        )])));
+        assert!(ready(&project_setups(vec![setup(
+            "ssh:ssh-2-b",
+            "/data/home/my-repo",
+            "ready"
+        )])));
+        // A project on another host, or on this computer, is not one on the sandbox.
+        assert!(!ready(&project_setups(vec![setup(
+            "ssh:ssh-1-a",
+            "/data/home",
+            "ready"
+        )])));
+        assert!(!ready(&project_setups(vec![])));
+        assert!(!ready(&project_setups(vec![setup(
+            "ssh-2-b",
+            "/data/home",
+            "ready"
+        )])));
+        assert!(!ready(&project_setups(vec![setup(
+            "ssh:ssh-2-bb",
+            "/data/home",
+            "ready"
+        )])));
+        // A project still being set up, or in a state InstaADE does not know, is not ready.
+        for state in ["cloning", "pending", "failed", ""] {
+            assert!(!ready(&project_setups(vec![setup(
+                "ssh:ssh-2-b",
+                "/data/home",
+                state
+            )])));
+        }
+        // Without the host's id, nothing matches.
+        let out = project_setups(vec![setup("ssh:ssh-2-b", "/data/home", "ready")]);
+        assert!(!parse_project_setups(&out, true, &[]));
+    }
+
+    #[test]
+    fn an_error_or_another_form_of_project_setups_says_no() {
+        let good = project_setups(vec![setup("ssh:ssh-2-b", "/data/home", "ready")]);
+        assert!(!parse_project_setups(&good, false, &ids()));
+        let unknown = r#"{"id":"local","ok":false,"error":{"code":"invalid_argument",
+            "message":"Unknown command: project setups"},"_meta":{"runtimeId":null}}"#;
+        for out in [
+            unknown,
+            "",
+            "Usage: orca <command>",
+            "{}",
+            r#"{"ok":true}"#,
+            r#"{"ok":true,"result":{"setups":{}}}"#,
+            r#"{"ok":false,"result":{"setups":[]}}"#,
+        ] {
+            assert!(!parse_project_setups(out, true, &ids()), "{out}");
+        }
+    }
+
+    #[test]
+    fn the_host_id_comes_from_its_connected_row() {
+        assert_eq!(
+            connected_host_ids(&host_list(ssh_row(true.into())), "instabox-dev-1"),
+            ids()
+        );
+        assert!(connected_host_ids(&host_list(ssh_row(false.into())), "instabox-dev-1").is_empty());
+        assert!(connected_host_ids("not json", "instabox-dev-1").is_empty());
+    }
+
+    /// The CLI is asked about projects only once Orca has a connection to the host, and an
+    /// answer it cannot use leaves the host connected.
+    #[cfg(unix)]
+    #[test]
+    fn a_connected_host_with_a_ready_project_is_ready() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        // A CLI that records each call, then answers `hosts` to `host list` and `setups` (with
+        // `code`) to `project setups`.
+        let cli = |name: &str, hosts: &str, setups: &str, code: i32| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  'host list --json') cat <<'EOF'\n{hosts}\nEOF\n  ;;\n  'project setups --json') cat <<'EOF'\n{setups}\nEOF\n  exit {code} ;;\nesac\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let ask = |cli: &Path| {
+            let _ = std::fs::remove_file(&calls);
+            let seen = host_seen_with(cli, "instabox-dev-1", Duration::from_secs(5));
+            let asked = std::fs::read_to_string(&calls).unwrap_or_default();
+            (seen, asked)
+        };
+        let connected = host_list(ssh_row(true.into()));
+        let ready = project_setups(vec![setup("ssh:ssh-2-b", "/data/home", "ready")]);
+        assert_eq!(
+            ask(&cli("ready", &connected, &ready, 0)),
+            (
+                HostSeen::Ready,
+                "host list --json\nproject setups --json\n".into()
+            )
+        );
+        // A project on another host, or one still being set up: connected only.
+        let elsewhere = project_setups(vec![setup("ssh:ssh-1-a", "/data/home", "ready")]);
+        assert_eq!(
+            ask(&cli("elsewhere", &connected, &elsewhere, 0)).0,
+            HostSeen::Connected
+        );
+        let pending = project_setups(vec![setup("ssh:ssh-2-b", "/data/home", "cloning")]);
+        assert_eq!(
+            ask(&cli("pending", &connected, &pending, 0)).0,
+            HostSeen::Connected
+        );
+        // A `project setups` that fails or is unknown leaves what `host list` said.
+        let unknown = r#"{"ok":false,"error":{"code":"invalid_argument"}}"#;
+        assert_eq!(
+            ask(&cli("unknown", &connected, unknown, 1)).0,
+            HostSeen::Connected
+        );
+        assert_eq!(
+            ask(&cli("failing", &connected, &ready, 2)).0,
+            HostSeen::Connected
+        );
+        // A host Orca lists without a connection: no second call.
+        let listed = host_list(ssh_row(false.into()));
+        assert_eq!(
+            ask(&cli("listed", &listed, &ready, 0)),
+            (HostSeen::Listed, "host list --json\n".into())
+        );
     }
 }
