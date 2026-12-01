@@ -1926,8 +1926,27 @@ ul.group {
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
 }
-.repo-list .ade-item {
+/* Only the rows scroll, four at a time: the description, the search box and the label stay */
+.repo-rows {
+  --repo-row: 50px;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(4 * var(--repo-row));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #333 transparent;
+}
+.repo-rows .ade-item {
+  height: var(--repo-row);
   min-width: 0;
+}
+/* GitHub's mark alone, in the row's text color, the same size in every row */
+.repo-item .github-mark {
+  width: 16px;
+  height: 16px;
+  margin: 0 4px;
+  color: inherit;
 }
 .repo-list .ade-item-text .strong {
   overflow: hidden;

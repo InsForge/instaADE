@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { KeyboardEvent } from "react";
 import { githubRepos, toErrorView } from "./api";
 import { githubOf } from "./GitHubSignIn";
 import { GitHubMark, Spinner } from "./icons";
@@ -52,12 +53,12 @@ export function updatedLabel(iso: string, now = Date.now()): string {
   return count(Math.floor(days / 365), "year");
 }
 
+/** A repo to pick: GitHub's mark alone, in the row's text color and the same size in every row,
+ * then the name, when it changed, and its tag. */
 function Row({ title, line, tag, onPick }: { title: string; line: string; tag: string | null; onPick: () => void }) {
   return (
-    <button role="option" aria-selected={false} className="ade-item" onClick={onPick}>
-      <span className="ade-logo" aria-hidden="true">
-        <GitHubMark size={15} />
-      </span>
+    <button role="option" aria-selected={false} className="ade-item repo-item" onClick={onPick}>
+      <GitHubMark size={16} />
       <span className="ade-item-text">
         <span className="strong">{title}</span>
         {line && <span className="small muted">{line}</span>}
@@ -78,6 +79,8 @@ export default function RepoPicker({ state, id, onPick }: { state: AppState; id:
   const [repos, setRepos] = useState<GitHubRepo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  const rows = useRef<HTMLDivElement>(null);
   useEffect(() => {
     let live = true;
     // It runs gh on the sandbox, so once, never on a timer.
@@ -109,6 +112,37 @@ export default function RepoPicker({ state, id, onPick }: { state: AppState; id:
   // Only a plain search can match nothing: every other text has a row or a red line.
   const none = repos !== null && !!text && !matches.length && !extra && !refused;
 
+  // Arrow keys move between the search box and the rows. A row that gets the focus scrolls into
+  // view inside the list, which shows at most four.
+  const options = () => [...(rows.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [])];
+  const focusRow = (row: HTMLButtonElement | undefined) => {
+    if (!row) return;
+    // Scrolled only as far as the row needs, so the rows stay lined up with the list's edge.
+    row.focus({ preventScroll: true });
+    row.scrollIntoView?.({ block: "nearest" });
+  };
+  const onSearchKey = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "ArrowDown" || !options().length) return;
+    e.preventDefault();
+    focusRow(options()[0]);
+  };
+  const onRowsKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const list = options();
+    const i = list.indexOf(document.activeElement as HTMLButtonElement);
+    if (i < 0) return;
+    const to = (row: HTMLButtonElement | undefined) => {
+      e.preventDefault();
+      focusRow(row);
+    };
+    if (e.key === "ArrowDown") to(list[Math.min(i + 1, list.length - 1)]);
+    else if (e.key === "ArrowUp" && i === 0) {
+      e.preventDefault();
+      search.current?.focus();
+    } else if (e.key === "ArrowUp") to(list[i - 1]);
+    else if (e.key === "Home") to(list[0]);
+    else if (e.key === "End") to(list[list.length - 1]);
+  };
+
   return (
     <div className="scroll">
       <div className="stack repo-picker">
@@ -116,12 +150,14 @@ export default function RepoPicker({ state, id, onPick }: { state: AppState; id:
           {login ? `Repos you can open as ${login} on GitHub.` : "Repos you can open on GitHub."} InstaADE clones the one you pick into /data/home.
         </p>
         <input
+          ref={search}
           className="input"
           type="search"
           aria-label="Search your repos"
           placeholder="Search your repos"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={onSearchKey}
         />
         {refused && (
           <p className="small red" role="alert">
@@ -140,17 +176,14 @@ export default function RepoPicker({ state, id, onPick }: { state: AppState; id:
           </p>
         )}
         {(extra || matches.length > 0) && (
-          <div role="listbox" aria-label="Your GitHub repos" className="repo-list">
-            {extra && (
-              <>
-                <span className="ade-menu-label">Not in your list</span>
+          // The label stays in place, and only the rows scroll.
+          <div className="repo-list">
+            <span className="ade-menu-label">{extra ? "Not in your list" : "Recently updated"}</span>
+            <div ref={rows} role="listbox" aria-label="Your GitHub repos" className="repo-rows" onKeyDown={onRowsKey}>
+              {extra ? (
                 <Row title={extra} line="Clone it from GitHub" tag={null} onPick={() => onPick(extra)} />
-              </>
-            )}
-            {matches.length > 0 && (
-              <>
-                <span className="ade-menu-label">Recently updated</span>
-                {matches.map((r) => (
+              ) : (
+                matches.map((r) => (
                   <Row
                     key={r.fullName}
                     title={r.fullName}
@@ -158,9 +191,9 @@ export default function RepoPicker({ state, id, onPick }: { state: AppState; id:
                     tag={r.private ? "Private" : r.fork ? "Fork" : null}
                     onPick={() => onPick(r.fullName)}
                   />
-                ))}
-              </>
-            )}
+                ))
+              )}
+            </div>
           </div>
         )}
         {none && <p className="small muted">No repo matches {text}.</p>}

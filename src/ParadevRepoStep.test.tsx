@@ -192,6 +192,77 @@ test("picker: lists gh's repos with when they changed and a Private or Fork tag"
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+/** Eight repos: more than the list shows at once. */
+const MANY: GitHubRepo[] = Array.from({ length: 8 }, (_, i) => ({
+  fullName: `octocat/repo-${i + 1}`,
+  private: i % 3 === 0,
+  fork: i % 3 === 1,
+  updatedAt: hours(i + 1),
+}));
+
+test("picker: each row shows GitHub's mark alone, at one size, in the row's text color", async () => {
+  await openPicker(MANY);
+  const rows = within(await screen.findByRole("listbox")).getAllByRole("option");
+  expect(rows).toHaveLength(8);
+  for (const row of rows) {
+    // No tile behind it: the mark is the row's first child.
+    expect(row.querySelector(".ade-logo")).toBeNull();
+    const mark = row.firstElementChild as SVGElement;
+    expect(row.className).toBe("ade-item repo-item");
+    expect(mark.getAttribute("class")).toBe("github-mark");
+    expect([mark.getAttribute("width"), mark.getAttribute("height"), mark.getAttribute("fill")]).toEqual(["16", "16", "currentColor"]);
+  }
+});
+
+test("picker: only the rows scroll, four at a time, under the search box and the label", async () => {
+  await openPicker(MANY);
+  const list = await screen.findByRole("listbox", { name: "Your GitHub repos" });
+  // styles.css caps .repo-rows at four rows and scrolls it (vitest loads no CSS: checked in the
+  // browser preview at the popover's size).
+  expect(list.className).toBe("repo-rows");
+  // The label and the search box stay out of the part that scrolls.
+  const label = screen.getByText("Recently updated");
+  expect(list.contains(label)).toBe(false);
+  expect(label.nextElementSibling).toBe(list);
+  expect(list.contains(screen.getByRole("searchbox"))).toBe(false);
+  // A pasted repo's group is the same: its label stays out of the list.
+  await userEvent.type(screen.getByRole("searchbox"), "octocat/not-listed");
+  expect(screen.getByRole("listbox").contains(screen.getByText("Not in your list"))).toBe(false);
+});
+
+test("picker: arrow keys move from the search box through the rows, each scrolled into view", async () => {
+  const original = Element.prototype.scrollIntoView;
+  const scroll = vi.fn();
+  Element.prototype.scrollIntoView = scroll;
+  try {
+    await openPicker(MANY);
+    const rows = within(await screen.findByRole("listbox")).getAllByRole("option");
+    const box = screen.getByRole("searchbox", { name: "Search your repos" });
+    box.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(rows[0]);
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}");
+    expect(document.activeElement).toBe(rows[5]);
+    expect(scroll.mock.contexts.at(-1)).toBe(rows[5]);
+    expect(scroll).toHaveBeenLastCalledWith({ block: "nearest" });
+    await userEvent.keyboard("{End}");
+    expect(document.activeElement).toBe(rows[7]);
+    // The last row stays the last.
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(rows[7]);
+    await userEvent.keyboard("{Home}");
+    expect(document.activeElement).toBe(rows[0]);
+    // Up from the first row goes back to the search box, with what it holds.
+    await userEvent.keyboard("{ArrowUp}");
+    expect(document.activeElement).toBe(box);
+    // Enter on a row picks it, as a click does.
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+    expect(invoke).toHaveBeenCalledWith("open_repo", { id: "f", repo: "octocat/repo-2" });
+  } finally {
+    Element.prototype.scrollIntoView = original;
+  }
+});
+
 test("picker: the search box filters the list", async () => {
   await openPicker();
   await screen.findByRole("listbox");
@@ -225,7 +296,7 @@ test("picker: a pasted GitHub URL or owner/repo not in the list is one row to cl
     await userEvent.clear(box);
     await userEvent.type(box, text);
     const list = screen.getByRole("listbox");
-    expect(within(list).getByText("Not in your list")).toBeTruthy();
+    expect(screen.getByText("Not in your list")).toBeTruthy();
     expect(within(list).getAllByRole("option").map((r) => r.textContent)).toEqual(["octocat/Hello-WorldClone it from GitHub"]);
     expect(screen.queryByRole("alert")).toBeNull();
   }
