@@ -9,6 +9,13 @@
 //! sandbox's background token (`ssh::Kind::Background`): a new one rewrites it, and deleting
 //! the sandbox in InstaADE removes the block. The app renews the background token of every
 //! sandbox with a block before it runs out (`Core::renew_ssh_hosts`).
+//!
+//! The file is shared by every instabox account that signs in on this computer, in InstaADE or
+//! in InstaADE Preview. So a block names the account that wrote it, as its last line (an
+//! indented comment, `ACCOUNT`), and an account renews and removes only its own blocks. A
+//! block of an older release names none: it becomes an account's once that account's sandbox
+//! list has its sandbox (`claim_host`), and is never removed for being missing from a list.
+//! Older releases still read a block with the line: it is one more indented line of it.
 
 use std::fs;
 use std::io::Write;
@@ -26,6 +33,9 @@ pub const INCLUDE: &str = "Include ~/.ssh/instabox/config";
 const HOSTS_ARG: &str = "~/.ssh/instabox/config";
 /// Starts each block InstaADE wrote, followed by the sandbox id.
 const MARKER: &str = "# instabox-sandbox ";
+/// The comment, indented under the block's `Host`, that names the instabox account (its user
+/// id) that wrote the block.
+const ACCOUNT: &str = "# instabox-account ";
 /// The first line of a new hosts file. It keeps the app's old name: new blocks go right after
 /// it, so a file older releases wrote must still match it.
 const HEADER: &str =
@@ -51,11 +61,18 @@ pub fn config_path(home: &Path) -> PathBuf {
     home.join(".ssh").join("config")
 }
 
-/// Writes the host of sandbox `id`, named `name`, with the login `t`, and makes sure
-/// `~/.ssh/config` includes the hosts file. Returns the host's alias. A sandbox that has a host
-/// keeps its alias; a new one gets `instabox-<name>`, with a short id suffix when another
-/// sandbox has that alias.
-pub fn write_host(home: &Path, id: &str, name: &str, t: &SshToken) -> Result<String> {
+/// Writes the host of sandbox `id`, named `name`, with the login `t`, for the instabox account
+/// `account` (its user id; None when not known, which keeps the account a block names), and
+/// makes sure `~/.ssh/config` includes the hosts file. Returns the host's alias. A sandbox
+/// that has a host keeps its alias; a new one gets `instabox-<name>`, with a short id suffix
+/// when another sandbox has that alias.
+pub fn write_host(
+    home: &Path,
+    id: &str,
+    name: &str,
+    t: &SshToken,
+    account: Option<i64>,
+) -> Result<String> {
     check(id, t)?;
     check_home(home)?;
     let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -67,7 +84,7 @@ pub fn write_host(home: &Path, id: &str, name: &str, t: &SshToken) -> Result<Str
     match blocks.iter().find(|b| b.id == id) {
         Some(b) => {
             let alias = b.alias.clone();
-            replace_block(&mut lines, b, render(id, &alias, t));
+            replace_block(&mut lines, b, render(id, &alias, t, account.or(b.account)));
             write_hosts(home, &lines)?;
             Ok(alias)
         }
@@ -91,7 +108,11 @@ pub fn write_host(home: &Path, id: &str, name: &str, t: &SshToken) -> Result<Str
             if !lines[at - 1].text.trim().is_empty() {
                 new.push(Line::new("", sep));
             }
-            new.extend(render(id, &alias, t).iter().map(|l| Line::new(l, sep)));
+            new.extend(
+                render(id, &alias, t, account)
+                    .iter()
+                    .map(|l| Line::new(l, sep)),
+            );
             lines.splice(at..at, new);
             write_hosts(home, &lines)?;
             Ok(alias)
@@ -99,9 +120,10 @@ pub fn write_host(home: &Path, id: &str, name: &str, t: &SshToken) -> Result<Str
     }
 }
 
-/// Rewrites the login of sandbox `id`'s host with `t`, keeping its alias. False when the
-/// sandbox has no host (or there is no home, so no hosts) or the host already has this login.
-/// An error only when the hosts file cannot be read or written, or `t` cannot go in it.
+/// Rewrites the login of sandbox `id`'s host with `t`, keeping its alias and the account it
+/// names. False when the sandbox has no host (or there is no home, so no hosts) or the host
+/// already has this login. An error only when the hosts file cannot be read or written, or `t`
+/// cannot go in it.
 pub fn update_login(home: &Path, id: &str, t: &SshToken) -> Result<bool> {
     if !home.is_absolute() {
         return Ok(false);
@@ -112,7 +134,7 @@ pub fn update_login(home: &Path, id: &str, t: &SshToken) -> Result<bool> {
         return Ok(false);
     };
     check(id, t)?;
-    let block = render(id, &b.alias, t);
+    let block = render(id, &b.alias, t, b.account);
     if lines[b.start..b.end]
         .iter()
         .map(|l| &l.text)
@@ -125,14 +147,48 @@ pub fn update_login(home: &Path, id: &str, t: &SshToken) -> Result<bool> {
     Ok(true)
 }
 
-/// Removes the host of sandbox `id`. False when it has none.
+/// Names `account` as the account of sandbox `id`'s host, when the host names none (an older
+/// release wrote it). Only that line is added, at the end of the block: every other line
+/// stays byte for byte. False when there is no such host, or it names an account already.
+pub fn claim_host(home: &Path, id: &str, account: i64) -> Result<bool> {
+    check_home(home)?;
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut lines = read_lines(&hosts_path(home))?;
+    let Some(b) = blocks(&lines)
+        .into_iter()
+        .find(|b| b.id == id && b.account.is_none())
+    else {
+        return Ok(false);
+    };
+    let sep = separator(&lines);
+    // The new line goes after the block's last line, with that line's end. A last line with no
+    // end (the end of the file) gets one, and the new line ends the file as it did.
+    let last = &mut lines[b.end - 1];
+    let end = if last.end.is_empty() {
+        last.end = sep;
+        ""
+    } else {
+        last.end
+    };
+    lines.insert(b.end, Line::new(&account_line(account), end));
+    write_hosts(home, &lines)?;
+    Ok(true)
+}
+
+/// Removes the host of sandbox `id`, whichever account it names: the sandbox is gone. False
+/// when it has none.
 pub fn remove_host(home: &Path, id: &str) -> Result<bool> {
     remove_where(home, |b| b.id == id).map(|n| n > 0)
 }
 
-/// Removes every host InstaADE wrote. Returns how many.
-pub fn remove_all(home: &Path) -> Result<usize> {
-    remove_where(home, |_| true)
+/// Removes the hosts of the instabox account `account`: those that name it, and those that
+/// name no account whose sandbox is in `listed`, the account's sandboxes. Hosts of other
+/// accounts stay. Returns how many went.
+pub fn remove_account(home: &Path, account: i64, listed: &[String]) -> Result<usize> {
+    remove_where(home, |b| match b.account {
+        Some(a) => a == account,
+        None => listed.contains(&b.id),
+    })
 }
 
 fn remove_where(home: &Path, gone: impl Fn(&Block) -> bool) -> Result<usize> {
@@ -156,24 +212,39 @@ fn remove_where(home: &Path, gone: impl Fn(&Block) -> bool) -> Result<usize> {
     Ok(doomed.len())
 }
 
-/// The aliases of the hosts InstaADE wrote, by sandbox id.
-pub fn aliases(home: &Path) -> Result<Vec<(String, String)>> {
+/// A host InstaADE wrote: the sandbox id, the alias, and the instabox account (user id) that
+/// wrote it, None for a host of an older release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub id: String,
+    pub alias: String,
+    pub account: Option<i64>,
+}
+
+/// The hosts InstaADE wrote, of every account.
+pub fn hosts(home: &Path) -> Result<Vec<Host>> {
     check_home(home)?;
     let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let lines = read_lines(&hosts_path(home))?;
     Ok(blocks(&lines)
         .into_iter()
-        .map(|b| (b.id, b.alias))
+        .map(|b| Host {
+            id: b.id,
+            alias: b.alias,
+            account: b.account,
+        })
         .collect())
 }
 
-/// A block InstaADE wrote: its lines `start..end`, the sandbox id and the alias.
+/// A block InstaADE wrote: its lines `start..end`, the sandbox id, the alias and the account
+/// it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Block {
     start: usize,
     end: usize,
     id: String,
     alias: String,
+    account: Option<i64>,
 }
 
 /// A line of the hosts file and the end it had: `\n`, `\r\n`, or none for a last line without
@@ -241,21 +312,34 @@ fn blocks(lines: &[Line]) -> Vec<Block> {
         {
             end += 1;
         }
+        // The account line, wherever it is in the block. One that does not read as a user id
+        // names no account.
+        let account = lines[i + 2..end]
+            .iter()
+            .find_map(|l| l.text.trim().strip_prefix(ACCOUNT))
+            .and_then(|a| a.trim().parse::<i64>().ok());
         out.push(Block {
             start: i,
             end,
             id: id.to_string(),
             alias: alias.to_string(),
+            account,
         });
         i = end;
     }
     out
 }
 
-/// A block's lines. `ForwardAgent no` because the gateway refuses agent forwarding, and a
-/// refused request fails the ADE's whole connection.
-fn render(id: &str, alias: &str, t: &SshToken) -> Vec<String> {
-    vec![
+/// The line of a block that names the instabox account `account`.
+fn account_line(account: i64) -> String {
+    format!("  {ACCOUNT}{account}")
+}
+
+/// A block's lines, the last naming the account that writes it, when known. `ForwardAgent no`
+/// because the gateway refuses agent forwarding, and a refused request fails the ADE's whole
+/// connection.
+fn render(id: &str, alias: &str, t: &SshToken, account: Option<i64>) -> Vec<String> {
+    let mut lines = vec![
         format!("{MARKER}{id}"),
         format!("Host {alias}"),
         format!("  HostName {}", t.host),
@@ -263,7 +347,9 @@ fn render(id: &str, alias: &str, t: &SshToken) -> Vec<String> {
         format!("  User {}", t.token),
         "  StrictHostKeyChecking accept-new".to_string(),
         "  ForwardAgent no".to_string(),
-    ]
+    ];
+    lines.extend(account.map(account_line));
+    lines
 }
 
 /// Refuses a home that is not a full path, such as the empty one of a user without a home:
@@ -512,10 +598,11 @@ fn split_option(line: &str) -> (&str, &str) {
 }
 
 /// A token store that keeps the hosts in step: a new background token of a sandbox that has a
-/// host becomes the host's `User`, and clearing every token (an account boundary) removes every
-/// host InstaADE wrote. An ordinary token (the SSH command, Herdr, an agent sign-in) never
-/// goes into a host: the apps that use the hosts stay connected, so they get the background
-/// one.
+/// host becomes the host's `User`. An ordinary token (the SSH command, Herdr, an agent
+/// sign-in) never goes into a host: the apps that use the hosts stay connected, so they get the
+/// background one. Clearing every token (an account boundary) leaves the hosts: the file holds
+/// the hosts of every account, and a sign-out removes the signed-out account's
+/// (`remove_account`, from `Core::transition`).
 pub struct SyncedStore<S> {
     inner: S,
     home: PathBuf,
@@ -543,9 +630,7 @@ impl<S: SshTokenStore> SshTokenStore for SyncedStore<S> {
     }
 
     fn clear_all(&self) -> std::result::Result<(), String> {
-        let hosts = remove_all(&self.home);
-        self.inner.clear_all()?;
-        hosts.map(drop).map_err(|e| format!("{e:#}"))
+        self.inner.clear_all()
     }
 }
 
@@ -582,7 +667,7 @@ Host instabox-dev-1
     #[test]
     fn a_new_ssh_config_gets_the_include_and_the_host() {
         let home = tempfile::tempdir().unwrap();
-        let alias = write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        let alias = write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert_eq!(alias, "instabox-dev-1");
         assert_eq!(read(&config_path(home.path())), format!("{INCLUDE}\n"));
         assert_eq!(
@@ -602,7 +687,7 @@ Host instabox-dev-1
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         let before = "# mine\nHost *\n  ForwardAgent yes\n\nHost work\n  HostName w.example\n";
         fs::write(&cfg, before).unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert_eq!(read(&cfg), format!("{INCLUDE}\n{before}"));
         assert_eq!(
             read(&home.path().join(".ssh").join(BACKUP)),
@@ -610,8 +695,8 @@ Host instabox-dev-1
             "the original is kept"
         );
         // A second sandbox, and the same one again: the config is left alone.
-        write_host(home.path(), "m2", "web", &tok("ibssh_b")).unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_c")).unwrap();
+        write_host(home.path(), "m2", "web", &tok("ibssh_b"), None).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_c"), None).unwrap();
         assert_eq!(read(&cfg), format!("{INCLUDE}\n{before}"));
     }
 
@@ -621,7 +706,7 @@ Host instabox-dev-1
         let cfg = config_path(home.path());
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         fs::write(&cfg, "Host work\n  User me").unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert_eq!(read(&cfg), format!("{INCLUDE}\nHost work\n  User me"));
     }
 
@@ -636,7 +721,7 @@ Host instabox-dev-1
             let cfg = config_path(home.path());
             fs::create_dir_all(cfg.parent().unwrap()).unwrap();
             fs::write(&cfg, &before).unwrap();
-            write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+            write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
             assert_eq!(read(&cfg), before);
             assert!(!home.path().join(".ssh").join(BACKUP).exists(), "{before}");
         }
@@ -649,7 +734,7 @@ Host instabox-dev-1
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         let before = format!("Host work\n  {INCLUDE}\n");
         fs::write(&cfg, &before).unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert_eq!(read(&cfg), format!("{INCLUDE}\n{before}"));
     }
 
@@ -659,10 +744,10 @@ Host instabox-dev-1
         let cfg = config_path(home.path());
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         fs::write(&cfg, "Host a\n").unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         // The user takes the line out; the next write puts it back, keeping the first backup.
         fs::write(&cfg, "Host b\n").unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert_eq!(read(&cfg), format!("{INCLUDE}\nHost b\n"));
         assert_eq!(read(&home.path().join(".ssh").join(BACKUP)), "Host a\n");
     }
@@ -673,7 +758,7 @@ Host instabox-dev-1
         let cfg = config_path(home.path());
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         fs::write(&cfg, b"\xEF\xBB\xBFHost a\r\n  User me\r\n").unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert_eq!(
             fs::read(&cfg).unwrap(),
             format!("\u{feff}{INCLUDE}\r\nHost a\r\n  User me\r\n").into_bytes()
@@ -690,7 +775,7 @@ Host instabox-dev-1
         let cfg = config_path(home.path());
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, &cfg).unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert!(fs::symlink_metadata(&cfg).unwrap().file_type().is_symlink());
         assert_eq!(read(&real), format!("{INCLUDE}\nHost a\n"));
         // A link to nothing is an error, and nothing is written.
@@ -698,7 +783,7 @@ Host instabox-dev-1
         let cfg = config_path(broken.path());
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(dotfiles.path().join("gone"), &cfg).unwrap();
-        assert!(write_host(broken.path(), "m1", "dev 1", &tok("ibssh_a")).is_err());
+        assert!(write_host(broken.path(), "m1", "dev 1", &tok("ibssh_a"), None).is_err());
         assert!(!hosts_path(broken.path()).exists());
     }
 
@@ -707,7 +792,7 @@ Host instabox-dev-1
     fn the_hosts_file_and_its_directory_are_private() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let hosts = hosts_path(home.path());
         assert_eq!(mode(&hosts), 0o600);
@@ -720,7 +805,7 @@ Host instabox-dev-1
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         fs::write(&cfg, "Host a\n").unwrap();
         fs::set_permissions(&cfg, fs::Permissions::from_mode(0o644)).unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert_eq!(mode(&cfg), 0o644);
         assert_eq!(mode(&home.path().join(".ssh").join(BACKUP)), 0o600);
         // No temporary file is left behind.
@@ -735,21 +820,46 @@ Host instabox-dev-1
     #[test]
     fn two_sandboxes_with_one_name_get_a_short_id_suffix_and_aliases_stay() {
         let home = tempfile::tempdir().unwrap();
-        let a = write_host(home.path(), "mch_01ABCDEF", "Dev Box!", &tok("ibssh_a")).unwrap();
-        let b = write_host(home.path(), "mch_02XYZ123", "dev box", &tok("ibssh_b")).unwrap();
+        let a = write_host(
+            home.path(),
+            "mch_01ABCDEF",
+            "Dev Box!",
+            &tok("ibssh_a"),
+            None,
+        )
+        .unwrap();
+        let b = write_host(
+            home.path(),
+            "mch_02XYZ123",
+            "dev box",
+            &tok("ibssh_b"),
+            None,
+        )
+        .unwrap();
         assert_eq!(a, "instabox-dev-box");
         assert_eq!(b, "instabox-dev-box-xyz123");
         // A rename on the server and a new token keep the alias: the ADE knows the host by it.
         assert_eq!(
-            write_host(home.path(), "mch_02XYZ123", "renamed", &tok("ibssh_c")).unwrap(),
+            write_host(
+                home.path(),
+                "mch_02XYZ123",
+                "renamed",
+                &tok("ibssh_c"),
+                None
+            )
+            .unwrap(),
             b
         );
         // A name with nothing usable falls back to the id.
         assert_eq!(
-            write_host(home.path(), "m3", "???", &tok("ibssh_d")).unwrap(),
+            write_host(home.path(), "m3", "???", &tok("ibssh_d"), None).unwrap(),
             "instabox-m3"
         );
-        let found = aliases(home.path()).unwrap();
+        let found: Vec<(String, String)> = hosts(home.path())
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.id, h.alias))
+            .collect();
         assert_eq!(
             found,
             [
@@ -772,8 +882,8 @@ Host instabox-dev-1
     #[test]
     fn a_new_token_rewrites_only_the_user() {
         let home = tempfile::tempdir().unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
-        write_host(home.path(), "m2", "web", &tok("ibssh_b")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
+        write_host(home.path(), "m2", "web", &tok("ibssh_b"), None).unwrap();
         let before = read(&hosts_path(home.path()));
         assert!(
             !update_login(home.path(), "m1", &tok("ibssh_a")).unwrap(),
@@ -794,13 +904,13 @@ Host instabox-dev-1
     #[test]
     fn removing_a_host_keeps_every_line_it_did_not_write() {
         let home = tempfile::tempdir().unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         // The user adds a block right under InstaADE's, and one of their own lower down.
         let path = hosts_path(home.path());
         let mut text = read(&path);
         text.push_str("Host mine\n  User me\n\n# keep me\n");
         fs::write(&path, &text).unwrap();
-        write_host(home.path(), "m2", "web", &tok("ibssh_b")).unwrap();
+        write_host(home.path(), "m2", "web", &tok("ibssh_b"), None).unwrap();
         assert!(remove_host(home.path(), "m1").unwrap());
         assert!(!remove_host(home.path(), "m1").unwrap(), "already gone");
         let left = read(&path);
@@ -813,19 +923,20 @@ Host instabox-dev-1
             "{left}"
         );
         assert!(left.contains("Host instabox-web\n"), "{left}");
-        assert_eq!(remove_all(home.path()).unwrap(), 1);
+        let listed = ["m2".to_string()];
+        assert_eq!(remove_account(home.path(), 7, &listed).unwrap(), 1);
         assert_eq!(
             read(&path),
             format!("{HEADER}\nHost mine\n  User me\n\n# keep me\n")
         );
-        assert_eq!(remove_all(home.path()).unwrap(), 0);
+        assert_eq!(remove_account(home.path(), 7, &listed).unwrap(), 0);
     }
 
     /// Runs a token update, an add and a removal on a hosts file that holds InstaADE's `m1`
     /// followed by `user`, and checks after each that `user` is still its last bytes.
     fn user_part_survives(user: &str) {
         let home = tempfile::tempdir().unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         let path = hosts_path(home.path());
         let mut bytes = fs::read(&path).unwrap();
         bytes.extend_from_slice(user.as_bytes());
@@ -840,13 +951,16 @@ Host instabox-dev-1
         };
         assert!(update_login(home.path(), "m1", &tok("ibssh_new")).unwrap());
         kept("token update");
-        write_host(home.path(), "m2", "web", &tok("ibssh_b")).unwrap();
+        write_host(home.path(), "m2", "web", &tok("ibssh_b"), None).unwrap();
         kept("add");
         assert!(read(&path).contains("Host instabox-web"));
         assert!(remove_host(home.path(), "m1").unwrap());
         kept("removal");
-        assert_eq!(remove_all(home.path()).unwrap(), 1);
-        kept("removal of all");
+        assert_eq!(
+            remove_account(home.path(), 7, &["m2".to_string()]).unwrap(),
+            1
+        );
+        kept("removal of an account's");
         assert!(!read(&path).contains("instabox-sandbox m"));
     }
 
@@ -872,7 +986,7 @@ Host instabox-dev-1
         let path = hosts_path(home.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "Host a\r\n  User a\r\n").unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         let text = read(&path);
         assert!(
             text.starts_with("Host a\r\n  User a\r\n\r\n# instabox-sandbox m1\r\n"),
@@ -891,7 +1005,7 @@ Host instabox-dev-1
         let path = hosts_path(home.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "Host a\r\n  User a").unwrap();
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         assert!(read(&path).starts_with("Host a\r\n  User a\r\n\r\n# instabox-sandbox m1\r\n"));
     }
 
@@ -936,7 +1050,7 @@ Host instabox-dev-1
             ),
         ] {
             assert!(
-                write_host(home.path(), id, "dev", &t).is_err(),
+                write_host(home.path(), id, "dev", &t, None).is_err(),
                 "{id:?} {t:?}"
             );
         }
@@ -946,10 +1060,11 @@ Host instabox-dev-1
 
     #[test]
     fn no_home_writes_nothing() {
-        assert!(write_host(Path::new(""), "m1", "dev", &tok("ibssh_a")).is_err());
+        assert!(write_host(Path::new(""), "m1", "dev", &tok("ibssh_a"), None).is_err());
         // No home, no hosts: a new token has no host to update, and that is no failure.
         assert!(!update_login(Path::new(".ssh"), "m1", &tok("ibssh_a")).unwrap());
-        assert!(remove_all(Path::new("")).is_err());
+        assert!(remove_account(Path::new(""), 7, &[]).is_err());
+        assert!(claim_host(Path::new(""), "m1", 7).is_err());
     }
 
     #[test]
@@ -957,7 +1072,7 @@ Host instabox-dev-1
         let home = tempfile::tempdir().unwrap();
         let store = SyncedStore::new(MemorySshStore::default(), home.path().to_path_buf());
         let bg = Kind::Background;
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), None).unwrap();
         store.save("m1", bg, &tok("ibssh_a")).unwrap();
         // The hosts file cannot be read for a while: it is a folder.
         let path = hosts_path(home.path());
@@ -997,30 +1112,148 @@ Host instabox-dev-1
         assert_eq!(split_option("Host"), ("Host", ""));
     }
 
+    /// The store moves a host with its sandbox's background token, keeping the account the
+    /// host names. Clearing its tokens leaves the hosts: they are of every account, and a
+    /// sign-out removes its account's (`remove_account`).
     #[test]
-    fn the_synced_store_moves_the_host_with_the_token_and_clears_it_on_sign_out() {
+    fn the_synced_store_moves_the_host_with_the_token_and_keeps_the_hosts_when_cleared() {
         let home = tempfile::tempdir().unwrap();
         let store = SyncedStore::new(MemorySshStore::default(), home.path().to_path_buf());
         let bg = Kind::Background;
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), Some(7)).unwrap();
         store.save("m1", bg, &tok("ibssh_new")).unwrap();
         assert_eq!(store.load("m1", bg).unwrap().unwrap().token, "ibssh_new");
-        assert!(read(&hosts_path(home.path())).contains("  User ibssh_new\n"));
+        let text = read(&hosts_path(home.path()));
+        assert!(text.contains("  User ibssh_new\n"), "{text}");
+        assert!(text.ends_with("  # instabox-account 7\n"), "{text}");
         // A token of a sandbox without a host writes no host.
         store.save("m2", bg, &tok("ibssh_b")).unwrap();
-        assert_eq!(aliases(home.path()).unwrap().len(), 1);
+        assert_eq!(hosts(home.path()).unwrap().len(), 1);
         store.save("m1", Kind::Ordinary, &tok("ibssh_o")).unwrap();
         store.clear_all().unwrap();
         assert_eq!(store.load("m1", bg).unwrap(), None);
         assert_eq!(store.load("m1", Kind::Ordinary).unwrap(), None);
-        assert!(aliases(home.path()).unwrap().is_empty());
+        assert_eq!(read(&hosts_path(home.path())), text);
+    }
+
+    const BLOCK_M1_OF_7: &str = "# instabox-sandbox m1
+Host instabox-dev-1
+  HostName ssh.instabox.sh
+  Port 2222
+  User ibssh_a
+  StrictHostKeyChecking accept-new
+  ForwardAgent no
+  # instabox-account 7
+";
+
+    /// A block names the account that wrote it as its last line, and that line is read back
+    /// wherever it is in the block. A block of an older release names none. A rewrite keeps
+    /// the account; a write for an account names that one.
+    #[test]
+    fn a_block_names_its_account_and_an_older_block_reads_as_none() {
+        let home = tempfile::tempdir().unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), Some(7)).unwrap();
+        let path = hosts_path(home.path());
+        assert_eq!(read(&path), format!("{HEADER}\n\n{BLOCK_M1_OF_7}"));
+        // An older release's file: the block names no account.
+        fs::write(&path, format!("{HEADER}\n\n{BLOCK_M1}")).unwrap();
+        assert_eq!(
+            hosts(home.path()).unwrap(),
+            [Host {
+                id: "m1".into(),
+                alias: "instabox-dev-1".into(),
+                account: None
+            }]
+        );
+        // The line counts anywhere in the block, and one that is no user id names none.
+        for (line, account) in [
+            ("  # instabox-account 8", Some(8)),
+            ("\t# instabox-account  9 ", Some(9)),
+            ("  # instabox-account alex", None),
+        ] {
+            let block = BLOCK_M1.replacen("  Port 2222\n", &format!("  Port 2222\n{line}\n"), 1);
+            fs::write(&path, &block).unwrap();
+            assert_eq!(hosts(home.path()).unwrap()[0].account, account, "{line}");
+        }
+        // A new token, or a write that does not know the account, keeps the one it names.
+        fs::write(&path, format!("{HEADER}\n\n{BLOCK_M1_OF_7}")).unwrap();
+        assert!(update_login(home.path(), "m1", &tok("ibssh_b")).unwrap());
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_c"), None).unwrap();
+        assert_eq!(
+            read(&path),
+            format!("{HEADER}\n\n{BLOCK_M1_OF_7}").replace("User ibssh_a", "User ibssh_c")
+        );
+        // A write for another account names that one: the sandbox is shared, and the host
+        // holds that account's token now.
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_d"), Some(8)).unwrap();
+        assert_eq!(hosts(home.path()).unwrap()[0].account, Some(8));
+    }
+
+    /// An older release's block becomes an account's by one added line: every other byte stays,
+    /// whatever its line ends, also at the end of a file without a last line end. A block that
+    /// names an account already is not taken over.
+    #[test]
+    fn claiming_an_older_block_adds_only_its_account_line() {
+        let home = tempfile::tempdir().unwrap();
+        let path = hosts_path(home.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (before, after) in [
+            (
+                format!("{HEADER}\n\n{BLOCK_M1}# mine\n"),
+                format!("{HEADER}\n\n{BLOCK_M1_OF_7}# mine\n"),
+            ),
+            (
+                format!("{HEADER}\r\n\r\n{}", BLOCK_M1.replace('\n', "\r\n")),
+                format!("{HEADER}\r\n\r\n{}", BLOCK_M1_OF_7.replace('\n', "\r\n")),
+            ),
+            (
+                format!("{HEADER}\n\n{}", BLOCK_M1.trim_end()),
+                format!("{HEADER}\n\n{}", BLOCK_M1_OF_7.trim_end()),
+            ),
+        ] {
+            fs::write(&path, &before).unwrap();
+            assert!(claim_host(home.path(), "m1", 7).unwrap(), "{before:?}");
+            assert_eq!(read(&path), after, "{before:?}");
+            assert!(!claim_host(home.path(), "m1", 8).unwrap(), "{before:?}");
+            assert!(!claim_host(home.path(), "m9", 7).unwrap(), "{before:?}");
+            assert_eq!(read(&path), after, "{before:?}");
+        }
+    }
+
+    /// A sign-out removes the hosts of its account: those that name it, and older blocks of
+    /// its sandboxes. Another account's hosts, and older blocks of sandboxes it does not list,
+    /// stay byte for byte.
+    #[test]
+    fn removing_an_account_s_hosts_leaves_every_other_host() {
+        let home = tempfile::tempdir().unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_a"), Some(7)).unwrap();
+        write_host(home.path(), "m2", "web", &tok("ibssh_b"), Some(8)).unwrap();
+        write_host(home.path(), "m3", "old", &tok("ibssh_c"), None).unwrap();
+        write_host(home.path(), "m4", "older", &tok("ibssh_d"), None).unwrap();
+        let path = hosts_path(home.path());
+        let before = read(&path);
+        let listed = ["m1".to_string(), "m3".to_string()];
+        assert_eq!(remove_account(home.path(), 9, &[]).unwrap(), 0);
+        assert_eq!(read(&path), before, "an account with no hosts here");
+        assert_eq!(remove_account(home.path(), 7, &listed).unwrap(), 2);
+        let left: Vec<String> = hosts(home.path())
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(left, ["m2", "m4"]);
+        let m2 = before
+            .split("\n\n")
+            .find(|b| b.contains("instabox-sandbox m2"))
+            .unwrap();
+        assert!(read(&path).contains(m2), "m2 byte for byte");
     }
 
     #[test]
     fn an_ordinary_token_never_goes_into_the_host() {
         let home = tempfile::tempdir().unwrap();
         let store = SyncedStore::new(MemorySshStore::default(), home.path().to_path_buf());
-        write_host(home.path(), "m1", "dev 1", &tok("ibssh_bg")).unwrap();
+        write_host(home.path(), "m1", "dev 1", &tok("ibssh_bg"), None).unwrap();
         store
             .save("m1", Kind::Background, &tok("ibssh_bg"))
             .unwrap();

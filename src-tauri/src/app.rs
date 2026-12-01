@@ -1480,10 +1480,12 @@ struct Listed {
     ids: HashSet<String>,
 }
 
-/// SSH hosts whose sandbox is not in the whole machine list of `account`.
+/// SSH hosts whose sandbox is not in the whole machine list of `account` (`ids`), and that
+/// list (`listed`).
 struct Gone {
     account: u64,
     ids: Vec<String>,
+    listed: HashSet<String>,
 }
 
 impl Core {
@@ -1832,12 +1834,17 @@ impl Core {
     /// session saved by the last run comes in; then puts the new session, client and an empty
     /// account state in place and moves the count on, in one step. Emits and starts the
     /// logout of the ended session once the locks are released.
+    ///
+    /// When it ends with no account (a sign-out, a session the server ended), the SSH hosts of
+    /// the account that ends go too (`ssh_config::remove_account`). The hosts of other
+    /// accounts stay, also at a sign-in that replaces this one: the file is shared with the
+    /// other accounts of this computer, in InstaADE and InstaADE Preview.
     fn transition(&self, since: Option<u64>, next: Next) -> Option<Changed> {
         let account_lock = self
             .side_effects
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let old = {
+        let (old, old_user, old_ids) = {
             let i = self.lock();
             if since.is_some_and(|s| s != i.account) {
                 return None;
@@ -1845,7 +1852,8 @@ impl Core {
             if matches!(next, Next::Saved(_)) && i.session.is_some() {
                 return None;
             }
-            i.session.clone()
+            let ids: Vec<String> = i.data.machines.iter().map(|m| m.id.clone()).collect();
+            (i.session.clone(), i.data.user(), ids)
         };
         // Read before the session ends: an ended session has no token.
         let token = old.as_ref().and_then(|s| s.current_access_token());
@@ -1875,6 +1883,13 @@ impl Core {
         if !saved {
             errors.extend(self.keys.clear().err());
             errors.extend(self.ssh.clear_all().err());
+        }
+        if !saved
+            && session.is_none()
+            && let Some(user) = old_user
+        {
+            let removed = ssh_config::remove_account(&self.home, user, &old_ids);
+            errors.extend(removed.err().map(|e| format!("{e:#}")));
         }
         let error = errors.into_iter().next();
         let signed_in = session.is_some();
@@ -2241,14 +2256,16 @@ impl Core {
                 .into_iter()
                 .filter(|id| !listed.ids.contains(id))
                 .collect(),
+            listed: listed.ids,
         })
     }
 
-    /// The sandbox ids of the SSH hosts InstaADE wrote; None when the file cannot be read.
+    /// The sandbox ids of the SSH hosts InstaADE wrote, of every account; None when the file
+    /// cannot be read.
     async fn host_ids(&self) -> Option<Vec<String>> {
         let home = self.home.clone();
-        match tokio::task::spawn_blocking(move || ssh_config::aliases(&home)).await {
-            Ok(Ok(hosts)) => Some(hosts.into_iter().map(|(id, _)| id).collect()),
+        match tokio::task::spawn_blocking(move || ssh_config::hosts(&home)).await {
+            Ok(Ok(hosts)) => Some(hosts.into_iter().map(|h| h.id).collect()),
             Ok(Err(e)) => {
                 self.log(format!("SSH hosts: could not read them: {e:#}"));
                 None
@@ -2312,6 +2329,13 @@ impl Core {
     /// makes another one and tries again, and a host that fell behind the stored token gets
     /// it. The hosts in `gone` (their sandbox is not in the account's whole machine list) are
     /// removed instead, whatever their token. One pass runs at a time. Returns what it logged.
+    ///
+    /// The file holds the hosts of every account of this computer, so a pass touches only the
+    /// signed-in account's own: those that name its user id. One that names no account (an
+    /// older release wrote it) becomes its own first when the whole machine list has its
+    /// sandbox (`ssh_config::claim_host`). Else it stays as it is: it may be another account's,
+    /// so it is never removed for not being listed. A host of another account stays byte for
+    /// byte, until that account signs in again. Without the account's user id, nothing changes.
     async fn renew_ssh_hosts(self: &Arc<Self>, gone: Option<Gone>) -> Vec<String> {
         use std::sync::atomic::Ordering::SeqCst;
         let mut logged = Vec::new();
@@ -2329,11 +2353,14 @@ impl Core {
             }
         }
         let _done = Done(&self.renewing);
-        let Ok((client, account)) = self.signed_in() else {
+        let Ok((client, account, user)) = self.signed_in_with(|i| i.data.user()) else {
+            return logged;
+        };
+        let Some(user) = user else {
             return logged;
         };
         let home = self.home.clone();
-        let hosts = match tokio::task::spawn_blocking(move || ssh_config::aliases(&home)).await {
+        let hosts = match tokio::task::spawn_blocking(move || ssh_config::hosts(&home)).await {
             Ok(Ok(hosts)) => hosts,
             Ok(Err(e)) => {
                 log(format!(
@@ -2346,13 +2373,35 @@ impl Core {
         let gate = self.gate(account);
         let margin = chrono::Duration::days(HOST_TOKEN_RENEW_DAYS);
         // Only the list of the account this pass runs for.
-        let gone: HashSet<String> = gone
+        let (gone, listed): (HashSet<String>, HashSet<String>) = gone
             .filter(|g| g.account == account)
-            .map(|g| g.ids.into_iter().collect())
+            .map(|g| (g.ids.into_iter().collect(), g.listed))
             .unwrap_or_default();
-        for (id, _) in hosts {
+        for host in hosts {
             if self.account() != account {
                 return logged;
+            }
+            let id = host.id;
+            match host.account {
+                Some(a) if a == user => {}
+                // Another account's host.
+                Some(_) => continue,
+                // An older release's host: this account's once its list has the sandbox.
+                None if listed.contains(&id) => {
+                    self.step("claim");
+                    let home = self.home.clone();
+                    match guarded(&gate, || ssh_config::claim_host(&home, &id, user)) {
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => {
+                            log(format!(
+                                "SSH host of sandbox {id}: could not name its account: {e:#}"
+                            ));
+                            continue;
+                        }
+                        None => return logged,
+                    }
+                }
+                None => continue,
             }
             self.step("renew");
             if gone.contains(&id) {
@@ -2973,9 +3022,11 @@ impl Core {
                 self.open_with(account, &link, Some(&app))
             }
             Open::SshHost(h) => {
-                // Written only while the account is current, so a sign-out leaves no token.
+                // Written only while the account is current, so a sign-out leaves no token. The
+                // host names the account, so other accounts' passes leave it alone.
+                let user = self.read_in(account, |i| i.data.user()).flatten();
                 let alias = guarded(&self.gate(account), || {
-                    ssh_config::write_host(&self.home, id, &title, &t)
+                    ssh_config::write_host(&self.home, id, &title, &t, user)
                 })
                 .ok_or_else(account_changed)?
                 .map_err(|e| {
@@ -3605,9 +3656,11 @@ impl Core {
             .await
             .map_err(ErrorView::from)?;
         self.note_ordinary(kind, &t);
-        // Written only while the account is current, so a sign-out leaves no token.
+        // Written only while the account is current, so a sign-out leaves no token. The host
+        // names the account, so other accounts' passes leave it alone.
+        let user = self.read_in(account, |i| i.data.user()).flatten();
         let alias = guarded(&self.gate(account), || {
-            ssh_config::write_host(&self.home, id, &title, &t)
+            ssh_config::write_host(&self.home, id, &title, &t, user)
         })
         .ok_or_else(account_changed)?
         .map_err(|e| {
@@ -12404,7 +12457,7 @@ mod tests {
         o.core.refresh(false).await;
         o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
         // Another sandbox's host, and a block of the user's own.
-        ssh_config::write_host(o.home.path(), "m2", "web", &ssh_token()).unwrap();
+        ssh_config::write_host(o.home.path(), "m2", "web", &ssh_token(), Some(7)).unwrap();
         let path = ssh_config::hosts_path(o.home.path());
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push_str("\nHost mine\n  User me\n");
@@ -12428,7 +12481,7 @@ mod tests {
         let soon = chrono::Duration::hours(2);
         let old = token_left("ibssh_old", soon);
         let bg = token_left("ibssh_bg", soon);
-        ssh_config::write_host(home.path(), "m1", "dev 1", &bg).unwrap();
+        ssh_config::write_host(home.path(), "m1", "dev 1", &bg, Some(7)).unwrap();
         store.save("m1", Kind::Ordinary, &old).unwrap();
         store.save("m1", Kind::Background, &bg).unwrap();
         let o = orca_core(&base, OrcaHere::Real);
@@ -12468,7 +12521,7 @@ mod tests {
 
     /// Writes the host of `id` with `t` and keeps `t` as the core's background token.
     fn host_with(o: &OrcaCore, id: &str, t: &crate::api::SshToken) {
-        ssh_config::write_host(o.home.path(), id, "dev 1", t).unwrap();
+        ssh_config::write_host(o.home.path(), id, "dev 1", t, Some(7)).unwrap();
         o.core.ssh.save(id, Kind::Background, t).unwrap();
     }
 
@@ -12523,7 +12576,7 @@ mod tests {
         let o = orca_core(&base, OrcaHere::Real);
         // The host is there, the keychain lost the token.
         let gone = token_left("ibssh_lost", chrono::Duration::days(20));
-        ssh_config::write_host(o.home.path(), "m1", "dev 1", &gone).unwrap();
+        ssh_config::write_host(o.home.path(), "m1", "dev 1", &gone, Some(7)).unwrap();
         o.core.renew_ssh_hosts(None).await;
         assert!(hosts_of(o.home.path()).contains("  User ibssh_new\n"));
         assert_eq!(token_requests(&requests(&server).await), 1);
@@ -12580,10 +12633,12 @@ mod tests {
             before,
             "the switch happened during the pass"
         );
-        // The account change removed the hosts; the old account's pass wrote nothing after it.
+        // The old account's pass wrote nothing after the change, and the new account leaves the
+        // old account's host as it was: it is not the new account's.
         let hosts = hosts_of(o.home.path());
         assert!(!hosts.contains("ibssh_new"), "{hosts}");
-        assert!(!hosts.contains("Host instabox-dev-1"), "{hosts}");
+        assert!(hosts.contains("Host instabox-dev-1\n"), "{hosts}");
+        assert!(hosts.contains("  User ibssh_old\n"), "{hosts}");
         assert_eq!(o.core.ssh.load("m1", Kind::Background).unwrap(), None);
     }
 
@@ -13369,6 +13424,7 @@ mod tests {
             "m1",
             "dev 1",
             &token_left("ibssh_behind", chrono::Duration::days(20)),
+            Some(7),
         )
         .unwrap();
         let logged = o.core.renew_ssh_hosts(None).await;
@@ -13408,7 +13464,7 @@ mod tests {
             background: false,
             ..token_left("ibssh_old", chrono::Duration::days(20))
         };
-        ssh_config::write_host(home, "m1", "dev 1", &old).unwrap();
+        ssh_config::write_host(home, "m1", "dev 1", &old, Some(7)).unwrap();
         store.save("m1", Kind::Ordinary, &old).unwrap();
         old
     }
@@ -14792,7 +14848,7 @@ mod tests {
     impl wiremock::Respond for ListWhileCreating {
         fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
             let t = token_left("ibssh_m7", chrono::Duration::days(20));
-            ssh_config::write_host(&self.home, "m7", "new", &t).unwrap();
+            ssh_config::write_host(&self.home, "m7", "new", &t, Some(7)).unwrap();
             wiremock::ResponseTemplate::new(200).set_body_json(listing(&["m1"]))
         }
     }
@@ -14911,9 +14967,112 @@ mod tests {
         let gone = gone.map(|g| Gone {
             account: g.account + 100,
             ids: g.ids,
+            listed: g.listed,
         });
         o.core.renew_ssh_hosts(gone).await;
         assert!(hosts_of(o.home.path()).contains("# instabox-sandbox m9\n"));
+    }
+
+    /// The block of sandbox `id` in the hosts file of `home`, from its marker to its last line.
+    fn block_of(home: &Path, id: &str) -> Option<String> {
+        hosts_of(home)
+            .split("\n\n")
+            .find(|b| b.starts_with(&format!("# instabox-sandbox {id}\n")))
+            .map(str::to_string)
+    }
+
+    /// The hosts file is shared by every account of this computer, in InstaADE and InstaADE
+    /// Preview. A pass of account 7 renews and removes only its own hosts. Account 8's host, of a
+    /// sandbox 7 does not list and with a token about to run out, stays byte for byte, and its
+    /// sandbox is never asked about. An older host (no account) of a sandbox 7 does not list
+    /// stays too. One that 7 lists becomes 7's, by one added line.
+    #[tokio::test]
+    async fn an_account_s_pass_touches_only_its_own_hosts() {
+        use wiremock::ResponseTemplate;
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        list_answers(
+            &server,
+            ResponseTemplate::new(200).set_body_json(listing(&["m1", "m4"])),
+        )
+        .await;
+        let o = orca_core(&base, OrcaHere::Real);
+        let soon = token_left("ibssh_old", chrono::Duration::days(1));
+        let later = token_left("ibssh_m4", chrono::Duration::days(20));
+        host_with(&o, "m1", &soon);
+        let home = o.home.path();
+        ssh_config::write_host(home, "m2", "theirs", &soon, Some(8)).unwrap();
+        ssh_config::write_host(home, "m3", "older", &soon, None).unwrap();
+        ssh_config::write_host(home, "m4", "mine-older", &later, None).unwrap();
+        o.core.ssh.save("m4", Kind::Background, &later).unwrap();
+        let (m2, m3, m4) = (
+            block_of(home, "m2").unwrap(),
+            block_of(home, "m3").unwrap(),
+            block_of(home, "m4").unwrap(),
+        );
+        let gone = o.core.refresh_and_find_gone(true).await;
+        assert_eq!(
+            gone.as_ref().map(|g| g.ids.clone()),
+            Some(vec!["m2".to_string(), "m3".to_string()])
+        );
+        o.core.renew_ssh_hosts(gone).await;
+        let m1 = block_of(home, "m1").unwrap();
+        assert!(
+            m1.contains("  User ibssh_new\n  StrictHostKeyChecking"),
+            "{m1}"
+        );
+        assert!(m1.ends_with("  # instabox-account 7"), "{m1}");
+        assert_eq!(block_of(home, "m2"), Some(m2), "another account's");
+        assert_eq!(block_of(home, "m3"), Some(m3), "older, not listed");
+        assert_eq!(
+            block_of(home, "m4"),
+            // m4 is the file's last block, so its text ends with its line end.
+            Some(format!("{m4}  # instabox-account 7\n")),
+            "older, listed: claimed, nothing else changes"
+        );
+        let r = requests(&server).await;
+        assert_eq!(token_requests(&r), 1, "{r:?}");
+        assert!(
+            !r.iter().any(|x| x.contains("/m2") || x.contains("/m3")),
+            "{r:?}"
+        );
+    }
+
+    /// A sign-in of another account leaves the hosts file as it is. A sign-out removes the hosts
+    /// of the account that signs out: its own, and older ones of its sandboxes. The hosts of
+    /// other accounts, and older ones of sandboxes it does not list, stay byte for byte.
+    #[tokio::test]
+    async fn a_sign_out_removes_its_account_s_hosts_and_a_sign_in_none() {
+        use wiremock::ResponseTemplate;
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        list_answers(
+            &server,
+            ResponseTemplate::new(200).set_body_json(listing(&["m1", "m3"])),
+        )
+        .await;
+        let o = orca_core(&base, OrcaHere::Real);
+        o.core.refresh(false).await;
+        let t = token_left("ibssh_t", chrono::Duration::days(20));
+        let home = o.home.path();
+        host_with(&o, "m1", &t);
+        ssh_config::write_host(home, "m2", "theirs", &t, Some(8)).unwrap();
+        ssh_config::write_host(home, "m3", "mine-older", &t, None).unwrap();
+        ssh_config::write_host(home, "m4", "older", &t, None).unwrap();
+        let (m2, m4) = (block_of(home, "m2").unwrap(), block_of(home, "m4").unwrap());
+        assert_eq!(o.core.sign_out().await, Ok(()));
+        let left: Vec<String> = ssh_config::hosts(home)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(left, ["m2", "m4"]);
+        assert_eq!(block_of(home, "m2"), Some(m2.clone()));
+        assert_eq!(block_of(home, "m4"), Some(m4));
+        // Account 8 signs in on top of another session, here as in InstaADE Preview: nothing
+        // in the file changes.
+        let before = hosts_of(home);
+        sign_in_as(&o.core, &base, 9);
+        sign_in_as(&o.core, &base, 8);
+        assert_eq!(hosts_of(home), before);
     }
 
     // ---- GitHub ----

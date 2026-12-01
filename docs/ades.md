@@ -99,6 +99,7 @@ Host instabox-dev-1
   User <background token>
   StrictHostKeyChecking accept-new
   ForwardAgent no
+  # instabox-account <instabox user id>
 ```
 
 - The alias is `instabox-` and the sandbox name. When two sandboxes have the same name, the second one also gets the end of its id. A host keeps its alias, because Orca knows the host by it.
@@ -106,7 +107,9 @@ Host instabox-dev-1
 - `ForwardAgent no` is there because the InstaBox SSH gateway refuses agent forwarding, and Orca fails the whole connection when that request is refused.
 - The hosts file holds the sandboxes' [background tokens](#ssh-tokens). On macOS only you can read it and its folder. When InstaADE gets a new background token for the sandbox, it rewrites `User`. A new ordinary token never changes the host.
 - Tokens last 30 days. At startup, at sign-in and every few minutes, InstaADE renews the background token of each sandbox with a host once it has fewer than 7 days left, or when it has none yet. That is an API call only and never wakes the sandbox. When the host cannot take the new token, the stored token stays behind, so the next pass tries again.
-- Deleting the sandbox in InstaADE removes its host. A full refresh removes the host of any sandbox no longer in your sandbox list, and signing out removes them all. InstaADE changes only the blocks it marked. Orca keeps a host it imported until you remove it in Orca.
+- Deleting the sandbox in InstaADE removes its host. A full refresh removes the host of any sandbox no longer in your sandbox list, and signing out removes your hosts. InstaADE changes only the blocks it marked. Orca keeps a host it imported until you remove it in Orca.
+- The hosts file is shared by every instabox account that signs in on this computer, in InstaADE and in InstaADE Preview. So each block ends with the account that wrote it (`# instabox-account`, an indented comment, which ssh skips), and an account renews and removes only its own blocks. Signing in with another account, or another account's full refresh, leaves your blocks as they are, until you sign in again. Their tokens may run out meanwhile: your next sign-in renews them.
+- A block an older InstaADE wrote names no account. It becomes yours at a full refresh whose sandbox list has its sandbox. Until then it is renewed and removed by no one, also when your list lacks its sandbox: it may be another account's. Signing out removes it when your list has its sandbox. An older InstaADE still reads every block, since the account is one more indented line of it.
 - On macOS, InstaADE starts only the real Orca app in `/Applications` or `~/Applications`. Its bundle identifier must be `com.stablyai.orca`, and `codesign` must find it signed with the Developer ID of team `6CX3WHS9HZ`. InstaADE checks this when it looks for Orca, again before it wakes, creates or marks a sandbox for Orca, and again after the wake, right before it makes or loads the token.
 - On Windows, InstaADE starts `Orca.exe` where the installer puts it (`%LOCALAPPDATA%\Programs\Orca` or `%ProgramFiles%\Orca`). It starts it only when the file's version resource names the product Orca and holds a version, read from the file each time. There is no signature check on Windows yet.
 
