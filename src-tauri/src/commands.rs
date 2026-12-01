@@ -2,7 +2,7 @@
 //! Errors are `ErrorView` values the UI can branch on.
 //!
 //! An optional `ade` argument picks the ADE (`"t3"`, `"cmux"`, `"orca"`, `"paradev"`,
-//! `"paseo"`, `"herdr"`). Without it a command uses the sandbox's own ADE (the first in its mark), else
+//! `"paseo"`, `"herdr"`, `"amp"`). Without it a command uses the sandbox's own ADE (the first in its mark), else
 //! the default (T3); `create_sandbox` without it creates a plain sandbox, with no ADE.
 
 use std::sync::Arc;
@@ -80,7 +80,7 @@ pub fn dismiss_progress(core: Shared<'_>) {
 }
 
 /// Looks for the ADEs' desktop apps (T3 Code, cmux, Orca, Paradev, Paseo, and the OpenSSH
-/// client for Herdr) on this computer again, now.
+/// client for Herdr and Amp) on this computer again, now.
 #[tauri::command]
 pub async fn refresh_t3(core: Shared<'_>) -> Res<()> {
     core.inner().clone().refresh_ades().await
@@ -89,9 +89,10 @@ pub async fn refresh_t3(core: Shared<'_>) -> Res<()> {
 /// Opens the sandbox in the ADE's app: T3 Code (a connected sandbox is woken, synced and
 /// paired again), cmux (its link, with an SSH token), Orca (its SSH host, then the app; what
 /// to do next in Orca goes on the sandbox, `AppState::next_steps`), Paradev (the sandbox is
-/// woken, then its host opens), Paseo (like Orca, and its address is copied) or Herdr (the
+/// woken, then its host opens), Paseo (like Orca, and its address is copied), Herdr (the
 /// sandbox is woken, then Herdr Desktop shows it, or without that app a terminal runs Herdr
-/// there over SSH). A sandbox without the ADE gets it first.
+/// there over SSH) or Amp (the sandbox is woken, then a terminal runs Amp there over SSH). A
+/// sandbox without the ADE gets it first.
 #[tauri::command]
 pub async fn open_in_t3(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {
     core.inner().clone().open_in_ade(&id, ade).await

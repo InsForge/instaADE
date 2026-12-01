@@ -17,7 +17,7 @@ interface Props {
   switcherOpen: boolean;
   onSwitcherOpenChange: (open: boolean) => void;
   onChoose: (mode: Mode) => void;
-  /** The one-time tip next to the switcher. */
+  /** The one-time tip under the switcher. */
   tip: boolean;
   onTipDone: () => void;
   showHero?: boolean;
@@ -66,12 +66,11 @@ export default function MainHeader(props: Props) {
         data-tauri-drag-region={switcherOpen ? undefined : "deep"}
       >
         <Wordmark />
-        {/* The tip sits left of the switcher, so it never covers New sandbox under it. */}
-        <div className="ade-switch">
-          <AdeSwitcher state={state} mode={mode} open={switcherOpen} onOpenChange={onSwitcherOpenChange} onChoose={onChoose} />
-          {tip && <AdeTip onDone={onTipDone} />}
-        </div>
+        <AdeSwitcher state={state} mode={mode} open={switcherOpen} onOpenChange={onSwitcherOpenChange} onChoose={onChoose} />
       </header>
+      {/* Out of the bar, so its text does not drag the window. It floats over the list, so
+          nothing moves, and covers New sandbox until Got it. */}
+      {tip && <AdeTip onDone={onTipDone} />}
       {showHero && HeroCube && (
         <div className="main-hero" style={settings.style}>
           <HeroAtmosphere ade={theme} patternSettings={settings.values} />

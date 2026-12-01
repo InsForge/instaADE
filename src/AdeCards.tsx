@@ -25,8 +25,8 @@ export function CheckAdesButton({ run, text }: { run: Run; text?: boolean }) {
   );
 }
 
-/** The selected ADE is not on this computer: shown at the top of the list. For Herdr, which
- * runs on the sandbox, that is the OpenSSH client. */
+/** The selected ADE is not on this computer: shown at the top of the list. For Herdr and Amp,
+ * which run on the sandbox, that is the OpenSSH client. */
 export function AdeMissing({ state, ade, run }: { state: AppState; ade: AdeId; run: Run }) {
   const name = adeName(state, ade);
   const url = localAde(state, ade)?.downloadUrl;

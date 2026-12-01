@@ -1824,6 +1824,106 @@ test("Herdr on a PC without OpenSSH asks for the OpenSSH client, not for Herdr",
   }
 });
 
+// ---- Amp ----
+
+const ampAde: AdeView = {
+  id: "amp",
+  name: "Amp",
+  shortName: "Amp",
+  version: "OpenSSH 10.3p1",
+  downloadUrl: "https://example.test/openssh",
+  app: null,
+};
+
+test("Amp in the switcher says what it needs on this Mac, and takes Amp's look", async () => {
+  show({ ades: [t3Ade, herdrAde, ampAde] }, [{}, { id: "b", name: "web", ades: ["amp"], connected: false }]);
+  await screen.findByText("dev-1");
+  await userEvent.click(switcher());
+  const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
+  expect(items.map((b) => b.textContent)).toEqual([
+    "No ADE" + "Sandboxes only, with SSH",
+    "T3 Code" + "0.1.10 on this Mac · on 1 sandbox",
+    "Herdr" + "OpenSSH 10.3p1 on this Mac",
+    "Amp" + "OpenSSH 10.3p1 on this Mac · on 1 sandbox",
+  ]);
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /Amp/ }));
+  expect(localStorage.getItem(modeKey("alex"))).toBe("amp");
+  expect(popover().dataset.mode).toBe("amp");
+  expect(theme()).toBe("amp");
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: Amp. Switch ADE");
+  expect(switcher().querySelector('.ade-logo[data-ade="amp"] img')).toBeTruthy();
+
+  await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const ades = within(screen.getByRole("list", { name: "ADEs on this Mac" }));
+  expect(ades.getAllByRole("listitem").map((li) => li.textContent).at(-1)).toBe("AmpOpenSSH 10.3p1");
+});
+
+test("Amp rows: Install sets it up and Open opens it, neither with a notice", async () => {
+  picked("amp");
+  show(
+    { ades: [t3Ade, ampAde] },
+    [
+      { id: "a", name: "dev-1", ades: ["t3"] },
+      // Like Herdr: Amp pairs nothing from here, so any computer opens it.
+      { id: "b", name: "web", ades: ["amp"], connected: false, state: "paused" },
+    ],
+    { connect_sandbox: () => null, open_in_t3: () => null },
+  );
+  const dev = within(await screen.findByText("dev-1").then(() => rowOf("dev-1")));
+  const install = dev.getByRole("button", { name: "Connect" });
+  expect(install.title).toBe("Connect to Amp");
+  await userEvent.click(install);
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "amp" });
+  await act(async () => {});
+  expect(screen.queryByRole("status")).toBeNull();
+
+  const web = within(rowOf("web"));
+  expect(web.getByRole("img", { name: "Amp" })).toBeTruthy();
+  expect(web.getByText("connected")).toBeTruthy();
+  expect(web.queryByRole("button", { name: "Connect" })).toBeNull();
+  await userEvent.click(screen.getByText("web"));
+  await userEvent.click(screen.getByRole("button", { name: "Open in Amp" }));
+  expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "amp" });
+  await act(async () => {});
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "amp" });
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+
+  await openMenu("web");
+  expect(menuItems()[0]).toBe("Open in Amp");
+  await userEvent.keyboard("{Escape}");
+  await openMenu("dev-1");
+  expect(menuItems()[0]).toBe("Install Amp");
+});
+
+test("a new sandbox in Amp mode says it installs Amp and opens a terminal", async () => {
+  picked("amp");
+  show({ ades: [t3Ade, ampAde], tier: "pro" }, [{}], { create_sandbox: () => null });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  expect(screen.getByText("Installs Amp on the sandbox. Then it opens in a terminal on this Mac.")).toBeTruthy();
+  await userEvent.type(screen.getByLabelText("Name"), "dev-2");
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "amp" }));
+});
+
+test("Amp on a PC without OpenSSH asks for the OpenSSH client, not for Amp", async () => {
+  const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue(windowsAgent);
+  try {
+    picked("amp");
+    show({ ades: [t3Ade, orcaAde, { ...ampAde, version: null }] }, [{}]);
+    expect(await screen.findByText("OpenSSH is not on this PC")).toBeTruthy();
+    expect(screen.getByText("InstaADE opens Amp in a terminal over SSH. Install the OpenSSH client first.")).toBeTruthy();
+    expect(screen.queryByText(/Amp is not on/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Download Amp" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get OpenSSH" }));
+    expect(invoke).toHaveBeenCalledWith("open_url", { url: "https://example.test/openssh" });
+  } finally {
+    ua.mockRestore();
+  }
+});
+
 // ---- first run and the default mode ----
 
 /** The first-run picker, or nothing. */
@@ -1928,7 +2028,7 @@ test("signing in asks where you code, and Continue lands on the empty list with 
   expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Continue" }));
   expect(await screen.findByRole("heading", { name: "Create your first sandbox" })).toBeTruthy();
-  expect(tip()?.textContent).toBe("Switch ADE, or use No ADE" + "Got it");
+  expect(tip()?.textContent).toBe("Switch ADE or use No ADE" + "Got it");
 });
 
 test("the picker lists the ADEs here, then the ones to get, then No ADE, like the switcher's menu", async () => {
@@ -2038,18 +2138,21 @@ test("on Windows the picker says this PC", async () => {
   }
 });
 
-test("the tip shows once next to the switcher, and Got it ends it for good", async () => {
+test("the tip shows once under the switcher, and Got it ends it for good", async () => {
   show({}, [{}]);
   await screen.findByText("dev-1");
-  expect(tip()?.textContent).toBe("Switch ADE, or use No ADE" + "Got it");
-  // Beside the switcher in the bar, never under it, where New sandbox is. Its text does not
-  // drag the window.
-  expect(tip()?.parentElement).toBe(switcher().parentElement);
-  expect(tip()?.closest("header")?.getAttribute("data-tauri-drag-region")).toBe("deep");
-  expect(tip()?.getAttribute("data-tauri-drag-region")).toBe("false");
-  expect(tip()?.closest(".list-head")).toBeNull();
+  expect(tip()?.textContent).toBe("Switch ADE or use No ADE" + "Got it");
+  // Right after the bar, out of it, so its text does not drag the window, and before the list
+  // heading, which it floats over.
+  const bar = popover().querySelector("header")!;
+  expect(bar.getAttribute("data-tauri-drag-region")).toBe("deep");
+  expect(bar.nextElementSibling).toBe(tip());
+  expect(tip()?.closest("[data-tauri-drag-region]")).toBeNull();
+  expect(tip()?.nextElementSibling?.className).toBe("list-head");
   await userEvent.click(within(tip()!).getByRole("button", { name: "Got it" }));
   expect(tip()).toBeNull();
+  // The list heading is where it was: right after the bar.
+  expect(bar.nextElementSibling?.className).toBe("list-head");
   expect(localStorage.getItem(tipKey("alex"))).toBe("seen");
   cleanup();
   show({}, [{}]);

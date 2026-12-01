@@ -291,6 +291,7 @@ pre {
 .ade-logo[data-ade="paseo"] { background: #171717; }
 .ade-logo[data-ade="cmux"] { background: transparent; }
 .ade-logo[data-ade="herdr"] { overflow: hidden; background: #d9dad8; }
+.ade-logo[data-ade="amp"] { overflow: hidden; background: #061615; }
 
 .ade-picker:focus-visible {
   outline: 2px solid var(--muted);
@@ -307,6 +308,7 @@ pre {
 .ade-logo[data-ade="t3"] img { width: 14px; }
 .ade-logo[data-ade="cmux"] img { width: 22px; height: 22px; }
 .ade-logo[data-ade="herdr"] img { width: 100%; height: 100%; }
+.ade-logo[data-ade="amp"] img { width: 100%; height: 100%; }
 
 .main-view .list-head {
   position: sticky;
@@ -1589,48 +1591,33 @@ pre.banner-text {
   outline: 2px solid var(--muted);
   outline-offset: 2px;
 }
-/* The switcher and its one-time tip. */
-.ade-switch {
-  position: relative;
-  display: flex;
-}
-/* The tip, drawn like the switcher's menu: left of the switcher, at its height, and no taller
-   than the bar. So it never covers New sandbox, under the switcher. */
+/* The one-time tip under the switcher, drawn like its menu and right-aligned with it. It floats
+   over the list, so nothing moves when it comes or goes. It covers New sandbox until Got it, on
+   purpose. */
 .ade-tip {
   position: absolute;
-  top: 50%;
-  right: calc(100% + 10px);
+  top: 46px;
+  right: 12px;
   z-index: 6;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 5px 6px 5px 10px;
+  gap: 12px;
+  padding: 8px 8px 8px 12px;
   background: var(--menu);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   font-size: 12px;
-  line-height: 15px;
-  white-space: nowrap;
-  transform: translateY(-50%);
-  pointer-events: auto;
-}
-/* Two lines, so the tip fits left of the switcher. */
-.ade-tip > .strong {
-  width: 90px;
-  white-space: normal;
-  text-wrap: balance;
 }
 .ade-tip-arrow {
   position: absolute;
-  top: 50%;
-  right: -6px;
+  top: -6px;
+  right: 30px;
   width: 10px;
   height: 10px;
-  margin-top: -5px;
   background: var(--menu);
   border-top: 1px solid rgba(255, 255, 255, 0.12);
-  border-right: 1px solid rgba(255, 255, 255, 0.12);
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
   transform: rotate(45deg);
 }
 /* The free plan's limits under a sandbox's details. */
@@ -1822,6 +1809,11 @@ ul.group {
   object-fit: cover;
 }
 .card-ade-logo[data-ade="herdr"] img {
+  width: 16px;
+  height: 16px;
+  border-radius: 3.2px;
+}
+.card-ade-logo[data-ade="amp"] img {
   width: 16px;
   height: 16px;
   border-radius: 3.2px;

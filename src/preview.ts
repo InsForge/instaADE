@@ -40,12 +40,13 @@ if (firstRun !== null) {
   }
 }
 
-/** Every ADE a Mac can have. The shared fixture has no Paradev, Paseo or Herdr. */
+/** Every ADE a Mac can have. The shared fixture has no Paradev, Paseo, Herdr or Amp. */
 const ADES = [
   ...fixture.ades,
   { id: "paradev", name: "Paradev", shortName: "Paradev", version: "2.0.11", downloadUrl: "https://github.com/paradevai/paradev/releases/latest", app: null },
   { id: "paseo", name: "Paseo", shortName: "Paseo", version: "0.17.4", downloadUrl: "https://github.com/getpaseo/paseo/releases/latest", app: null },
   { id: "herdr", name: "Herdr", shortName: "Herdr", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse", app: null },
+  { id: "amp", name: "Amp", shortName: "Amp", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse", app: null },
 ] as AdeView[];
 
 /** `?step=paradev-repo` shows Paradev's repo step on dev-workspace (with `?github=signedIn`, its
@@ -95,7 +96,7 @@ let state: AppState = {
       { id: "preview-api", name: "api-server", state: "running", connected: true, ades: ["t3", "cmux"] },
       { id: "preview-mobile", name: "mobile-app", state: "paused", connected: false, ades: ["orca", "paradev"] },
       { id: "preview-design", name: "design-system", state: "running", connected: false, ades: ["cmux", "paseo", "herdr"] },
-      { id: "preview-staging", name: "staging", state: "paused", connected: true, ades: ["t3"] },
+      { id: "preview-staging", name: "staging", state: "paused", connected: true, ades: ["t3", "amp"] },
     ].map((machine) => ({
       ...fixture.sandboxes[2],
       ...machine,
@@ -199,7 +200,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "connect_sandbox": {
       const sandbox = state.sandboxes.find((s) => s.id === args.id);
       const ade = args.ade;
-      if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
+      if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr" && ade !== "amp")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
       // Paradev sets the host up itself, so the app hands the setup over and marks nothing yet.
       if (ade === "paradev") {
         showStep({ sandboxId: sandbox.id, ade, alias: null, address: null, seen: null, kind: null, repo: null });

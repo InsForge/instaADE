@@ -11,7 +11,7 @@ export type ViewState =
   | "deleting";
 
 /** An ADE's id. */
-export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr";
+export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp";
 
 export type ErrorKind =
   | "freeLimit"
@@ -45,7 +45,7 @@ export interface SandboxView {
   name: string;
   state: ViewState;
   size: string;
-  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo and Herdr never set it. */
+  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr and Amp never set it. */
   connected: boolean;
   /** The ADEs set up on the sandbox (its mark), in the order they were added. */
   ades: AdeId[];
@@ -76,8 +76,8 @@ export interface AdeView {
   id: AdeId;
   name: string;
   shortName: string;
-  /** The desktop app's version; null when it is not found on this computer. For Herdr, which
-   * runs on the sandbox, the OpenSSH client's, such as "OpenSSH 10.3p1". */
+  /** The desktop app's version; null when it is not found on this computer. For Herdr and Amp,
+   * which run on the sandbox, the OpenSSH client's, such as "OpenSSH 10.3p1". */
   version: string | null;
   downloadUrl: string;
   /** The ADE's own app that Open uses in place of the terminal (Herdr Desktop), when a copy with
@@ -140,8 +140,9 @@ export interface NextStepView {
   alias: string | null;
   /** What the user adds the host by in the app (Paseo's ssh://<alias>). It holds no token. */
   address: string | null;
-  /** What the ADE's app last said about the host while InstaADE follows the step (Orca). null: not followed. */
-  seen: "notListed" | "listed" | "connected" | null;
+  /** What the ADE's app last said about the host while InstaADE follows the step (Orca). ready: a
+   * project is ready on it, so every step is done. null: not followed. */
+  seen: "notListed" | "listed" | "connected" | "ready" | null;
   /** Paradev's step once its host runs: addRepo once the sandbox's session opened, gitIdentity
    * when the session needs git's name and email. Herdr's installCore when Herdr Desktop has no
    * herdr-core yet. null: the ADE's first step. */

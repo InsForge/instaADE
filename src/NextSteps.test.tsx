@@ -74,7 +74,7 @@ test("next steps: Paradev's names the button on this screen and copies nothing, 
   const details = stepText(paradev, "Install Paradev")!;
   expect([details.steps[2], details.note]).toEqual(["Click Install Paradev here again", "Clipboard empty? Click Install Paradev again."]);
   // No ADE without a next step has words for one.
-  for (const ade of ["t3", "cmux", "herdr"] as const) expect(stepText({ ...paradev, ade })).toBeNull();
+  for (const ade of ["t3", "cmux", "herdr", "amp"] as const) expect(stepText({ ...paradev, ade })).toBeNull();
 });
 
 test("next steps: Herdr's says to install herdr-core in Herdr Desktop, then Open again", async () => {
@@ -292,4 +292,27 @@ test("next steps: a followed step marks where the user is, a plain one marks not
   act(() => emit({ ...state, nextSteps: [orca] }));
   expect(items().some((li) => li.getAttribute("aria-current"))).toBe(false);
   expect(within(block).getByRole("button", { name: "Done" })).toBeTruthy();
+});
+
+test("next steps: a project ready on the host ticks every Orca step and turns the block green until Done", async () => {
+  expect(stepText({ ...orca, seen: "ready" })).toMatchObject({
+    note: "Orca is ready. Open an agent in the project and send a prompt.",
+    copy: null,
+    done: 4,
+  });
+  const state = show([{ ...orca, seen: "connected" }]);
+  const block = await screen.findByRole("region", { name: "Connect instabox-dev-1 in Orca" });
+  // Connected only: the project step is current, and the block is not green.
+  expect(block.className).not.toContain("ok-card");
+  expect(within(block).getAllByRole("listitem")[3].getAttribute("aria-current")).toBe("step");
+  act(() => emit({ ...state, nextSteps: [{ ...orca, seen: "ready" }] }));
+  const items = within(block).getAllByRole("listitem");
+  expect(items.map((li) => li.getAttribute("aria-label"))).toEqual(stepText({ ...orca, seen: "ready" })!.steps.map((s) => `Done: ${s}`));
+  expect(items.some((li) => li.getAttribute("aria-current"))).toBe(false);
+  expect(block.className).toContain("ok-card");
+  expect(within(block).getByText("Orca is ready. Open an agent in the project and send a prompt.")).toBeTruthy();
+  // Nothing left to copy: Done only.
+  expect(within(block).getAllByRole("button").map((b) => b.textContent)).toEqual(["Done"]);
+  await userEvent.click(within(block).getByRole("button", { name: "Done" }));
+  expect(invoke).toHaveBeenCalledWith("dismiss_next_step", { id: "e", ade: "orca" });
 });

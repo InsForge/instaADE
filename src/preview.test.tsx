@@ -63,7 +63,7 @@ test("preview update and connect actions preserve other connected ADEs", async (
   expect(design.getByRole("img", { name: "T3 Code" })).toBeTruthy();
 });
 
-test("preview shows every ADE: all six in the switcher, Orca, Paradev, Paseo and Herdr on sample sandboxes", async () => {
+test("preview shows every ADE: all seven in the switcher, Orca, Paradev, Paseo, Herdr and Amp on sample sandboxes", async () => {
   render(<App />);
   await screen.findByText("mobile-app");
   const mobile = within(screen.getByText("mobile-app").closest("li")!);
@@ -72,9 +72,11 @@ test("preview shows every ADE: all six in the switcher, Orca, Paradev, Paseo and
   const design = within(screen.getByText("design-system").closest("li")!);
   expect(design.getByRole("img", { name: "Paseo" })).toBeTruthy();
   expect(design.getByRole("img", { name: "Herdr" })).toBeTruthy();
+  const staging = within(screen.getByText("staging").closest("li")!);
+  expect(staging.getByRole("img", { name: "Amp" })).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
   const names = screen.getAllByRole("menuitemradio").map((item) => item.querySelector(".strong")?.textContent);
-  expect(names).toEqual(["No ADE", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr"]);
+  expect(names).toEqual(["No ADE", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr", "Amp"]);
 });
 
 test("preview: Connect in Orca mode marks the sandbox, and its row says how to connect it until Done", async () => {
