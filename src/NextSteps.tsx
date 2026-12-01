@@ -66,7 +66,9 @@ const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string) => StepT
   }),
   paseo: ({ alias, address }) => ({
     title: `Add ${alias} in Paseo`,
-    steps: ["Open Settings → Switch host → Add host → Remote SSH", `Enter ${address} and click Connect`],
+    // Paseo 0.17.6 and later have Hosts in Settings. Older ones add a host from the host
+    // picker, titled Switch host.
+    steps: ["Open Settings → Hosts (Switch host in older Paseo) → Add host → Remote SSH", `Enter ${address} and click Connect`],
     note: null,
     copy: address ? { label: "Copy address", text: address } : null,
     done: null,

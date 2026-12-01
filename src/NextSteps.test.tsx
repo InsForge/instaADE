@@ -58,7 +58,7 @@ test("next steps: Orca's names the host, Sync and how to get a removed host back
 test("next steps: Paseo's says where to add the host, by the address it copies", () => {
   expect(stepText(paseo)).toEqual({
     title: "Add instabox-dev-1 in Paseo",
-    steps: ["Open Settings → Switch host → Add host → Remote SSH", "Enter ssh://instabox-dev-1 and click Connect"],
+    steps: ["Open Settings → Hosts (Switch host in older Paseo) → Add host → Remote SSH", "Enter ssh://instabox-dev-1 and click Connect"],
     note: null,
     copy: { label: "Copy address", text: "ssh://instabox-dev-1" },
     done: null,

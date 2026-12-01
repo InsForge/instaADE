@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Signs one InstaADE Preview build. It checks that a zipped app from Preview build is
 # InstaADE Preview for one architecture, signs it with the Developer ID certificate,
-# notarizes and staples it, and wraps it in a signed .dmg. It never runs the app.
+# notarizes and staples it, and wraps it in a signed .dmg, which it notarizes and staples
+# too. It never runs the app.
 #
 # Usage: sign-preview.sh <preview.zip> <arm64|x86_64> <out.dmg>
 # Environment: APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
@@ -68,17 +69,23 @@ codesign --verify --strict "$app"
 
 umask 077
 printf '%s' "$APPLE_API_PRIVATE_KEY" > "$work/notary.p8"
-ditto -c -k --keepParent "$app" "$work/notarize.zip"
-xcrun notarytool submit "$work/notarize.zip" --key "$work/notary.p8" --key-id "$APPLE_API_KEY" \
-  --issuer "$APPLE_API_ISSUER" --wait --output-format json > "$work/notary.json"
-status=$(plutil -extract status raw -o - "$work/notary.json")
-if [ "$status" != "Accepted" ]; then
-  id=$(plutil -extract id raw -o - "$work/notary.json" 2>/dev/null || true)
-  if [ -n "$id" ]; then
-    xcrun notarytool log "$id" --key "$work/notary.p8" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" >&2 || true
+key=(--key "$work/notary.p8" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+# Notarizes one file and waits. Unless Apple accepts it, prints Apple's log and fails.
+notarize() {
+  local status id
+  # The status in the result is the verdict, not the exit code.
+  xcrun notarytool submit "$1" "${key[@]}" --wait --output-format json > "$work/notary.json" || true
+  status=$(plutil -extract status raw -o - "$work/notary.json" 2>/dev/null || echo "no result")
+  if [ "$status" != "Accepted" ]; then
+    id=$(plutil -extract id raw -o - "$work/notary.json" 2>/dev/null || true)
+    if [ -n "$id" ]; then
+      xcrun notarytool log "$id" "${key[@]}" >&2 || true
+    fi
+    fail "notarization of $(basename "$1") finished as $status (id: ${id:-none})"
   fi
-  fail "notarization finished as $status"
-fi
+}
+ditto -c -k --keepParent "$app" "$work/notarize.zip"
+notarize "$work/notarize.zip"
 xcrun stapler staple "$app"
 
 mkdir "$work/dmg"
@@ -87,8 +94,20 @@ ln -s /Applications "$work/dmg/Applications"
 mkdir -p "$(dirname "$out")"
 hdiutil create -volname "$NAME" -srcfolder "$work/dmg" -ov -format UDZO "$out" >/dev/null
 codesign --force --timestamp --keychain "$kc" --sign "$APPLE_SIGNING_IDENTITY" "$out"
+# macOS checks a downloaded .dmg itself before it opens it, and reports one without its own
+# ticket as damaged. So the .dmg gets its own ticket too.
+notarize "$out"
+xcrun stapler staple "$out"
 
-# The same check as a release: a Developer ID signature and a stapled ticket.
+# The same check as a release: the .dmg notarized with its ticket, and the app inside it with
+# a Developer ID signature and a stapled ticket.
+assessment=$(spctl -a -t open --context context:primary-signature -vv "$out" 2>&1) || {
+  echo "$assessment" >&2
+  fail "Gatekeeper rejects the .dmg"
+}
+echo "$assessment"
+grep -qx "source=Notarized Developer ID" <<<"$assessment" || fail "the .dmg is not a notarized Developer ID .dmg"
+xcrun stapler validate "$out"
 mnt="$work/mnt"
 mkdir "$mnt"
 hdiutil attach "$out" -nobrowse -readonly -mountpoint "$mnt" >/dev/null

@@ -2672,7 +2672,20 @@ impl Core {
             .ok_or_else(unknown_ade)
     }
 
+    /// Creates a sandbox, and with an ADE sets it up and opens it, as Install does
+    /// (`finish_connect`). With an ADE its error, when it is about the ADE (such as T3's proxy
+    /// pairing), goes when the user switches the ADE (`ade_switched`).
     pub async fn create_sandbox(self: &Arc<Self>, a: CreateArgs) -> Res<()> {
+        let account = self.account();
+        let ade = a.ade;
+        let r = self.create_sandbox_now(a).await;
+        if ade.is_some() {
+            self.note_ade_error(account, &r);
+        }
+        r
+    }
+
+    async fn create_sandbox_now(self: &Arc<Self>, a: CreateArgs) -> Res<()> {
         let (client, account, org_id) = match self.signed_in_with(|i| i.state.org_id.clone()) {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
@@ -2785,9 +2798,9 @@ impl Core {
         r
     }
 
-    /// After an action of one ADE (Install, Reconnect, Open, Terminal, Pair again, Reinstall,
-    /// the session) of `account`: keeps its error when it is about the ADE (`about_ade`), so
-    /// that a switch of the ADE clears it (`ade_switched`).
+    /// After an action of one ADE (a new sandbox, Install, Reconnect, Open, Terminal, Pair
+    /// again, Reinstall, the session) of `account`: keeps its error when it is about the ADE
+    /// (`about_ade`), so that a switch of the ADE clears it (`ade_switched`).
     fn note_ade_error<T>(&self, account: u64, r: &Res<T>) {
         if let Err(e) = r
             && about_ade(e)
@@ -8469,6 +8482,83 @@ mod tests {
         );
     }
 
+    /// What the keychain answers once the user clicks Deny on its prompt.
+    const KEYCHAIN_DENIED: &str = "Platform secure storage failure: User canceled the operation.";
+
+    /// The T3 proxy's keychain entry, when the user denies InstaADE access to it.
+    struct DeniedTokenStore;
+
+    impl t3proxy::hub::TokenStore for DeniedTokenStore {
+        fn load(&self, _: &str) -> Result<Option<String>, String> {
+            Err(KEYCHAIN_DENIED.into())
+        }
+        fn save(&self, _: &str, _: &str) -> Result<(), String> {
+            Err(KEYCHAIN_DENIED.into())
+        }
+        fn remove(&self, _: &str) -> Result<(), String> {
+            Err(KEYCHAIN_DENIED.into())
+        }
+    }
+
+    /// The user denies the keychain when the T3 proxy pairs, then picks another ADE: the error
+    /// is T3's own (its proxy's pairing), so it goes. A new sandbox in T3 mode, Install, Open
+    /// and Pair again all pair through the proxy.
+    #[tokio::test]
+    async fn switching_the_ade_clears_a_t3_proxy_pairing_the_keychain_refused() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (core, opened, _, server) = t3_switch_core(false, None).await;
+        // The create's free-plan check reads the org the refresh picked.
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"orgs": [{"id": "org-me", "name": "alex", "tier": "pro"}]}
+            )))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = t3proxy::Hub::new(
+            dir.path().to_path_buf(),
+            Arc::new(t3proxy::hub::Instabox::new(Arc::new(|| None::<Client>))),
+            Arc::new(DeniedTokenStore),
+            t3proxy::runtime::Tuning::default(),
+            false,
+        );
+        core.set_t3_proxy(hub, t3proxy::Gate::parse(None));
+        let refused = format!("The T3 proxy could not pair: {KEYCHAIN_DENIED}");
+        let error = || core.state().error.map(|e| e.message);
+
+        let e = core
+            .create_sandbox(CreateArgs {
+                name: "dev 1".into(),
+                snapshot_id: None,
+                vcpus: 2,
+                mem_mib: 4096,
+                auto_suspend_after_seconds: Some(1800),
+                ade: Some(Ade::T3),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, refused);
+        assert_eq!(error().as_deref(), Some(refused.as_str()));
+        assert_eq!(core.state().progress, None, "the setup itself worked");
+        core.ade_switched();
+        assert_eq!(error(), None, "the new sandbox's pairing is T3's");
+
+        for action in ["install", "open", "pair again"] {
+            let r = match action {
+                "install" => core.connect_sandbox("m1", Some(Ade::T3)).await,
+                "open" => core.open_in_ade("m1", Some(Ade::T3)).await,
+                _ => core.pair_again("m1", None).await,
+            };
+            assert_eq!(r.unwrap_err().message, refused, "{action}");
+            assert_eq!(error().as_deref(), Some(refused.as_str()), "{action}");
+            core.ade_switched();
+            assert_eq!(error(), None, "{action}");
+        }
+        assert!(take(&opened).is_empty(), "nothing opens");
+    }
+
     fn take(list: &Mutex<Vec<String>>) -> Vec<String> {
         std::mem::take(&mut *list.lock().unwrap())
     }
@@ -11614,6 +11704,10 @@ mod tests {
         assert_eq!(requests(&server).await, before);
         assert_eq!(d.core.state().progress, None);
         assert!(d.opened.lock().unwrap().is_empty());
+        // The error is about Herdr's app: a switch of the ADE drops it.
+        assert_eq!(d.core.state().error, Some(e));
+        d.core.ade_switched();
+        assert_eq!(d.core.state().error, None);
     }
 
     #[tokio::test]

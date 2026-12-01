@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, GitHubRepo, GithubView, NextStepView, ProgressView, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, ProgressView, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -46,6 +46,18 @@ if (query?.get("step") === "paradev-repo") {
     localStorage.setItem(modeKey(login), "paradev");
   } catch {
     // Storage is off: pick Paradev in the switcher to see the step.
+  }
+}
+
+/** `?error=t3-pair` shows, in T3 Code, the error a new sandbox leaves when the user denies the
+ * keychain to the T3 proxy. As in the app, a switch of the ADE drops it. */
+const T3_PAIR_DENIED: ErrorView = { kind: "other", message: "The T3 proxy could not pair: Platform secure storage failure: User canceled the operation." };
+const adeError = query?.get("error") === "t3-pair" ? T3_PAIR_DENIED : null;
+if (adeError) {
+  try {
+    localStorage.setItem(modeKey(login), "t3");
+  } catch {
+    // Storage is off: pick T3 Code in the switcher.
   }
 }
 
@@ -107,7 +119,7 @@ let state: AppState = {
   nextSteps: seededSteps(),
   // Filled by the fake GitHub check when a sandbox's details open, or by `?github=`.
   github: seededGithub(),
-  error: null,
+  error: adeError,
   // Like a dev build: Settings shows the version and says updates are only for released builds.
   update: { current: fixture.update.current, enabled: false, step: "idle", version: null, percent: null, error: null },
   startAtLogin: false,
@@ -327,8 +339,11 @@ export async function invokePreview(command: string, args: Record<string, unknow
     }
     case "set_start_at_login": state = { ...state, startAtLogin: Boolean(args.on) }; break;
     case "dismiss_progress": state = { ...state, progress: null }; break;
-    // The preview's errors live only in the screen that showed them, which a switch clears.
-    case "ade_switched": return undefined;
+    // The preview's other errors live only in the screen that showed them, which a switch
+    // clears. As in the app, the seeded ADE error goes while the error line still shows it.
+    case "ade_switched":
+      if (adeError && state.error?.message === adeError.message) state = { ...state, error: null };
+      break;
     case "dismiss_old_app": state = { ...state, oldApp: null }; break;
     // Nothing is copied: there is no T3 proxy here.
     case "copy_t3_switch_url": return undefined;

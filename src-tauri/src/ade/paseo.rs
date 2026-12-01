@@ -5,7 +5,7 @@
 //! on the sandbox and runs its daemon as a service on 127.0.0.1:6767. On this computer it
 //! writes the sandbox as a host in the SSH config (`ssh_config`, as for Orca), copies
 //! `ssh://<alias>` and starts Paseo. Paseo has no link that adds a host, so the user adds it
-//! once, under Settings, Switch host, Add host, Remote SSH.
+//! once, under Settings, Hosts (Switch host before Paseo 0.17.6), Add host, Remote SSH.
 //! On this computer: find the real Paseo app and read its version. On macOS that is its bundle
 //! identifier, its signature and its `Info.plist`; on Windows the installed `Paseo.exe` and the
 //! version in its file header, read as for Orca.
