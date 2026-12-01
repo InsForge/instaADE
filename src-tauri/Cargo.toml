@@ -48,8 +48,8 @@ base64 = "0.22"
 windows-registry = "0.6"
 
 # Start at login through SMAppService on macOS 13 and later, and the old app: asking it to
-# quit (NSRunningApplication) and moving it to the Trash (NSFileManager, libc). Tauri and the
-# autostart plugin already depend on these.
+# quit (NSRunningApplication) and moving it to the Trash (NSFileManager, libc). Also whether
+# cmux runs (NSRunningApplication). Tauri and the autostart plugin already depend on these.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication"] }

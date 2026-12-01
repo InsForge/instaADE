@@ -3,7 +3,7 @@
 //! sandbox, pinned to the app's version. So nothing is installed on the sandbox and no
 //! versions must match; the sandbox only needs `PREP_SCRIPT` once, before the first link.
 //! On this computer: find the real cmux app (its identifier and its signature, not only its
-//! name) and read its version from its bundle.
+//! name), read its version from its bundle, and tell whether it runs.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -96,6 +96,24 @@ fn plist_string(app: &Path, key: &str) -> Result<String> {
         .to_string())
 }
 
+/// True when an app with cmux's identifier (`BUNDLE_ID`) runs now, from any folder: macOS can
+/// run a newly downloaded copy from elsewhere at its first start. False on every other platform.
+pub fn running() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSRunningApplication;
+        use objc2_foundation::NSString;
+        !NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+            BUNDLE_ID,
+        ))
+        .is_empty()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// The version in the bundle's `Info.plist`, such as `0.64.25`.
 pub fn version(app: &Path) -> Result<String> {
     let v = plist_string(app, VERSION_KEY)?;
@@ -137,6 +155,7 @@ pub const PREP_SCRIPT: &str = "mkdir -p ~/.local/state && chmod go-w ~/.local ~/
 pub const LINK: Link = Link {
     prep: PREP_SCRIPT,
     link: ssh_link,
+    running,
 };
 
 /// The longest title cmux takes from a link.

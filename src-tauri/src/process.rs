@@ -76,6 +76,49 @@ pub fn run_stoppable(
     run(cmd, None, timeout, Some(stop))
 }
 
+/// How long `open_in_app` waits for `open`, which returns once LaunchServices took the request.
+#[cfg(target_os = "macos")]
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// macOS: opens `url` in the app at `app` only, with `open -a <app> -- <url>`, the command the
+/// opener plugin runs. The plugin drops what `open` prints and names the whole command in its
+/// error. Here a failure says why, as `open` printed it, and never holds `url`, which can hold a
+/// secret such as cmux's SSH token.
+#[cfg(target_os = "macos")]
+pub fn open_in_app(url: &str, app: &std::path::Path) -> Result<(), String> {
+    let mut cmd = command("/usr/bin/open");
+    cmd.arg("-a").arg(app).arg("--").arg(url);
+    match run_bounded(cmd, OPEN_TIMEOUT) {
+        Ok((Some(0), _, _)) => Ok(()),
+        Ok((code, _, err)) => Err(open_failure(code, &err, url)),
+        Err(RunError::TimedOut) => Err(format!(
+            "open did not finish within {} seconds",
+            OPEN_TIMEOUT.as_secs()
+        )),
+        Err(RunError::Spawn(e)) => Err(format!("could not run open: {e}")),
+    }
+}
+
+/// Why `open` failed: its exit code and the last line it printed, with `url` as "the link", in
+/// at most 200 characters.
+#[cfg(any(target_os = "macos", test))]
+fn open_failure(code: Option<i32>, stderr: &[u8], url: &str) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let why = text
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("it printed nothing");
+    let code = code.map_or_else(|| "a signal".to_string(), |c| c.to_string());
+    let text = format!("open exited with {code}: {}", why.replace(url, "the link"));
+    if text.chars().count() <= 200 {
+        return text;
+    }
+    let mut out: String = text.chars().take(199).collect();
+    out.push('…');
+    out
+}
+
 fn run(
     mut cmd: Command,
     input: Option<&[u8]>,
@@ -191,6 +234,45 @@ mod tests {
             run_bounded(Command::new("/nonexistent/x"), Duration::from_secs(1)),
             Err(RunError::Spawn(_))
         ));
+    }
+
+    const SECRET_LINK: &str =
+        "cmux://ssh?host=h.example.test&user=ibssh_secret&host-key-policy=accept-new";
+
+    #[test]
+    fn a_failed_open_says_why_without_the_link() {
+        let err = format!(
+            "\nLSOpenURLsWithRole() failed with error -10810 for the URL {SECRET_LINK}.\n\n"
+        );
+        let why = open_failure(Some(1), err.as_bytes(), SECRET_LINK);
+        assert_eq!(
+            why,
+            "open exited with 1: LSOpenURLsWithRole() failed with error -10810 for the URL the link."
+        );
+        assert_eq!(
+            open_failure(None, b"", SECRET_LINK),
+            "open exited with a signal: it printed nothing"
+        );
+        // At most 200 characters, the ellipsis included.
+        let long = open_failure(Some(1), "x".repeat(400).as_bytes(), SECRET_LINK);
+        assert_eq!(long.chars().count(), 200);
+        assert!(long.ends_with('…'));
+        // "open exited with 1: " is 20 characters: 180 more make exactly 200, kept whole.
+        let full = open_failure(Some(1), "x".repeat(180).as_bytes(), SECRET_LINK);
+        assert_eq!(full.chars().count(), 200);
+        assert!(!full.ends_with('…'));
+    }
+
+    /// The real `open`, with an app that is not there: it fails at once, and opens nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_in_app_names_the_reason_and_never_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Missing.app");
+        let why = open_in_app(SECRET_LINK, &app).unwrap_err();
+        assert!(why.starts_with("open exited with 1: "), "{why}");
+        assert!(!why.contains("ibssh_secret"), "{why}");
+        assert!(!why.contains("cmux://"), "{why}");
     }
 
     #[test]

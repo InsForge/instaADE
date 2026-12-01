@@ -81,10 +81,15 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
             // With an app, the opener runs `open -a <app> -- <url>` on macOS: only that app
-            // gets the URL, whatever else handles its scheme.
+            // gets the URL, whatever else handles its scheme. It runs it itself
+            // (`process::open_in_app`), so a failure says why and never holds the URL.
             let opener: Opener = {
                 let h = handle.clone();
                 Arc::new(move |url: &str, app: Option<&std::path::Path>| {
+                    #[cfg(target_os = "macos")]
+                    if let Some(app) = app {
+                        return process::open_in_app(url, app);
+                    }
                     h.opener()
                         .open_url(url, app.map(|p| p.to_string_lossy().into_owned()))
                         .map_err(|e| e.to_string())
