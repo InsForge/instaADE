@@ -4,7 +4,7 @@
 //! Upstream, the proxy uses a DPoP session of its own (`dpop`): a P-256 key per sandbox, a
 //! pairing credential from `t3 auth pairing create` run through the instabox exec API, and the
 //! one-hour token T3 trades it for. Key and token are kept together in the keychain
-//! (`t3-proxy-tokens`). A T3 without DPoP (older than 0.1.11) gets the earlier bearer session
+//! (`t3-proxy-token-<id>`). A T3 without DPoP (older than 0.1.11) gets the earlier bearer session
 //! (`t3 auth session issue`) only with `INSTAADE_T3_PROXY=any`.
 
 use super::dpop::{self, Credential, DpopKey};
@@ -99,36 +99,48 @@ pub trait TokenStore: Send + Sync {
     fn remove(&self, id: &str) -> Result<(), String>;
 }
 
-/// The OS keychain, next to the app's other secrets: one entry, account `t3-proxy-tokens`,
-/// holding a JSON map from sandbox id to token.
+/// The OS keychain, next to the app's other secrets: one entry per sandbox, account
+/// `t3-proxy-token-<id>`. One entry for all of them would pass Windows Credential Manager's
+/// limit of 2560 UTF-16 characters with the second sandbox. Earlier versions kept that one
+/// entry, account `t3-proxy-tokens`, a JSON map from sandbox id to token: a token still in it
+/// is read from there and moves out when saved again or removed.
 pub struct KeyringTokenStore;
 
-const KEYCHAIN_ACCOUNT: &str = "t3-proxy-tokens";
-/// Serializes read-change-write of the one entry.
+const LEGACY_ACCOUNT: &str = "t3-proxy-tokens";
+/// Serializes read-change-write of the legacy entry.
 static KEYCHAIN_LOCK: Mutex<()> = Mutex::new(());
 
+fn token_account(id: &str) -> String {
+    format!("t3-proxy-token-{id}")
+}
+
 impl KeyringTokenStore {
-    fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new(crate::keychain_service(), KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())
+    fn entry(account: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(crate::keychain_service(), account).map_err(|e| e.to_string())
     }
 
-    fn read() -> Result<HashMap<String, String>, String> {
-        match Self::entry()?.get_password() {
+    fn legacy() -> Result<HashMap<String, String>, String> {
+        match Self::entry(LEGACY_ACCOUNT)?.get_password() {
             Ok(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
             Err(keyring::Error::NoEntry) => Ok(HashMap::new()),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    fn write(all: &HashMap<String, String>) -> Result<(), String> {
+    /// Takes `id` out of the legacy entry, deleting the entry once it is empty.
+    fn drop_legacy(id: &str) -> Result<(), String> {
+        let mut all = Self::legacy()?;
+        if all.remove(id).is_none() {
+            return Ok(());
+        }
         if all.is_empty() {
-            return match Self::entry()?.delete_credential() {
+            return match Self::entry(LEGACY_ACCOUNT)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(e) => Err(e.to_string()),
             };
         }
-        let json = serde_json::to_string(all).map_err(|e| e.to_string())?;
-        Self::entry()?
+        let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+        Self::entry(LEGACY_ACCOUNT)?
             .set_password(&json)
             .map_err(|e| e.to_string())
     }
@@ -137,23 +149,28 @@ impl KeyringTokenStore {
 impl TokenStore for KeyringTokenStore {
     fn load(&self, id: &str) -> Result<Option<String>, String> {
         let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(Self::read()?.remove(id))
+        match Self::entry(&token_account(id))?.get_password() {
+            Ok(t) => Ok(Some(t)),
+            Err(keyring::Error::NoEntry) => Ok(Self::legacy()?.remove(id)),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn save(&self, id: &str, token: &str) -> Result<(), String> {
         let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = Self::read()?;
-        all.insert(id.to_string(), token.to_string());
-        Self::write(&all)
+        Self::entry(&token_account(id))?
+            .set_password(token)
+            .map_err(|e| e.to_string())?;
+        Self::drop_legacy(id)
     }
 
     fn remove(&self, id: &str) -> Result<(), String> {
         let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = Self::read()?;
-        if all.remove(id).is_some() {
-            Self::write(&all)?;
+        match Self::entry(&token_account(id))?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(e.to_string()),
         }
-        Ok(())
+        Self::drop_legacy(id)
     }
 }
 
