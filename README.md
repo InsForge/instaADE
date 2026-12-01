@@ -37,9 +37,9 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
    - Had Instabox, its old name? InstaADE replaces it and keeps your sign-in and data.
 3. Click the InstaADE icon in the menu bar or the system tray (on Windows, maybe under the **^** arrow). Can't find it? See [Troubleshooting](#troubleshooting).
 4. Sign in with GitHub or Google.
-5. Pick your ADE in the menu at the top. **InstaBox** shows sandboxes only.
+5. Pick where you code: your ADE, or **No ADE** for sandboxes only. Change it anytime in the menu at the top.
 6. Click **New sandbox**, pick a size, then click **Create sandbox**.
-7. Confirm the sandbox in your ADE if it asks. Orca, Paradev and Paseo need one more step the first time, below. InstaADE shows it on the sandbox until you click **Done**; Paradev's goes by itself once its host runs.
+7. Confirm the sandbox in your ADE if it asks. Orca and Paseo need one more step the first time, below, and so does Paradev when its CLI is not signed in. InstaADE shows it on the sandbox until you click **Done**. Paradev's goes by itself once its host runs.
 
 ## Features
 
@@ -65,8 +65,9 @@ Every **Open in** wakes the sandbox first.
   - Adds the sandbox as an SSH host and starts Orca.
   - First time: in Orca, open **Settings** → **SSH Hosts**, connect the host InstaADE names, and open `/data/home`. Not listed? Click **Sync ~/.ssh/config** (**Import** in older Orca). Removed it in Orca before? **…** → **Restore removed hosts**. On macOS, InstaADE ticks the steps as Orca reports them.
 - **[Paradev](docs/ades.md#paradev-macos)** · macOS, not the Canary build
-  - **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings.
-  - First time: click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
+  - **Install Paradev** has Paradev's CLI set the sandbox up as a host, then opens a session on it in Paradev. This needs the CLI signed in once: run `paradev auth login` in a Paradev terminal.
+  - Then **Choose a repo** on the sandbox: InstaADE clones the repo you pick on the sandbox and opens it in Paradev.
+  - Without that, **Install Paradev** copies the sandbox's SSH address and opens Paradev's host settings. Click **Set up a host over SSH**, paste the address, then click **Install Paradev** in InstaADE again.
 - **[Paseo](docs/ades.md#paseo)** · macOS, Windows
   - Installs the Paseo daemon on the sandbox, adds it as an SSH host and starts Paseo. On macOS it copies the address; on Windows, click **Copy** on the sandbox's next step in InstaADE.
   - First time: finish or skip Paseo's setup, then open **Settings** → **Switch host** → **Add host** → **Remote SSH** and paste the address.
@@ -117,6 +118,7 @@ bun install
 
 - For browser-only UI development, run `bun run dev` and open `http://localhost:1420`. It shows labeled sample data; refresh to reset. Use the menu bar app for real sandbox and desktop actions.
 - The default layout removes the hero and uses its colors as the app background, fading to black over the top 200px. Open `http://localhost:1420/?layout=hero` to compare the original hero layout.
+- `?firstRun=picker` shows the first-run picker, `?firstRun=empty` and `?firstRun=empty-no-ade` an empty list with the tip, and `?firstRun=tip` the sample list with the tip. They show again at each refresh.
 - The browser preview never calls the app or the instabox API. Actions that need them, such as Open or Install, show an error there.
 - Set `INSTABOX_API_URL` to point the app at another API.
 - Set `INSTABOX_API_KEY` to sign in with an API key instead of the browser.

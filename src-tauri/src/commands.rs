@@ -15,6 +15,7 @@ use crate::app::{AppState, Core, CreateArgs, StepsShown, parse_mcp_client, parse
 use crate::errors::ErrorView;
 use crate::login;
 use crate::old_app;
+use crate::repos::RepoView;
 use crate::updater::Updater;
 
 type Shared<'a> = State<'a, Arc<Core>>;
@@ -218,6 +219,25 @@ pub fn github_done(core: Shared<'_>, id: String) {
 #[tauri::command]
 pub async fn github_later(core: Shared<'_>, id: String) -> Res<()> {
     core.inner().clone().github_later(&id).await
+}
+
+/// The user's GitHub repos on the sandbox, for the repo picker: wakes it and asks gh there once.
+#[tauri::command]
+pub async fn github_repos(core: Shared<'_>, id: String) -> Res<Vec<RepoView>> {
+    core.inner().clone().github_repos(&id).await
+}
+
+/// Clones the GitHub repo on the sandbox with Paradev's CLI, or finds it there, and opens it in
+/// Paradev. Resolves when it is done or cancelled: the sandbox's repo step shows how it went.
+#[tauri::command]
+pub async fn open_repo(core: Shared<'_>, id: String, repo: String) -> Res<()> {
+    core.inner().clone().open_repo(&id, &repo).await
+}
+
+/// Cancel on the clone of a repo on the sandbox: kills Paradev's CLI.
+#[tauri::command]
+pub fn cancel_repo(core: Shared<'_>, id: String) {
+    core.cancel_repo(&id);
 }
 
 #[tauri::command]

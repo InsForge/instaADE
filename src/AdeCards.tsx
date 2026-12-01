@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { refreshAdes } from "./api";
-import { AdeBadge, adeName, inTerminal, localAde } from "./ades";
+import { adeName, inTerminal, localAde } from "./ades";
 import { openExternal, thisComputer } from "./common";
 import type { Run } from "./common";
 import { Alert } from "./icons";
@@ -55,37 +55,5 @@ export function AdeMissing({ state, ade, run }: { state: AppState; ade: AdeId; r
         )}
       </div>
     </div>
-  );
-}
-
-/** "A, B and C" */
-const listOf = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
-
-/** First run in plain Instabox: offers an ADE, never forces one. */
-export function ConnectAdeCard({ state, onConnect, onNotNow }: { state: AppState; onConnect: () => void; onNotNow: () => void }) {
-  const found = state.ades.filter((a) => a.version !== null).map((a) => a.name);
-  const here = found.length > 0 ? `${listOf(found)} ${found.length === 1 ? "is" : "are"} on ${thisComputer()}. ` : "";
-  return (
-    <section className="ade-card" aria-label="Connect an ADE">
-      <div className="ade-card-badges" aria-hidden="true">
-        {state.ades.map((a) => (
-          <AdeBadge key={a.id} id={a.id} />
-        ))}
-      </div>
-      <div className="ade-card-text">
-        <span className="strong">Open sandboxes in your ADE</span>
-        <span className="small muted">
-          {here}Pick one to open your sandboxes in it from each sandbox's … menu or its details. Change it or go back to InstaBox from the menu at the top.
-        </span>
-      </div>
-      <div className="ade-card-buttons">
-        <button className="btn" aria-haspopup="menu" onClick={onConnect}>
-          Connect an ADE
-        </button>
-        <button className="btn text muted" onClick={onNotNow}>
-          Not now
-        </button>
-      </div>
-    </section>
   );
 }

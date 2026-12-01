@@ -56,6 +56,8 @@ pub struct Connected {
     pub version: Option<String>,
     /// The sandbox kept its older version because the ADE was busy: offer the update later.
     pub update_pending: bool,
+    /// For a host ADE whose host runs: the app's id of the host. None otherwise.
+    pub host_id: Option<String>,
 }
 
 const STDERR_LINES: usize = 20;
@@ -276,6 +278,7 @@ async fn install_and_pair(
             _ => desktop_version.to_string(),
         }),
         update_pending,
+        host_id: None,
     })
 }
 
@@ -313,6 +316,7 @@ async fn prepare(
         link: None,
         version: None,
         update_pending: false,
+        host_id: None,
     })
 }
 
@@ -353,12 +357,13 @@ async fn install(
         link: None,
         version: None,
         update_pending: false,
+        host_id: None,
     })
 }
 
 /// Checks a host ADE on the running sandbox, with one exec. When its host runs, the sandbox
-/// gets the ADE in its mark and the link that opens it. Else nothing changes, and the user sets
-/// the host up in the app (`link` is None). InstaADE installs nothing for it either way.
+/// gets the ADE in its mark and the link that opens it. Else nothing changes, and the app's CLI
+/// or the user sets the host up (`link` is None). InstaADE installs only the idle probe.
 async fn check_host(
     client: &Client,
     ade: Ade,
@@ -367,21 +372,30 @@ async fn check_host(
     progress: &impl Fn(Step),
 ) -> Result<Connected, SandboxError> {
     let state = host_state(client, ade, h, id).await?;
-    let link = if state.running {
-        let link = link_of(ade, h, &state)?;
+    let host = if state.running {
+        let host = running_host(ade, h, &state)?;
         // Only a host that runs counts: the mark says the setup is done.
         mark_connected(client, ade, id).await?;
-        Some(link)
+        Some(host)
     } else {
         None
     };
     progress(Step::Done);
     Ok(Connected {
         machine_id: id.to_string(),
-        link,
+        link: host.as_ref().map(|h| h.link.clone()),
         version: None,
         update_pending: false,
+        host_id: host.map(|h| h.host_id),
     })
+}
+
+/// A host ADE's host that runs on the sandbox: the link that opens the sandbox in the app, and
+/// the app's id of the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningHost {
+    pub link: String,
+    pub host_id: String,
 }
 
 /// Runs a host ADE's script on the running sandbox and reads what it found.
@@ -406,8 +420,8 @@ async fn host_state(
     Ok((h.state)(&r.stdout))
 }
 
-/// The host ADE's link for the sandbox, from its machine id.
-fn link_of(ade: Ade, h: Host, state: &HostState) -> Result<String, SandboxError> {
+/// The host ADE's link for the sandbox and the app's id of the host, from its machine id.
+fn running_host(ade: Ade, h: Host, state: &HostState) -> Result<RunningHost, SandboxError> {
     let id = state
         .machine_id
         .as_deref()
@@ -415,20 +429,49 @@ fn link_of(ade: Ade, h: Host, state: &HostState) -> Result<String, SandboxError>
             ade,
             stderr_tail: "The sandbox has no valid /etc/machine-id".to_string(),
         })?;
-    Ok((h.link)(id))
+    Ok(RunningHost {
+        link: (h.link)(id),
+        host_id: (h.host_id)(id),
+    })
 }
 
-/// The link that opens running sandbox `id`, which has its host set up, in a host ADE: one
-/// exec reads its machine id. Nothing changes on the sandbox or in its mark.
-pub async fn host_link(client: &Client, ade: Ade, id: &str) -> Result<String, SandboxError> {
+fn not_a_host(ade: Ade) -> SandboxError {
+    SandboxError::Setup {
+        ade,
+        stderr_tail: format!("{} does not run sandboxes as hosts", ade.name()),
+    }
+}
+
+/// After a host ADE's CLI added running sandbox `id` as a host (`Host::add`): checks the host
+/// as `check_host` does, with one exec that also installs the idle probe once it runs. Only
+/// when it runs does the sandbox get the ADE in its mark. None: the host does not run, and
+/// nothing is marked.
+pub async fn mark_added_host(
+    client: &Client,
+    ade: Ade,
+    id: &str,
+) -> Result<Option<RunningHost>, SandboxError> {
     let Open::Host(h) = ade.open() else {
-        return Err(SandboxError::Setup {
-            ade,
-            stderr_tail: format!("{} does not run sandboxes as hosts", ade.name()),
-        });
+        return Err(not_a_host(ade));
     };
     let state = host_state(client, ade, h, id).await?;
-    link_of(ade, h, &state)
+    if !state.running {
+        return Ok(None);
+    }
+    let host = running_host(ade, h, &state)?;
+    mark_connected(client, ade, id).await?;
+    Ok(Some(host))
+}
+
+/// The link that opens running sandbox `id`, which has its host set up, in a host ADE, and the
+/// app's id of the host: one exec reads its machine id. Nothing changes on the sandbox or in
+/// its mark.
+pub async fn host_link(client: &Client, ade: Ade, id: &str) -> Result<RunningHost, SandboxError> {
+    let Open::Host(h) = ade.open() else {
+        return Err(not_a_host(ade));
+    };
+    let state = host_state(client, ade, h, id).await?;
+    running_host(ade, h, &state)
 }
 
 /// True when the sandbox reports a version newer than the desktop's. Unreadable means no.
@@ -1628,6 +1671,7 @@ mod tests {
                 link: None,
                 version: None,
                 update_pending: false,
+                host_id: None,
             }
         );
         assert_eq!(
@@ -1726,6 +1770,7 @@ mod tests {
                 link: None,
                 version: None,
                 update_pending: false,
+                host_id: None,
             }
         );
         assert_eq!(
@@ -1845,6 +1890,7 @@ mod tests {
                 link: None,
                 version: None,
                 update_pending: false,
+                host_id: None,
             }
         );
         assert_eq!(
@@ -1964,6 +2010,7 @@ mod tests {
                 link: Some("superset://new-workspace?host=977b9d5310b351a8e85d4a4b333d5481".into()),
                 version: None,
                 update_pending: false,
+                host_id: Some("977b9d5310b351a8e85d4a4b333d5481".into()),
             }
         );
         assert_eq!(*steps.lock().unwrap(), vec![Step::Done]);
@@ -2052,11 +2099,69 @@ mod tests {
             .unwrap();
         assert_eq!(
             link,
-            "superset://new-workspace?host=977b9d5310b351a8e85d4a4b333d5481"
+            RunningHost {
+                link: "superset://new-workspace?host=977b9d5310b351a8e85d4a4b333d5481".into(),
+                host_id: "977b9d5310b351a8e85d4a4b333d5481".into(),
+            }
         );
         let c = calls(&server).await;
         assert_eq!(c, ["POST /v1/machines/m1/exec"], "no mark, no wake");
         assert!(host_link(&client(&server), Ade::Cmux, "m1").await.is_err());
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_host_paradev_added_is_marked_only_once_it_runs() {
+        let server = MockServer::start().await;
+        running_for_host(
+            &server,
+            serde_json::json!({"instabox-bridge": "t3"}),
+            HOST_RUNS,
+            0,
+        )
+        .await;
+        let host = mark_added_host(&client(&server), Ade::Paradev, "m1")
+            .await
+            .unwrap();
+        assert_eq!(
+            host.map(|h| h.host_id).as_deref(),
+            Some("977b9d5310b351a8e85d4a4b333d5481")
+        );
+        let reqs = server.received_requests().await.unwrap();
+        let exec = reqs
+            .iter()
+            .find(|r| r.url.path().ends_with("/exec"))
+            .unwrap();
+        let check: serde_json::Value = serde_json::from_slice(&exec.body).unwrap();
+        assert_eq!(
+            check["cmd"],
+            crate::ade::paradev::HOST_SCRIPT,
+            "with the probe"
+        );
+        let patch = reqs.iter().find(|r| r.method.as_str() == "PATCH").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+        assert_eq!(body["metadata"]["instabox-ades"], "t3,paradev");
+        drop(server);
+
+        // The CLI said it added the host, yet it does not run: nothing is marked.
+        let server = MockServer::start().await;
+        running_for_host(
+            &server,
+            serde_json::json!({}),
+            "service=failed\nmachineid=0123456789abcdef0123456789abcdef\n",
+            0,
+        )
+        .await;
+        let link = mark_added_host(&client(&server), Ade::Paradev, "m1")
+            .await
+            .unwrap();
+        assert_eq!(link, None);
+        assert!(!calls(&server).await.iter().any(|x| x.starts_with("PATCH")));
+        assert!(
+            mark_added_host(&client(&server), Ade::Cmux, "m1")
+                .await
+                .is_err()
+        );
         drop(server);
     }
 

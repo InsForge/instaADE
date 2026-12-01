@@ -39,6 +39,8 @@ interface Props {
   onAgentStatus: OnAgentStatus;
   onOpen: (id: string, ade: AdeId) => void;
   onConnect: (id: string, ade: AdeId) => void;
+  /** Opens the repo picker of Paradev's repo step on the sandbox. */
+  onChooseRepo: (id: string) => void;
 }
 
 export function formatMinutes(m: number): string {
@@ -104,7 +106,7 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
 /** The SSH box: nothing asked yet, the login command, or why it could not be made. */
 type Ssh = { command: string } | { error: string } | null;
 
-export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect }: Props) {
+export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo }: Props) {
   const free = isFree(s, state.tier);
   // Pairing and reconnect controls follow the selected ADE; the connection list shows every ADE.
   const ade = mode === "instabox" ? null : mode;
@@ -162,7 +164,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
     <>
       <div className="scroll">
         <div className="stack">
-          <NextSteps state={state} id={s.id} run={run} />
+          <NextSteps state={state} id={s.id} run={run} onChooseRepo={onChooseRepo} />
           <GitHubStep state={state} id={s.id} run={run} />
           <section className="section" aria-labelledby={powerId}>
             <h2 id={powerId} className="section-label">Power</h2>
@@ -358,9 +360,10 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           )}
           {ade && !pairs(ade) && has && (
             // cmux installs nothing to reinstall: Reconnect runs its prep again and opens it.
-            // Paradev's Reconnect checks its host again, and hands the setup back to Paradev
-            // when the host does not run. Paseo's runs its setup again, which starts a stopped
-            // daemon. Herdr's installs Herdr again when the sandbox lost it, and opens it.
+            // Paradev's Reconnect checks its host again. When the host does not run, Paradev's
+            // CLI sets it up, or the user does in Paradev. Paseo's runs its setup again, which
+            // starts a stopped daemon. Herdr's installs Herdr again when the sandbox lost it,
+            // and opens it.
             <div className="pair">
               <button className="btn md" disabled={BUSY.includes(s.state)} onClick={() => onConnect(s.id, ade)}>
                 Reconnect
