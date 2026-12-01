@@ -292,26 +292,29 @@ fn runs(value: &str, exe: &str) -> bool {
 
 /// Start at login on Windows: a value named after the app in the current user's Run key,
 /// `"<exe>" --at-login`. The autostart plugin lets auto-launch pick the key, and run as
-/// administrator it picks the machine's, which starts the app for every user of the computer.
-/// It also leaves the path without quotes, so a path with a space in it (a user name such as
-/// "Jane Doe") may not start. Here auto-launch writes the current user's key only, always, and
-/// gets the path in quotes.
+/// administrator it picks the machine's, which starts the app for every user of the computer,
+/// and leaves the path without quotes, so a path with a space in it (a user name such as
+/// "Jane Doe") may not start. So this writes the current user's key itself, and touches the
+/// machine's key only to remove the entry of this program that an older build wrote there.
 #[cfg(windows)]
 mod windows {
-    use auto_launch::{AutoLaunch, WindowsEnableMode};
     use tauri::{AppHandle, Runtime};
-    use windows_registry::LOCAL_MACHINE;
+    use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
     use super::{AT_LOGIN, runs};
 
     pub const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    /// Where Task Manager keeps whether each Run entry is on, in the root of the entry.
+    pub const APPROVED: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    /// ERROR_FILE_NOT_FOUND as an HRESULT: no such key or value.
+    const NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
     pub struct Item {
         /// The value's name: the app's product name.
         name: String,
         /// This process's executable.
         exe: String,
-        auto: AutoLaunch,
     }
 
     impl Item {
@@ -324,25 +327,33 @@ mod windows {
         }
 
         pub fn with(name: &str, exe: &str) -> Self {
-            // auto-launch writes the program and its arguments as they are.
-            let program = format!("\"{exe}\"");
-            let mode = WindowsEnableMode::CurrentUser;
             Self {
                 name: name.to_string(),
                 exe: exe.to_string(),
-                auto: AutoLaunch::new(name, &program, mode, &[AT_LOGIN]),
             }
         }
 
-        /// Whether the entry is there, in either key, and not turned off in Task Manager.
+        /// Whether an entry starts the app at login: the current user's, or this program's
+        /// in the machine's key, each on in Task Manager of its own root.
         pub fn is_enabled(&self) -> bool {
-            self.auto.is_enabled().unwrap_or(false)
+            let user = CURRENT_USER
+                .open(RUN)
+                .and_then(|key| key.get_string(&self.name))
+                .is_ok();
+            (user && approved(CURRENT_USER, &self.name))
+                || (self.machine_entry() && approved(LOCAL_MACHINE, &self.name))
         }
 
-        /// Writes the entry. Run as administrator, it also removes this program's entry from
-        /// the machine's key, where an older build run as administrator wrote it.
+        /// Writes the entry, on in Task Manager. Run as administrator, it also removes this
+        /// program's entry from the machine's key, where an older build run as administrator
+        /// wrote it.
         pub fn enable(&self) -> Result<(), String> {
-            self.auto.enable().map_err(|e| e.to_string())?;
+            let command = format!("\"{}\" {AT_LOGIN}", self.exe);
+            CURRENT_USER
+                .create(RUN)
+                .and_then(|key| key.set_string(&self.name, command))
+                .and_then(|()| remove(CURRENT_USER, APPROVED, &self.name))
+                .map_err(|e| e.to_string())?;
             if self.machine_entry()
                 && let Err(e) = self.remove_machine_entry()
             {
@@ -353,16 +364,11 @@ mod windows {
             Ok(())
         }
 
-        /// Removes the entry. auto-launch removes the machine's too when it may, as
-        /// administrator.
+        /// Removes the entry, and this program's in the machine's key, which only an
+        /// administrator can.
         pub fn disable(&self) -> Result<(), String> {
-            match self.auto.disable() {
-                Ok(()) => {}
-                // As the autostart plugin does: an entry that is not there is off.
-                Err(auto_launch::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
-            }
-            if self.machine_entry() {
+            remove(CURRENT_USER, RUN, &self.name).map_err(|e| e.to_string())?;
+            if self.machine_entry() && self.remove_machine_entry().is_err() {
                 let name = &self.name;
                 return Err(format!(
                     "An older {name} run as administrator set it to start at login for every \
@@ -380,24 +386,41 @@ mod windows {
                 .is_ok_and(|value| runs(&value, &self.exe))
         }
 
+        /// Removes this program's entry from the machine's key, with its Task Manager state.
         fn remove_machine_entry(&self) -> windows_registry::Result<()> {
-            LOCAL_MACHINE
-                .options()
-                .write()
-                .open(RUN)?
-                .remove_value(&self.name)
+            remove(LOCAL_MACHINE, RUN, &self.name)?;
+            remove(LOCAL_MACHINE, APPROVED, &self.name)
+        }
+    }
+
+    /// Whether Task Manager has the entry `name` of `root` on: its value is not there, or ends
+    /// in 8 zero bytes. Turning it off writes the time there.
+    fn approved(root: &Key, name: &str) -> bool {
+        match root.open(APPROVED).and_then(|key| key.get_value(name)) {
+            Ok(value) => value.len() < 8 || value.iter().rev().take(8).all(|b| *b == 0),
+            Err(_) => true,
+        }
+    }
+
+    /// Removes the value `name` under `path`. One that is not there is fine.
+    fn remove(root: &Key, path: &str, name: &str) -> windows_registry::Result<()> {
+        match root
+            .options()
+            .write()
+            .open(path)
+            .and_then(|key| key.remove_value(name))
+        {
+            Err(e) if e.code().0 == NOT_FOUND => Ok(()),
+            r => r,
         }
     }
 
     /// These write values with a name of their own in the Run keys, and remove them.
     #[cfg(test)]
     mod tests {
-        use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
+        use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, Type};
 
-        use super::{Item, RUN};
-
-        const APPROVED: &str =
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+        use super::{APPROVED, Item, RUN};
 
         /// A path with a space in it. Nothing reads it, so it need not exist.
         const EXE: &str = r"C:\Users\Jane Doe\AppData\Local\InstaADE\instabox-bridge.exe";
@@ -430,23 +453,39 @@ mod windows {
             root.open(RUN).and_then(|key| key.get_string(name)).ok()
         }
 
+        fn task_manager(root: &Key, name: &str) -> Option<Vec<u8>> {
+            let value = root.open(APPROVED).and_then(|key| key.get_value(name));
+            value.ok().map(|v| v.to_vec())
+        }
+
         fn quoted() -> Option<String> {
             Some(format!("\"{EXE}\" --at-login"))
         }
 
-        /// Writes the entry an older build wrote as administrator: the machine's, unquoted.
-        /// False when this process may not, as without administrator rights. CI runs as
-        /// administrator, so there the test must not skip it.
-        fn older_machine_entry(name: &str, program: &str) -> bool {
-            let ok = LOCAL_MACHINE
-                .create(RUN)
-                .and_then(|key| key.set_string(name, format!("{program} --at-login")))
-                .is_ok();
+        /// Whether a write to the machine's keys worked. Without administrator rights it
+        /// fails, and the test skips that part. CI runs as administrator, so there it must not.
+        fn as_administrator(r: windows_registry::Result<()>) -> bool {
+            let ok = r.is_ok();
             assert!(
                 ok || std::env::var_os("CI").is_none(),
                 "CI runs as administrator"
             );
             ok
+        }
+
+        /// Writes the entry an older build wrote as administrator: the machine's, unquoted.
+        fn older_machine_entry(name: &str, program: &str) -> bool {
+            as_administrator(
+                LOCAL_MACHINE
+                    .create(RUN)
+                    .and_then(|key| key.set_string(name, format!("{program} --at-login"))),
+            )
+        }
+
+        /// Turns the entry off as Task Manager does: 3, then the time.
+        fn turn_off_in_task_manager(root: &Key, name: &str) -> windows_registry::Result<()> {
+            let off = [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+            root.create(APPROVED)?.set_bytes(name, Type::Bytes, &off)
         }
 
         #[test]
@@ -470,6 +509,17 @@ mod windows {
         }
 
         #[test]
+        fn an_entry_turned_off_in_task_manager_is_off_until_turned_on() {
+            let entry = Entry::new();
+            let item = Item::with(&entry.0, EXE);
+            item.enable().unwrap();
+            turn_off_in_task_manager(CURRENT_USER, &entry.0).unwrap();
+            assert!(!item.is_enabled());
+            item.enable().unwrap();
+            assert!(item.is_enabled());
+        }
+
+        #[test]
         fn turning_it_on_as_administrator_moves_the_older_machine_entry() {
             let entry = Entry::new();
             if !older_machine_entry(&entry.0, EXE) {
@@ -479,6 +529,25 @@ mod windows {
             assert!(item.is_enabled());
             item.enable().unwrap();
             assert_eq!(value(LOCAL_MACHINE, &entry.0), None);
+            assert_eq!(value(CURRENT_USER, &entry.0), quoted());
+        }
+
+        #[test]
+        fn an_older_machine_entry_turned_off_in_task_manager_is_on_once_turned_on() {
+            // Its Task Manager state is the machine's: it must not count for the current
+            // user's entry, nor stay behind once the entry moves.
+            let entry = Entry::new();
+            if !older_machine_entry(&entry.0, EXE)
+                || !as_administrator(turn_off_in_task_manager(LOCAL_MACHINE, &entry.0))
+            {
+                return;
+            }
+            let item = Item::with(&entry.0, EXE);
+            assert!(!item.is_enabled());
+            item.enable().unwrap();
+            assert!(item.is_enabled());
+            assert_eq!(value(LOCAL_MACHINE, &entry.0), None);
+            assert_eq!(task_manager(LOCAL_MACHINE, &entry.0), None);
             assert_eq!(value(CURRENT_USER, &entry.0), quoted());
         }
 
@@ -495,18 +564,32 @@ mod windows {
         }
 
         #[test]
-        fn a_machine_entry_of_another_program_stays_when_turning_it_on() {
+        fn a_machine_entry_of_another_program_is_never_touched() {
             let entry = Entry::new();
             let other = r"C:\Program Files\Other\other.exe";
-            if !older_machine_entry(&entry.0, other) {
+            if !older_machine_entry(&entry.0, other)
+                || !as_administrator(turn_off_in_task_manager(LOCAL_MACHINE, &entry.0))
+            {
                 return;
             }
-            Item::with(&entry.0, EXE).enable().unwrap();
-            assert_eq!(
-                value(LOCAL_MACHINE, &entry.0),
-                Some(format!("{other} --at-login"))
-            );
+            let theirs = Some(format!("{other} --at-login"));
+            let item = Item::with(&entry.0, EXE);
+            // It does not start this program, so it is not this app's start at login.
+            assert!(!item.is_enabled());
+
+            item.enable().unwrap();
+            assert_eq!(value(LOCAL_MACHINE, &entry.0), theirs);
+            assert!(task_manager(LOCAL_MACHINE, &entry.0).is_some());
             assert_eq!(value(CURRENT_USER, &entry.0), quoted());
+            // Its Task Manager state is the machine's: the current user's entry is on.
+            assert!(item.is_enabled());
+
+            // As administrator, as on CI, turning it off still leaves it.
+            item.disable().unwrap();
+            assert_eq!(value(CURRENT_USER, &entry.0), None);
+            assert_eq!(value(LOCAL_MACHINE, &entry.0), theirs);
+            assert!(task_manager(LOCAL_MACHINE, &entry.0).is_some());
+            assert!(!item.is_enabled());
         }
     }
 }

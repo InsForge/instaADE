@@ -45,12 +45,9 @@ base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
-# Start at login: the current user's Run entry, which `login` writes itself (see
-# `login::windows`). The autostart plugin uses this crate too.
-auto-launch = "0.6"
 
 # The login item before macOS 13. On Windows it would write the machine's Run entry when the
-# app runs as administrator, so `login` does not use it there.
+# app runs as administrator, so `login` writes the current user's itself there.
 [target.'cfg(not(windows))'.dependencies]
 tauri-plugin-autostart = "2"
 

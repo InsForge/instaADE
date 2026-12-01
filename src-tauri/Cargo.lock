@@ -2054,7 +2054,6 @@ version = "0.1.16"
 dependencies = [
  "anyhow",
  "async-trait",
- "auto-launch",
  "axum",
  "base64 0.22.1",
  "bytes",
