@@ -292,7 +292,12 @@ Then Amp opens, as with **Open in Amp**. **Reconnect** runs the same command aga
 <OpenSSH client> -t -o StrictHostKeyChecking=accept-new -p 2222 <SSH token>@ssh.instabox.sh amp
 ```
 
-The first time, Amp is not signed in on the sandbox, and it asks `Would you like to log in to Amp? [(y)es, (n)o]`. Press `y`. Amp shows a link, `https://ampcode.com/auth/cli/device?user_code=…`, and a code, then waits. Open the link in a browser on your computer, sign in to Amp there, and check that the page shows the same code. The sandbox needs no browser. When you press `n`, Amp stops and the terminal session ends. **Open in Amp** asks again.
+The first time, Amp is not signed in on the sandbox, and it asks `Would you like to log in to Amp? [(y)es, (n)o]`. When you press `n`, Amp stops and the terminal session ends. **Open in Amp** asks again. To sign in:
+
+1. Press `y`. Amp shows a link, `https://ampcode.com/auth/cli/device?user_code=…`, and a code, then waits. The sandbox needs no browser.
+2. Open the link in a browser on your computer. When that browser is not signed in to ampcode.com, the link opens Amp's full sign-in page (email, Google and other ways), not a page with only a button to approve. Sign in there.
+3. Check that the page shows the same code, and approve.
+4. Amp then shows its own first-run pages, about five, before its prompt.
 
 - Amp keeps its files in the home folder on the sandbox, `/data/home`, which a pause or a stop keeps: the CLI in `~/.amp`, its settings in `~/.config/amp` and its data in `~/.local/share/amp`.
 - Amp keeps each thread at ampcode.com. Closing the terminal ends `amp` on the sandbox, unlike Herdr. `amp threads continue` goes on with a thread.
