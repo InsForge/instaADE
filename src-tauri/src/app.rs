@@ -6734,6 +6734,34 @@ mod tests {
         (core, store, keys, ssh, signed_out)
     }
 
+    /// A home that is not a full path, such as the empty one of a user without a home (or a
+    /// Unix path on Windows), has no hosts file. A sign-out of a known account removes nothing
+    /// there and still succeeds, and so do account switches and a renewal pass.
+    #[tokio::test]
+    async fn sign_outs_and_account_switches_without_a_home_succeed_and_write_nothing() {
+        let (_server, base) = listing_server().await;
+        for home in ["", "nowhere"] {
+            let (core, _) = recording_core(
+                base.clone(),
+                Arc::new(MemoryKeyStore::default()),
+                Arc::new(MemorySshStore::default()),
+                PathBuf::from(home),
+            );
+            let core = Arc::new(core);
+            sign_in_as(&core, &base, 7);
+            assert_eq!(core.lock().data.user(), Some(7));
+            assert_eq!(core.sign_out().await, Ok(()), "{home:?}");
+            assert!(!core.state().signed_in);
+            // Another account signs in, and a third one on top of it.
+            sign_in_as(&core, &base, 8);
+            sign_in_as(&core, &base, 9);
+            assert_eq!(core.state().error, None, "{home:?}");
+            assert_eq!(core.renew_ssh_hosts(None).await, Vec::<String>::new());
+            assert_eq!(core.sign_out().await, Ok(()), "{home:?}");
+            assert!(!Path::new(home).join(".ssh").exists());
+        }
+    }
+
     #[tokio::test]
     async fn sign_out_clears_secrets_without_waiting_for_the_server() {
         use wiremock::matchers::{method, path};

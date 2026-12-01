@@ -197,8 +197,13 @@ pub fn remove_account(home: &Path, account: i64, listed: &[String]) -> Result<us
     })
 }
 
+/// Removes the blocks `gone` picks. A home that is not a full path, such as the empty one of a
+/// user without a home, has no hosts file InstaADE wrote, so nothing goes and that is no
+/// failure: a sign-out or a delete there goes on as before.
 fn remove_where(home: &Path, gone: impl Fn(&Block) -> bool) -> Result<usize> {
-    check_home(home)?;
+    if !home.is_absolute() {
+        return Ok(0);
+    }
     let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut lines = read_lines(&hosts_path(home))?;
     let doomed: Vec<Block> = blocks(&lines).into_iter().filter(|b| gone(b)).collect();
@@ -227,9 +232,12 @@ pub struct Host {
     pub account: Option<i64>,
 }
 
-/// The hosts InstaADE wrote, of every account.
+/// The hosts InstaADE wrote, of every account. None without a home that is a full path, where
+/// InstaADE writes no hosts file.
 pub fn hosts(home: &Path) -> Result<Vec<Host>> {
-    check_home(home)?;
+    if !home.is_absolute() {
+        return Ok(Vec::new());
+    }
     let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let lines = read_lines(&hosts_path(home))?;
     Ok(blocks(&lines)
@@ -1072,11 +1080,19 @@ Host instabox-dev-1
 
     #[test]
     fn no_home_writes_nothing() {
-        assert!(write_host(Path::new(""), "m1", "dev", &tok("ibssh_a"), None).is_err());
-        // No home, no hosts: a new token has no host to update, and that is no failure.
-        assert!(!update_login(Path::new(".ssh"), "m1", &tok("ibssh_a"), 7).unwrap());
-        assert!(remove_account(Path::new(""), 7, &[]).is_err());
-        assert!(claim_host(Path::new(""), "m1", 7).is_err());
+        // A home that is no full path: empty, relative, or a Unix path on Windows.
+        for home in ["", ".ssh", "nowhere/home"] {
+            let home = Path::new(home);
+            assert!(write_host(home, "m1", "dev", &tok("ibssh_a"), None).is_err());
+            assert!(claim_host(home, "m1", 7).is_err());
+            // No home, no hosts: there is no host to update, list or remove, and that is no
+            // failure, so a sign-out or a delete goes on.
+            assert!(!update_login(home, "m1", &tok("ibssh_a"), 7).unwrap());
+            assert_eq!(hosts(home).unwrap(), []);
+            assert_eq!(remove_account(home, 7, &["m1".to_string()]).unwrap(), 0);
+            assert!(!remove_host(home, "m1").unwrap());
+            assert!(!home.join(".ssh").exists());
+        }
     }
 
     #[test]
