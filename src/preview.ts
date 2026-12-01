@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, GitHubRepo, GithubView, NextStepView, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, GitHubRepo, GithubView, NextStepView, ProgressView, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -80,6 +80,20 @@ const SAMPLE_REPOS: GitHubRepo[] = [
   { fullName: "octocat/docs", private: true, fork: false, updatedAt: hoursAgo(3000) },
 ];
 
+/** `?sandboxes=35` fills the sample list up to that many sandboxes, as a big workspace has. */
+function filler(listed: number): SandboxView[] {
+  const want = Math.min(Number(query?.get("sandboxes")) || 0, 200);
+  return Array.from({ length: Math.max(want - listed, 0) }, (_, i) => ({
+    ...(fixture.sandboxes[2] as SandboxView),
+    id: `preview-more-${i + 1}`,
+    name: `project-${String(i + 1).padStart(2, "0")}`,
+    state: i % 3 === 0 ? "running" : "paused",
+    connected: false,
+    ades: [],
+    t3Version: null,
+  }));
+}
+
 // In-memory sample data only. This module never calls the native or cloud APIs.
 let state: AppState = {
   ...(structuredClone(fixture) as AppState),
@@ -117,6 +131,7 @@ let state: AppState = {
     })),
   ]) as SandboxView[],
 };
+if (!newUser) state = { ...state, sandboxes: [...state.sandboxes, ...filler(state.sandboxes.length)] };
 const listeners = new Set<(s: AppState) => void>();
 /** The ADE the switcher picks, as the app last said (`set_screen`); null: No ADE. */
 let picked: AdeId | null = null;
@@ -159,16 +174,66 @@ async function previewGithubSignIn(id: string) {
   setGithub(id, { status: "signedIn", code: null, url: null, ...SAMPLE_ACCOUNT });
 }
 
+function setSandbox(id: string, patch: Partial<SandboxView>) {
+  state = { ...state, sandboxes: state.sandboxes.map((s) => s.id === id ? { ...s, ...patch } : s) };
+}
+
+// The next step of a connect, in place of the one the sandbox had in that ADE. As in the app,
+// it came in the ADE the switcher picks now.
+function showStep(step: Omit<NextStepView, "cameIn">) {
+  const others = state.nextSteps.filter((n) => !(n.sandboxId === step.sandboxId && n.ade === step.ade));
+  state = { ...state, nextSteps: [...others, { ...step, cameIn: picked }] };
+}
+
+/** Marks the sandbox with the ADE, and puts the ADE's next step on it. */
+function connected(id: string, ade: AdeId) {
+  const sandbox = state.sandboxes.find((s) => s.id === id)!;
+  // Paradev sets the host up itself, so the app hands the setup over and marks nothing yet.
+  if (ade === "paradev") {
+    showStep({ sandboxId: id, ade, alias: null, address: null, seen: null, kind: null, repo: null });
+    return;
+  }
+  setSandbox(id, { ades: [...new Set<AdeId>([...sandbox.ades, ade])],
+    ...(ade === "t3" ? { connected: true, t3Version: state.t3 } : {}) });
+  const alias = `instabox-${sandbox.name}`;
+  if (ade === "orca") showStep({ sandboxId: id, ade, alias, address: null, seen: null, kind: null, repo: null });
+  if (ade === "paseo") showStep({ sandboxId: id, ade, alias, address: `ssh://${alias}`, seen: null, kind: null, repo: null });
+}
+
+// ---- a fake create: as the API lists them, the new sandbox comes last ----
+
+/** How long each step of the fake create takes. */
+const CREATE_STEP_MS = 1500;
+let made = 0;
+
+async function previewCreate(args: Record<string, unknown>) {
+  const ade = (args.ade as AdeId | undefined) ?? null;
+  const wait = () => new Promise((r) => setTimeout(r, CREATE_STEP_MS));
+  const step = (patch: Partial<ProgressView>) => {
+    if (state.progress) state = { ...state, progress: { ...state.progress, ...patch } };
+    emitPreview();
+  };
+  state = { ...state, progress: { kind: "create", step: "creating", machineId: null, ade, error: null } };
+  emitPreview();
+  await wait();
+  const id = `preview-new-${++made}`;
+  const size = `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB`;
+  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, connected: false, ades: [], t3Version: null };
+  state = { ...state, sandboxes: [...state.sandboxes, sandbox as SandboxView] };
+  step({ machineId: id });
+  await wait();
+  setSandbox(id, { state: "running" });
+  if (ade) {
+    step({ step: "installing" });
+    await wait();
+    connected(id, ade);
+  }
+  state = { ...state, progress: null };
+  emitPreview();
+}
+
 export async function invokePreview(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
-  const patchSandbox = (patch: Partial<SandboxView>) => {
-    state = { ...state, sandboxes: state.sandboxes.map((s) => s.id === args.id ? { ...s, ...patch } : s) };
-  };
-  // The next step of a connect, in place of the one the sandbox had in that ADE. As in the app,
-  // it came in the ADE the switcher picks now.
-  const showStep = (step: Omit<NextStepView, "cameIn">) => {
-    const others = state.nextSteps.filter((n) => !(n.sandboxId === step.sandboxId && n.ade === step.ade));
-    state = { ...state, nextSteps: [...others, { ...step, cameIn: picked }] };
-  };
+  const patchSandbox = (patch: Partial<SandboxView>) => setSandbox(String(args.id), patch);
   switch (command) {
     case "get_state": return structuredClone(state);
     case "agent_status": return false;
@@ -224,20 +289,12 @@ export async function invokePreview(command: string, args: Record<string, unknow
     }
     case "pause": patchSandbox({ state: "paused" }); break;
     case "resume": patchSandbox({ state: "running" }); break;
+    case "create_sandbox": return previewCreate(args);
     case "connect_sandbox": {
       const sandbox = state.sandboxes.find((s) => s.id === args.id);
       const ade = args.ade;
       if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr" && ade !== "amp")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
-      // Paradev sets the host up itself, so the app hands the setup over and marks nothing yet.
-      if (ade === "paradev") {
-        showStep({ sandboxId: sandbox.id, ade, alias: null, address: null, seen: null, kind: null, repo: null });
-        break;
-      }
-      patchSandbox({ ades: [...new Set<AdeId>([...sandbox.ades, ade])],
-        ...(ade === "t3" ? { connected: true, t3Version: state.t3 } : {}) });
-      const alias = `instabox-${sandbox.name}`;
-      if (ade === "orca") showStep({ sandboxId: sandbox.id, ade, alias, address: null, seen: null, kind: null, repo: null });
-      if (ade === "paseo") showStep({ sandboxId: sandbox.id, ade, alias, address: `ssh://${alias}`, seen: null, kind: null, repo: null });
+      connected(sandbox.id, ade);
       break;
     }
     case "reinstall_t3": patchSandbox({ updatePending: false, t3Version: state.t3 }); break;

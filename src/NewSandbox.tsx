@@ -6,7 +6,7 @@ import type { Mode } from "./ades";
 import { thisComputer } from "./common";
 import type { Run } from "./common";
 import Progress from "./Progress";
-import type { AdeId, AppState, SleepChoice } from "./types";
+import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
 
 export type CreateArgs = Parameters<typeof createSandbox>[0];
 
@@ -14,6 +14,15 @@ export type CreateArgs = Parameters<typeof createSandbox>[0];
 export function defaultSleep(choices: SleepChoice[]): number {
   if (choices.some((c) => c.seconds === 1800)) return 1800;
   return choices.find((c) => c.seconds !== 0)?.seconds ?? 1800;
+}
+
+/** The name an empty Name field creates, shown in it in grey: dev-1, dev-2 and so on, the first
+ * that no sandbox in the list has (upper or lower case). */
+export function suggestedName(sandboxes: SandboxView[]): string {
+  const taken = new Set(sandboxes.map((s) => s.name.toLowerCase()));
+  let n = 1;
+  while (taken.has(`dev-${n}`)) n++;
+  return `dev-${n}`;
 }
 
 const FREE_SIZE = "4 vCPU / 8 GB";
@@ -68,8 +77,11 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const working = state.progress !== null && state.progress.step !== "done" && !state.progress.error;
   // A failed create left a sandbox: offer only Retry on it (or Dismiss), not a second one.
   const failedWithSandbox = !!state.progress?.machineId && !!state.progress.error;
+  // An empty field creates the name it shows in grey. A field of spaces shows none, so it creates none.
+  const suggested = suggestedName(state.sandboxes);
+  const newName = name === "" ? suggested : name.trim();
   const canCreate =
-    name.trim() !== "" &&
+    newName !== "" &&
     !working &&
     !failedWithSandbox &&
     (free || size !== undefined) &&
@@ -81,7 +93,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     // The free plan fixes size and sleep, so the app sends the plan's values.
     onCreate(
       {
-        name: name.trim(),
+        name: newName,
         snapshotId: fromSnapshot ? snapshotId : undefined,
         vcpus: free ? 4 : size.vcpus,
         memMiB: free ? 8192 : size.memMiB,
@@ -100,7 +112,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
             <label htmlFor="sb-name" className="section-label">
               Name
             </label>
-            <input id="sb-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="dev-2" autoComplete="off" />
+            <input id="sb-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={suggested} autoComplete="off" />
           </div>
 
           <div className="field">
