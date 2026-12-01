@@ -255,6 +255,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
               {s.ades.length ? s.ades.map((id) => {
                 const needsUpdate = id === "t3" && (s.updatePending || s.desktopBehind);
                 // Herdr opens in Herdr Desktop when it is here, and in Terminal one click away.
+                // The row names Herdr Desktop only when it fails its check, so Open fails.
                 const app = terminalApp(state, id);
                 return (
                   <div className="group-row connected-ade-row" key={id}>
@@ -266,9 +267,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                           {needsUpdate && <span className="small amber">Needs update</span>}
                         </span>
                         {id === "t3" && s.t3Version && <span className="small muted">{s.t3Version}</span>}
-                        {app && (app.verified
-                          ? <span className="small muted">Opens in {app.name}</span>
-                          : <span className="small amber">{app.name} could not be verified</span>)}
+                        {app && !app.verified && <span className="small amber">{app.name} could not be verified</span>}
                       </div>
                     </div>
                     <div className="connected-ade-state">

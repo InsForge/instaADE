@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { connectSandbox, createSandbox, getState, hidePopover, onState, openInAde, openRepo, setScreen, toErrorView } from "./api";
+import { adeSwitched, connectSandbox, createSandbox, getState, hidePopover, onState, openInAde, openRepo, setScreen, toErrorView } from "./api";
 import AdePicker from "./AdePicker";
 import type { Mode } from "./ades";
 import { agentKey } from "./common";
@@ -209,6 +209,9 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const toggleMenu = (id: string, anchor: HTMLElement) =>
     setMenu((m) => (m && m.id === id && m.anchor === anchor ? null : { id, anchor }));
   const pickMode = (m: Mode) => {
+    // The errors of the ADE the user leaves say nothing of the one they pick: the back end
+    // drops them. Errors about the account, the sandbox or the connection stay.
+    if (m !== mode) adeSwitched().catch(() => {});
     choose(m);
     setMenu(null);
     setFailure(null);

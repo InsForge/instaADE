@@ -25,7 +25,7 @@ use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, T
 use crate::auth::{self, Provider, Session};
 use crate::clipboard::SecretClipboard;
 use crate::connected::ConnectedStore;
-use crate::errors::ErrorView;
+use crate::errors::{ErrorKind, ErrorView};
 use crate::gate::{Gate, guarded};
 use crate::github::{self, CommitsAs};
 use crate::mcp::{self, KeyStore, McpClient};
@@ -562,6 +562,10 @@ pub struct Data {
     /// until the user clicks the menu bar icon or presses Escape (`release_popover`). An Open
     /// that fails takes out only its own number, so an Open that worked meanwhile still holds.
     pub open_holds: HashSet<u64>,
+    /// The last error an ADE's own action left on the error line, when it is about that ADE
+    /// (`about_ade`). A switch of the ADE in the UI clears it while the line still shows it
+    /// (`Core::ade_switched`).
+    pub ade_error: Option<ErrorView>,
     /// The number of the watch that follows each next step (`Core::watch_host`). A new watch
     /// of the same step gets a new number, and an older one stops at its next look.
     pub step_watches: HashMap<(String, Ade), u64>,
@@ -1414,6 +1418,16 @@ struct SessionRun {
     same: Option<bool>,
     /// The app that passed its check after the CLI.
     app: PathBuf,
+}
+
+/// Whether an error of an ADE's action is about that ADE: its app, its setup, its CLI, or an
+/// agent of it at work. Not one about the account, the plan, the sandbox's power (a wake that
+/// timed out) or the API and the connection, which an action of any ADE can get.
+fn about_ade(e: &ErrorView) -> bool {
+    matches!(
+        e.kind,
+        ErrorKind::Other | ErrorKind::Setup | ErrorKind::AdeBusy
+    )
 }
 
 /// The ADE's app fails its check (`Core::checked_app`), or InstaADE cannot tell it is the app
@@ -2646,7 +2660,16 @@ impl Core {
     /// A host ADE (Paradev) is checked: once its host runs, the sandbox is marked and opens in
     /// it; else the app's CLI, or the user in the app, sets the host up (`open_host`). A
     /// terminal ADE (Herdr, Amp) is installed, then opens in a terminal (`open_terminal`).
+    /// Its error, when it is about the ADE, goes when the user switches the ADE
+    /// (`ade_switched`).
     pub async fn connect_sandbox(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
+        let account = self.account();
+        let r = self.connect_sandbox_now(id, ade).await;
+        self.note_ade_error(account, &r);
+        r
+    }
+
+    async fn connect_sandbox_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = match self.signed_in() {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
@@ -2684,6 +2707,8 @@ impl Core {
     /// hold only keeps the popover: it never shows it or takes the focus. An Open that fails
     /// opens nothing and holds nothing. Opens can run side by side (the popover and the tray
     /// menu), so each holds under its own number, and a failed one ends only its own hold.
+    /// Its error, when it is about the ADE, goes when the user switches the ADE
+    /// (`ade_switched`).
     pub async fn open_in_ade(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
         let account = self.account();
         let number = self.hold_for_open(account);
@@ -2691,7 +2716,47 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        self.note_ade_error(account, &r);
         r
+    }
+
+    /// After an action of one ADE (Install, Reconnect, Open, Terminal, Pair again, Reinstall,
+    /// the session) of `account`: keeps its error when it is about the ADE (`about_ade`), so
+    /// that a switch of the ADE clears it (`ade_switched`).
+    fn note_ade_error<T>(&self, account: u64, r: &Res<T>) {
+        if let Err(e) = r
+            && about_ade(e)
+        {
+            self.update_in(account, |i| i.data.ade_error = Some(e.clone()));
+        }
+    }
+
+    /// The user switched the ADE the sandboxes open in: the error line and a failed setup's
+    /// line are about the ADE they left, so they go:
+    /// - the error an ADE's action left on the error line (`Data::ade_error`), while the line
+    ///   still shows it;
+    /// - a progress of an ADE that ended in an error about the ADE: a failed Install or
+    ///   Reconnect, or a create that failed once its sandbox existed (`fail_progress` keeps no
+    ///   other). Its Retry would set up the ADE the user left.
+    ///
+    /// Errors about the account, the plan, the sandbox's power or the connection stay. Next
+    /// steps stay too: each waits for its Done.
+    pub fn ade_switched(&self) {
+        self.update(|i| {
+            if let Some(e) = i.data.ade_error.take()
+                && i.state.error.as_ref() == Some(&e)
+            {
+                i.state.error = None;
+            }
+            let ade_failed = i
+                .state
+                .progress
+                .as_ref()
+                .is_some_and(|p| p.ade.is_some() && p.error.as_ref().is_some_and(about_ade));
+            if ade_failed {
+                i.clear_progress();
+            }
+        });
     }
 
     /// Holds the popover for an Open of `account` that is about to start, under a new number
@@ -3368,6 +3433,7 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        self.note_ade_error(account, &r);
         r
     }
 
@@ -3739,6 +3805,7 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        self.note_ade_error(account, &r);
         r
     }
 
@@ -3811,6 +3878,13 @@ impl Core {
     /// Makes a new pairing link for a connected sandbox and opens it. Like Open, it makes none
     /// when the sandbox's old setup would refuse the pairing and could not be brought up to date.
     pub async fn pair_again(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
+        let account = self.account();
+        let r = self.pair_again_now(id, ade).await;
+        self.note_ade_error(account, &r);
+        r
+    }
+
+    async fn pair_again_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = self.signed_in()?;
         let linked = std::sync::atomic::AtomicBool::new(false);
         let r = async {
@@ -4532,6 +4606,13 @@ impl Core {
 
     /// Sets the ADE up again on the sandbox at the desktop version.
     pub async fn reinstall(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
+        let account = self.account();
+        let r = self.reinstall_now(id, ade).await;
+        self.note_ade_error(account, &r);
+        r
+    }
+
+    async fn reinstall_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let (client, account) = self.signed_in()?;
         let r = async {
             let ade = self.ade_for(id, ade)?;
@@ -5377,6 +5458,7 @@ mod tests {
             steps_done: HashSet::new(),
             steps_holding: HashSet::new(),
             open_holds: HashSet::new(),
+            ade_error: None,
             step_watches: HashMap::new(),
             github: HashMap::new(),
             github_later: HashSet::new(),
@@ -9103,6 +9185,96 @@ mod tests {
         let s = core.state();
         assert_eq!((s.next_steps.as_slice(), s.error), (step.as_slice(), None));
         assert!(core.holds_popover(), "it holds the popover as an Open does");
+    }
+
+    /// An error of one ADE's action that is about the ADE goes when the user switches the ADE:
+    /// it says nothing about the ADE they switched to. One about the account, the plan, the
+    /// sandbox or the connection stays, as does a later action's error on the line.
+    #[tokio::test]
+    async fn switching_the_ade_clears_the_error_of_an_ade_action_and_keeps_the_others() {
+        let (_server, base) = paradev_marked().await;
+        let (sessions, _) = paradev_sessions(HostSession::NoGitIdentity);
+        let p = paradev_core_full(&base, CmuxHere::Real, None, Some(sessions));
+        p.core.refresh(false).await;
+        let account = p.core.account();
+        let error = || p.core.state().error.map(|e| e.message);
+        let e = p.core.open_session("m1").await.unwrap_err();
+        assert_eq!(error().as_deref(), Some(e.message.as_str()));
+        p.core.ade_switched();
+        assert_eq!(error(), None, "the session's error is about Paradev");
+        // The line shows another action's error since: it stays.
+        let e = p.core.open_session("m1").await.unwrap_err();
+        let other = ErrorView::no_connection();
+        let _ = p.core.settle_in(account, Err::<(), _>(other.clone()));
+        p.core.ade_switched();
+        assert_eq!(error(), Some(other.message.clone()));
+        // An ADE action's error about the sandbox, the plan or the connection stays.
+        for kept in [
+            ErrorView::no_connection(),
+            ErrorView::from(SandboxError::Cooldown { minutes: 5 }),
+            ErrorView::from(SandboxError::Timeout),
+            ErrorView::from(SandboxError::FreeLimit),
+        ] {
+            let r = p.core.settle_in(account, Err::<(), _>(kept.clone()));
+            p.core.note_ade_error(account, &r);
+            p.core.ade_switched();
+            assert_eq!(error(), Some(kept.message.clone()), "{kept:?}");
+        }
+        // A switch with nothing of an ADE on the line changes nothing.
+        let _ = p.core.settle_in(account, Ok(()));
+        p.core.ade_switched();
+        assert_eq!(error(), None);
+        assert!(e.message.starts_with("Paradev needs git's name and email"));
+    }
+
+    /// A failed Install or Reconnect, or a create that failed once its sandbox existed, is
+    /// about its ADE when its error is: its line goes with a switch, Retry and all. A failure
+    /// about the sandbox, the plan or the connection stays.
+    #[tokio::test]
+    async fn switching_the_ade_ends_a_failed_setup_of_the_ade_it_left() {
+        let (_server, base) = paradev_marked().await;
+        let p = paradev_core(&base, CmuxHere::Real);
+        p.core.refresh(false).await;
+        let account = p.core.account();
+        let fail = |kind: &str, e: ErrorView| {
+            p.core.begin_progress(
+                kind,
+                "connecting",
+                Some("m1".to_string()),
+                Some(Ade::Paradev),
+                account,
+            );
+            p.core.update(|i| {
+                i.state.progress = fail_progress(i.state.progress.as_ref(), &e);
+                i.state.error = Some(e.clone());
+            });
+        };
+        let setup = ErrorView::from(SandboxError::Setup {
+            ade: Ade::Paradev,
+            stderr_tail: "boom".into(),
+        });
+        for kind in ["connect", "create"] {
+            fail(kind, setup.clone());
+            p.core.ade_switched();
+            let s = p.core.state();
+            assert_eq!((s.progress, s.error), (None, None), "{kind}");
+        }
+        let kept = [
+            ("connect", ErrorView::from(SandboxError::Timeout)),
+            (
+                "connect",
+                ErrorView::from(SandboxError::Cooldown { minutes: 5 }),
+            ),
+            ("create", ErrorView::no_connection()),
+        ];
+        for (kind, e) in kept {
+            fail(kind, e.clone());
+            p.core.ade_switched();
+            let s = p.core.state();
+            assert_eq!(s.progress.and_then(|p| p.error), Some(e.clone()), "{kind}");
+            assert_eq!(s.error, Some(e), "{kind}");
+            p.core.dismiss_progress();
+        }
     }
 
     /// No repo? Open a session needs Paradev on the sandbox: else nothing wakes and the CLI is

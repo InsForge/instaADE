@@ -79,6 +79,12 @@ pub fn dismiss_progress(core: Shared<'_>) {
     core.dismiss_progress();
 }
 
+/// The user switched the ADE the sandboxes open in: the errors about the ADE they left go.
+#[tauri::command]
+pub fn ade_switched(core: Shared<'_>) {
+    core.ade_switched();
+}
+
 /// Looks for the ADEs' desktop apps (T3 Code, cmux, Orca, Paradev, Paseo, and the OpenSSH
 /// client for Herdr and Amp) on this computer again, now.
 #[tauri::command]
