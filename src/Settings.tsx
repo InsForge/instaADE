@@ -1,6 +1,6 @@
 import { setStartAtLogin, signOut } from "./api";
 import { CheckAdesButton } from "./AdeCards";
-import { AdeBadge, COMING_SOON } from "./ades";
+import { AdeBadge, COMING_SOON, terminalApp } from "./ades";
 import { cap, thisComputer } from "./common";
 import type { Run } from "./common";
 import type { AppState } from "./types";
@@ -40,15 +40,22 @@ export default function Settings({ state, run }: { state: AppState; run: Run }) 
           </div>
           <div className="group">
             <ul className="ade-list" aria-label={`ADEs on ${thisComputer()}`}>
-              {state.ades.map((a) => (
-                <li key={a.id} className="group-row">
-                  <span className="settings-ade-label">
-                    <AdeBadge id={a.id} />
-                    <span>{a.name}</span>
-                  </span>
-                  <span className="small muted">{a.version ?? "Not found"}</span>
-                </li>
-              ))}
+              {state.ades.map((a) => {
+                // Herdr also names Herdr Desktop, which Open uses when it is here.
+                const app = terminalApp(state, a.id);
+                return (
+                  <li key={a.id} className="group-row">
+                    <span className="settings-ade-label">
+                      <AdeBadge id={a.id} />
+                      <span>{a.name}</span>
+                    </span>
+                    <span className="small muted">
+                      {a.version ?? "Not found"}
+                      {app && ` · ${[app.name, app.version].filter(Boolean).join(" ")}${app.verified ? "" : ", not verified"}`}
+                    </span>
+                  </li>
+                );
+              })}
               {COMING_SOON.map((a) => (
                 <li key={a.id} className="group-row">
                   <span className="settings-ade-label">

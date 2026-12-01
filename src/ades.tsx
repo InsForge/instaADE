@@ -1,6 +1,6 @@
 import { adeLogoUrl } from "./hero/ade-logo";
 import { MarkTile } from "./icons";
-import type { AdeId, AppState, SandboxView } from "./types";
+import type { AdeId, AppState, AppView, SandboxView } from "./types";
 
 /** What the popover is for: plain Instabox (sandboxes only) or opening sandboxes in an ADE. */
 export type Mode = "instabox" | AdeId;
@@ -52,6 +52,11 @@ export const pairs = (id: AdeId) => id === "t3";
 /** Herdr and Amp run on the sandbox and open in a terminal over SSH: this computer needs only
  * the OpenSSH client, which the back end reports as the ADE's version. */
 export const inTerminal = (id: AdeId) => id === "herdr" || id === "amp";
+
+/** The ADE's own app on this computer (Herdr Desktop), verified or not; null when Open uses the
+ * terminal. While it is here, Open goes to it, or fails with the reason when it is not verified,
+ * so the terminal must stay one click away in both cases. */
+export const terminalApp = (state: AppState, id: AdeId): AppView | null => localAde(state, id)?.app ?? null;
 
 /** True when the ADE's app is on this computer, so it can open sandboxes here. */
 export const onThisComputer = (state: AppState, id: AdeId) => localAde(state, id)?.version != null;

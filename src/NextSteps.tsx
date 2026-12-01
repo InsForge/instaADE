@@ -108,6 +108,18 @@ const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string, github: 
     done: null,
   }),
   paradev: paradevText,
+  // Herdr Desktop without herdr-core: it offers to install it, and InstaADE adds the sandbox
+  // once it is there.
+  herdr: ({ kind }) =>
+    kind === "installCore"
+      ? {
+          title: "Install herdr-core in Herdr Desktop",
+          steps: ["Install herdr-core when Herdr Desktop asks for it", "Click Open in Herdr here again"],
+          note: null,
+          copy: null,
+          done: null,
+        }
+      : null,
 };
 
 export const stepText = (step: NextStepView, connect = "Connect", github: GitHubHint = "details"): StepText | null =>

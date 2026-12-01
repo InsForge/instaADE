@@ -43,10 +43,10 @@ if (firstRun !== null) {
 /** Every ADE a Mac can have. The shared fixture has no Paradev, Paseo, Herdr or Amp. */
 const ADES = [
   ...fixture.ades,
-  { id: "paradev", name: "Paradev", shortName: "Paradev", version: "2.0.11", downloadUrl: "https://github.com/paradevai/paradev/releases/latest" },
-  { id: "paseo", name: "Paseo", shortName: "Paseo", version: "0.17.4", downloadUrl: "https://github.com/getpaseo/paseo/releases/latest" },
-  { id: "herdr", name: "Herdr", shortName: "Herdr", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse" },
-  { id: "amp", name: "Amp", shortName: "Amp", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse" },
+  { id: "paradev", name: "Paradev", shortName: "Paradev", version: "2.0.11", downloadUrl: "https://github.com/paradevai/paradev/releases/latest", app: null },
+  { id: "paseo", name: "Paseo", shortName: "Paseo", version: "0.17.4", downloadUrl: "https://github.com/getpaseo/paseo/releases/latest", app: null },
+  { id: "herdr", name: "Herdr", shortName: "Herdr", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse", app: null },
+  { id: "amp", name: "Amp", shortName: "Amp", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse", app: null },
 ] as AdeView[];
 
 /** `?step=paradev-repo` shows Paradev's repo step on dev-workspace (with `?github=signedIn`, its

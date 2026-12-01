@@ -80,6 +80,22 @@ export interface AdeView {
    * which run on the sandbox, the OpenSSH client's, such as "OpenSSH 10.3p1". */
   version: string | null;
   downloadUrl: string;
+  /** The ADE's own app that Open uses in place of the terminal (Herdr Desktop), when a copy with
+   * its identifier is on this computer, whether or not it passes its check. null when it is
+   * not, and for every ADE without one. */
+  app: AppView | null;
+}
+
+/** A terminal ADE's own app on this computer, as the back end last found it (Rust:
+ * `app::AppView`). Being here and passing the check are apart: Open uses only a verified app,
+ * and one that is not makes Open fail, so the terminal must stay one click away. */
+export interface AppView {
+  /** Such as "Herdr Desktop". */
+  name: string;
+  /** The version its bundle names; null when it does not read. */
+  version: string | null;
+  /** It passes its check (identifier and signature), so Open uses it. */
+  verified: boolean;
 }
 
 export interface SnapshotView {
@@ -120,7 +136,7 @@ export interface T3SwitchView {
 export interface NextStepView {
   sandboxId: string;
   ade: AdeId;
-  /** The alias of the sandbox's SSH host (Orca, Paseo). null for Paradev. */
+  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop). null for Paradev. */
   alias: string | null;
   /** What the user adds the host by in the app (Paseo's ssh://<alias>). It holds no token. */
   address: string | null;
@@ -128,8 +144,9 @@ export interface NextStepView {
    * project is ready on it, so every step is done. null: not followed. */
   seen: "notListed" | "listed" | "connected" | "ready" | null;
   /** Paradev's step once its host runs: addRepo once the sandbox's session opened, gitIdentity
-   * when the session needs git's name and email. null: the ADE's first step. */
-  kind: "addRepo" | "gitIdentity" | null;
+   * when the session needs git's name and email. Herdr's installCore when Herdr Desktop has no
+   * herdr-core yet. null: the ADE's first step. */
+  kind: "addRepo" | "gitIdentity" | "installCore" | null;
   /** addRepo: the repo the user chose in InstaADE and how its clone goes. null: none chosen
    * yet, or the user cancelled. */
   repo: RepoStepView | null;

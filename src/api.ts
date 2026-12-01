@@ -39,6 +39,9 @@ export const dismissProgress = () => invoke<void>("dismiss_progress");
 export const refreshAdes = () => invoke<void>("refresh_t3");
 /** Opens the sandbox in the ADE; a sandbox without it gets it first. */
 export const openInAde = (id: string, ade: AdeId) => invoke<void>("open_in_t3", { id, ade });
+/** Opens a terminal ADE (Herdr) on the sandbox in a terminal, even when its own app (Herdr
+ * Desktop) is on this computer. */
+export const openAdeInTerminal = (id: string, ade: AdeId) => invoke<void>("open_ade_in_terminal", { id, ade });
 /** Done on the next step in the ADE on the sandbox: it leaves state.nextSteps. */
 export const dismissNextStep = (id: string, ade: AdeId) => invoke<void>("dismiss_next_step", { id, ade });
 /** Hides the popover, also while a new next step holds it open. The steps stay. */

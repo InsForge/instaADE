@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import type { FormEvent } from "react";
 import type { createSandbox } from "./api";
-import { adeName, inTerminal } from "./ades";
+import { adeName, inTerminal, terminalApp } from "./ades";
 import type { Mode } from "./ades";
 import { thisComputer } from "./common";
 import type { Run } from "./common";
@@ -27,7 +27,11 @@ function setupText(state: AppState, mode: Mode): string | null {
   const name = adeName(state, mode);
   if (mode === "paradev") return `Sets the new sandbox up as a host with ${name}'s CLI, then opens a session on it. Without a signed-in CLI, you set it up in ${name}.`;
   if (mode === "paseo") return `Installs the ${name} daemon on the sandbox and opens ${name}, where you add the sandbox once.`;
-  if (inTerminal(mode)) return `Installs ${name} on the sandbox. Then it opens in a terminal on ${thisComputer()}.`;
+  if (inTerminal(mode)) {
+    // Herdr opens in Herdr Desktop when it is here.
+    const app = terminalApp(state, mode);
+    return `Installs ${name} on the sandbox. Then it opens in ${app ? app.name : `a terminal on ${thisComputer()}`}.`;
+  }
   return `Sets the sandbox up for ${name}. Then it opens in ${name}.`;
 }
 

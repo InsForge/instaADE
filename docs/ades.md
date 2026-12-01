@@ -19,13 +19,13 @@ The menu at the top picks the ADE your sandboxes open in. InstaADE keeps the pic
 
 ## Next steps
 
-For Orca, Paseo and a first Paradev setup that Paradev's CLI does not do, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. Once Paradev's host runs, its [session](#the-sandboxs-session) has a step too: bring your repo, or first give git a name and email. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
+For Orca, Paseo, a first Paradev setup that Paradev's CLI does not do, and Herdr Desktop without herdr-core, opening the ADE does not finish the job: you connect, add or set up the host in the ADE, or install herdr-core. Once Paradev's host runs, its [session](#the-sandboxs-session) has a step too: bring your repo, or first give git a name and email. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
 
 - The step stays through other actions and screens, and when the popover hides. It goes when you click **Done**, when the sandbox is deleted, and when you sign out or the account changes. InstaADE does not keep it when it quits.
 - While a new step of **Install**, **Reconnect** or a new sandbox waits, the popover stays open when the ADE takes the focus, on top of the ADE's window, so you can read the steps while you follow them. When you went on working in another window and the popover hid before the step came, the step shows it again, on top, without taking the focus from what you type in. A step that comes while the popover is on a screen without it, such as Settings, or for a sandbox of another workspace than the one shown, does neither, and a hold ends for good once its sandbox leaves the list.
 - **Escape** or the InstaADE icon hides the popover, and the step stays on the sandbox. While another app has the focus, click into the popover first, then press Escape. **Done**, or going to a screen without the step, such as Settings, lets the popover hide on blur again, unless an **Open** holds it.
 - Every **Open** in an ADE, from the popover or the tray menu, keeps the popover open when the ADE takes the focus, with or without a step, and does not take the focus. It holds on every screen of the popover until you click the InstaADE icon or press **Escape**. An Open that fails holds nothing. A repo that Paradev's repo step clones holds the popover the same way ([Bring your repo](#bring-your-repo)).
-- After **Done**, **Open in Orca**, **Open in Paseo** and **Open in Paradev** on that sandbox show the step no more until InstaADE quits. **Install** and **Reconnect** show it again. Paradev's set-up step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up. Its git step comes back on every **Open in Paradev** while the session cannot be made, and turns into the repo step once it can.
+- After **Done**, **Open in Orca**, **Open in Paseo**, **Open in Paradev** and **Open in Herdr** on that sandbox show the step no more until InstaADE quits. **Install** and **Reconnect** show it again. Paradev's set-up step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up. Its git step comes back on every **Open in Paradev** while the session cannot be made, and turns into the repo step once it can.
 - **Open** in the tray menu shows the popover when it leaves a step, without taking the focus from the ADE.
 - For Orca on macOS, InstaADE follows you through the steps: see [Following the steps in Orca](#following-the-steps-in-orca). Paseo and Paradev cannot be asked: Paseo's step waits for **Done**, Paradev's set-up step goes once its host runs, and its session steps wait for **Done** or the next **Open in Paradev**.
 - The copy buttons copy text that holds no token. Paradev's SSH address holds one, so its step has no copy button: **Install Paradev** copies the address again.
@@ -34,10 +34,10 @@ For Orca, Paseo and a first Paradev setup that Paradev's CLI does not do, openin
 
 InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each token lasts 30 days. InstaADE uses the stored one while it has more than a day left, else it makes a new one.
 
-- The **background token** is for an app that stays connected by itself and checks the connection every few seconds: cmux, Orca and Paseo. When instabox applies background tokens to the sandbox, the connections of this token do not wake the sandbox and do not count as activity. So an idle app does not keep the sandbox awake. An agent at work still keeps it awake, through the ADE's activity probe and the sandbox's terminals and CPU. InstaADE asks for this token with `background: true`. An instabox that does not know background tokens makes an ordinary token. InstaADE then uses that token in its place, and writes this to its log once.
+- The **background token** is for an app that stays connected by itself and checks the connection every few seconds: cmux, Orca, Paseo and Herdr Desktop. When instabox applies background tokens to the sandbox, the connections of this token do not wake the sandbox and do not count as activity. So an idle app does not keep the sandbox awake. An agent at work still keeps it awake, through the ADE's activity probe and the sandbox's terminals and CPU. InstaADE asks for this token with `background: true`. An instabox that does not know background tokens makes an ordinary token. InstaADE then uses that token in its place, and writes this to its log once.
 - The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Amp, Paradev's host setup (its CLI and its SSH address) and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
 
-The SSH host that Orca and Paseo use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
+The SSH host that Orca, Paseo and Herdr Desktop use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
 
 ## GitHub sign-in
 
@@ -246,7 +246,7 @@ The probe asks the daemon on `127.0.0.1:6767` with the Paseo CLI: `paseo ls` for
 
 ## Herdr
 
-Herdr is a terminal workspace manager for coding agents, with no desktop app. It runs on the sandbox, and InstaADE opens it in your terminal over SSH. Nothing of Herdr runs on your computer, and no app gets an SSH token.
+Herdr is a terminal workspace manager for coding agents. It runs on the sandbox, and InstaADE opens it in your terminal over SSH. Nothing of Herdr runs on your computer, and no app gets an SSH token. When [Herdr Desktop](#herdr-desktop), Herdr's own app, is on your Mac, **Open in Herdr** opens the sandbox there instead, and the terminal stays one click away.
 
 **Install Herdr** wakes the sandbox and runs one command on it:
 
@@ -273,6 +273,35 @@ InstaADE never updates Herdr on the sandbox. Run `herdr update` there to update 
 On your computer, InstaADE needs only the OpenSSH client: `/usr/bin/ssh` on macOS, and on Windows `ssh.exe` on the PATH, else in `System32\OpenSSH`. Settings shows its version next to Herdr. Without it, nothing wakes or changes, and InstaADE asks you to install the OpenSSH client.
 
 Herdr has no idle probe yet, so the sandbox sleeps by its terminals and CPU.
+
+### Herdr Desktop
+
+Herdr Desktop runs its terminals in herdr-core (`hc`), a background program on your Mac that reaches other machines over SSH and runs its own herdr-core there. When Herdr Desktop is on your Mac and passes its check, **Open in Herdr**, **Install Herdr**, **Reconnect** and a new sandbox in Herdr mode open the sandbox there instead of in a terminal. Each of them looks for Herdr Desktop and checks it before it touches the sandbox. When Herdr Desktop is here and fails its check, the flow stops there with the error: nothing wakes, is created, set up or marked. When it is not here, the flow ends in the terminal, also if Herdr Desktop turns up meanwhile. When it passes:
+
+1. InstaADE wakes the sandbox. Herdr Desktop's connection does not wake a paused one.
+2. It writes the sandbox as a host in `~/.ssh/instabox/config`, the same host as for [Orca](#orca), with the same `Include` line, token renewal and cleanup. The host holds the sandbox's [background token](#ssh-tokens): herdr-core stays connected by itself, so its connection does not keep the sandbox awake.
+3. It runs `hc machine ls --json`. When herdr-core has a machine whose target is the host's alias, such as one you added with Herdr Desktop's **Add machine**, InstaADE uses it. Else `hc machine add instabox-<name> --name=<sandbox name> --install --json` adds the host. herdr-core reaches the sandbox through it and copies herdr-core there when it has none. When the name is taken, InstaADE adds the host once more without a name, and herdr-core names the machine after the alias. InstaADE stops it after 5 minutes.
+4. It starts Herdr Desktop and shows the sandbox's space. `herdr-app ls` lists the spaces, and the first one on the machine is shown with `herdr-app do space.select`. Without one, `herdr-app do space.new` makes one in the sandbox's home, named after the sandbox. Herdr Desktop shows a machine's spaces only while herdr-core is connected to it, and answers only once its window is up. So InstaADE waits until `hc machine ls --json` says `connected` and the window answers, and tries every second for up to a minute.
+
+Neither CLI gets the token: ssh reads it from the host. Both run with only `HOME` and a short `PATH`, no input and a time limit. Of what they print, the error gets only the reason of a failure, without the token. **Install Herdr** still installs `herdr` on the sandbox, so the terminal works too.
+
+InstaADE uses only the real apps:
+
+- Herdr Desktop is `Herdr.app` in `/Applications` or `~/Applications`. Its bundle identifier must be `dev.herdr.app`, and `codesign` must find it signed with the Developer ID of Herdr, Inc. (team `2W9652Q7QR`). InstaADE checks it before the flow touches the sandbox, again before the token, and again after herdr-core ran, before it starts anything. `herdr-app` is the app's own executable, `Herdr.app/Contents/MacOS/Herdr`. Its calls that show the space run from the app checked last, with no new check before each call.
+- herdr-core is the file `~/.local/bin/herdr-core` leads to, where Herdr Desktop and Herdr's installer put it. It must be signed as `dev.herdr.core` by the same team. InstaADE runs that file by its own path. It checks it at the start of each of the two steps that use it: before it adds the sandbox as a machine, and before it shows the sandbox's space. It does not check it again before each call within a step (up to four calls to add the machine, and a call every second for up to a minute to show the space). So a herdr-core replaced in the seconds between those calls would run unchecked.
+
+What you may still do in Herdr Desktop:
+
+- Without herdr-core, InstaADE starts Herdr Desktop, which offers to install it, and the sandbox shows a [next step](#next-steps): install herdr-core when Herdr Desktop asks, then click **Open in Herdr** again.
+- The first time Herdr Desktop starts, it shows its own welcome (**Welcome to Herdr**) over the window. Close it or click through it.
+
+When Herdr Desktop or herdr-core fails its check, or a CLI fails or runs past its time, nothing opens in a terminal by itself. The error says why, in red. **Terminal** next to **Open** in the sandbox's details opens Herdr in your terminal, with the ordinary token, as without Herdr Desktop. It keeps the popover open as **Open** does. It shows while Herdr Desktop is here, also when Herdr Desktop fails its check: the sandbox's details then say it could not be verified, and Settings adds "not verified" after its version. InstaADE looks for Herdr Desktop at launch, every few minutes, at **Check again**, and at each **Open in Herdr**, so the button follows what the last Open found. When Herdr Desktop is gone during an Open, the error says to click **Open in Herdr** again, which then uses the terminal.
+
+Herdr Desktop's terminals run in herdr-core on the sandbox, not in the `herdr` that **Install Herdr** puts there. So a space in Herdr Desktop and Herdr's panes in the terminal are separate, each with its own agents, in the same files on the sandbox.
+
+When the sandbox pauses, Herdr Desktop shows its machine as unreachable, and **Open in Herdr** wakes it again. Herdr Desktop keeps the machine when you delete the sandbox in InstaADE: remove it in Herdr Desktop, or with `hc machine rm <name>`.
+
+Herdr Desktop ships for Macs with Apple silicon, Linux and Windows. InstaADE uses it on macOS only: herdr-core's own installer runs on Linux and macOS, and where the Windows app keeps its core was not checked. On Windows, Herdr opens in the terminal.
 
 ## Amp
 

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { T3_DOWNLOAD_URL } from "./api";
 import fixture from "./fixtures/state.json";
 import { modeKey, tipKey } from "./mode";
-import type { AdeView, AppState, NextStepView, SandboxView, UpdateView } from "./types";
+import type { AdeView, AppState, AppView, NextStepView, SandboxView, UpdateView } from "./types";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a), isTauri: () => true }));
@@ -28,7 +28,7 @@ const sample: AppState = {
   orgId: "org-me",
   tier: "free",
   t3: "0.1.10",
-  ades: [{ id: "t3", name: "T3 Code", shortName: "T3", version: "0.1.10", downloadUrl: T3_DOWNLOAD_URL }],
+  ades: [{ id: "t3", name: "T3 Code", shortName: "T3", version: "0.1.10", downloadUrl: T3_DOWNLOAD_URL, app: null }],
   sandboxes: [],
   sizes: [
     { vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" },
@@ -93,6 +93,7 @@ const cmuxAde: AdeView = {
   shortName: "cmux",
   version: "0.64.25",
   downloadUrl: "https://github.com/manaflow-ai/cmux/releases/latest",
+  app: null,
 };
 const orcaAde: AdeView = {
   id: "orca",
@@ -100,6 +101,7 @@ const orcaAde: AdeView = {
   shortName: "Orca",
   version: "1.4.269",
   downloadUrl: "https://github.com/stablyai/orca/releases/latest",
+  app: null,
 };
 /** A Mac with T3 Code and cmux. */
 const mac: Partial<AppState> = { ades: [t3Ade, cmuxAde] };
@@ -109,6 +111,7 @@ const paradevAde: AdeView = {
   shortName: "Paradev",
   version: "2.0.11",
   downloadUrl: "https://example.test/paradev/releases/latest",
+  app: null,
 };
 /** No T3 Code on this computer. */
 const noT3: Partial<AppState> = { t3: null, ades: [{ ...t3Ade, version: null }] };
@@ -1537,6 +1540,7 @@ const paseoAde: AdeView = {
   shortName: "Paseo",
   version: "0.17.4",
   downloadUrl: "https://github.com/getpaseo/paseo/releases/latest",
+  app: null,
 };
 
 test("Paseo in the switcher: its own entry, look and saved pick", async () => {
@@ -1635,7 +1639,10 @@ const herdrAde: AdeView = {
   shortName: "Herdr",
   version: "OpenSSH 10.3p1",
   downloadUrl: "https://example.test/openssh",
+  app: null,
 };
+/** Herdr Desktop on this Mac, passing its check. */
+const herdrDesktop: AppView = { name: "Herdr Desktop", version: "0.1.18", verified: true };
 
 test("Herdr in the switcher says what it needs on this Mac, and takes Herdr's look", async () => {
   show({ ades: [t3Ade, cmuxAde, orcaAde, paradevAde, herdrAde] }, [{}, { id: "b", name: "web", ades: ["herdr"], connected: false }]);
@@ -1703,6 +1710,94 @@ test("Herdr rows: Install sets it up and Open opens it, neither with a notice", 
   expect(menuItems()[0]).toBe("Install Herdr");
 });
 
+test("Herdr with Herdr Desktop: Open goes there, and Terminal in the details opens Terminal", async () => {
+  picked("herdr");
+  const desktop: AdeView = { ...herdrAde, app: herdrDesktop };
+  show({ ades: [t3Ade, desktop] }, [{ id: "b", name: "web", ades: ["herdr"], connected: false }], {
+    open_in_t3: () => null,
+    open_ade_in_terminal: () => null,
+  });
+  await userEvent.click(await screen.findByText("web"));
+  // The row says where Open goes, and Terminal is the second button.
+  expect(screen.getByText("Opens in Herdr Desktop")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Open in Herdr" }));
+  expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "herdr" });
+  const terminal = screen.getByRole("button", { name: "Open Herdr in Terminal" });
+  expect(terminal.textContent).toBe("Terminal");
+  expect(terminal.className).not.toContain("primary");
+  await userEvent.click(terminal);
+  expect(invoke).toHaveBeenCalledWith("open_ade_in_terminal", { id: "b", ade: "herdr" });
+  expect(calls("open_ade_in_terminal")).toHaveLength(1);
+  // The SSH section keeps its own Open in Terminal, the plain login.
+  expect(screen.getByRole("button", { name: "Open in Terminal" })).toBeTruthy();
+  // Settings names Herdr Desktop next to the OpenSSH client.
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const ades = within(screen.getByRole("list", { name: "ADEs on this Mac" }));
+  expect(ades.getAllByRole("listitem").map((li) => li.textContent).at(-1)).toBe("HerdrOpenSSH 10.3p1 · Herdr Desktop 0.1.18");
+});
+
+test("Herdr without Herdr Desktop opens in the terminal and has no Terminal button", async () => {
+  picked("herdr");
+  show({ ades: [t3Ade, herdrAde] }, [{ id: "b", name: "web", ades: ["herdr"], connected: false }]);
+  await userEvent.click(await screen.findByText("web"));
+  expect(screen.getByRole("button", { name: "Open in Herdr" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Open Herdr in Terminal" })).toBeNull();
+  expect(screen.queryByText(/Opens in Herdr Desktop/)).toBeNull();
+});
+
+test("a Herdr Desktop that fails shows why in red, and Terminal stays one click away", async () => {
+  picked("herdr");
+  const message =
+    "Herdr Desktop could not add the sandbox: cannot reach instabox-web. To use the terminal, click Terminal next to Herdr in the sandbox's details.";
+  show({ ades: [t3Ade, { ...herdrAde, app: herdrDesktop }] }, [{ id: "b", name: "web", ades: ["herdr"], connected: false }], {
+    open_in_t3: () => Promise.reject({ kind: "other", message }),
+    open_ade_in_terminal: () => null,
+  });
+  await userEvent.click(await screen.findByText("web"));
+  await userEvent.click(screen.getByRole("button", { name: "Open in Herdr" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe(message);
+  expect(alert.className).toContain("danger");
+  // Nothing opened in Terminal by itself; the button does it.
+  expect(calls("open_ade_in_terminal")).toHaveLength(0);
+  await userEvent.click(screen.getByRole("button", { name: "Open Herdr in Terminal" }));
+  expect(calls("open_ade_in_terminal")).toHaveLength(1);
+  await act(async () => {});
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a Herdr Desktop that fails its signature check still has the Terminal button its error names", async () => {
+  picked("herdr");
+  const message =
+    "Could not verify the Herdr Desktop app. Install it again from its official download. To use the terminal, click Terminal next to Herdr in the sandbox's details.";
+  show({ ades: [t3Ade, { ...herdrAde, app: { ...herdrDesktop, verified: false } }] }, [{ id: "b", name: "web", ades: ["herdr"], connected: false }], {
+    open_in_t3: () => Promise.reject({ kind: "other", message }),
+    open_ade_in_terminal: () => null,
+  });
+  await userEvent.click(await screen.findByText("web"));
+  // The row says it is here but not verified, instead of where Open goes.
+  expect(screen.getByText("Herdr Desktop could not be verified")).toBeTruthy();
+  expect(screen.queryByText("Opens in Herdr Desktop")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Open in Herdr" }));
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  // The button the error names is on screen, and opens Herdr in Terminal.
+  await userEvent.click(screen.getByRole("button", { name: "Open Herdr in Terminal" }));
+  expect(invoke).toHaveBeenCalledWith("open_ade_in_terminal", { id: "b", ade: "herdr" });
+  // Settings says so too.
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const ades = within(screen.getByRole("list", { name: "ADEs on this Mac" }));
+  expect(ades.getAllByRole("listitem").map((li) => li.textContent).at(-1)).toBe("HerdrOpenSSH 10.3p1 · Herdr Desktop 0.1.18, not verified");
+});
+
+test("a new sandbox in Herdr mode with Herdr Desktop says it opens there", async () => {
+  picked("herdr");
+  show({ ades: [t3Ade, { ...herdrAde, app: herdrDesktop }], tier: "pro" }, [{}]);
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  expect(screen.getByText("Installs Herdr on the sandbox. Then it opens in Herdr Desktop.")).toBeTruthy();
+});
+
 test("a new sandbox in Herdr mode says it installs Herdr and opens a terminal", async () => {
   picked("herdr");
   show({ ades: [t3Ade, herdrAde], tier: "pro" }, [{}], { create_sandbox: () => null });
@@ -1737,6 +1832,7 @@ const ampAde: AdeView = {
   shortName: "Amp",
   version: "OpenSSH 10.3p1",
   downloadUrl: "https://example.test/openssh",
+  app: null,
 };
 
 test("Amp in the switcher says what it needs on this Mac, and takes Amp's look", async () => {

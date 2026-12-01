@@ -71,9 +71,10 @@ Every **Open in** wakes the sandbox first.
 - **[Paseo](docs/ades.md#paseo)** · macOS, Windows
   - Installs the Paseo daemon on the sandbox, adds it as an SSH host and starts Paseo. On macOS it copies the address; on Windows, click **Copy** on the sandbox's next step in InstaADE.
   - First time: finish or skip Paseo's setup, then open **Settings** → **Switch host** → **Add host** → **Remote SSH** and paste the address.
-- **[Herdr](docs/ades.md#herdr)** · no app, runs in your terminal
+- **[Herdr](docs/ades.md#herdr)** · runs in your terminal, or in Herdr Desktop (macOS)
   - Installs Herdr on the sandbox and opens it in your terminal over SSH.
   - Closing the terminal leaves Herdr and its agents running. The next **Open in Herdr** attaches again.
+  - With [Herdr Desktop](docs/ades.md#herdr-desktop) on your Mac, **Open in Herdr** adds the sandbox as a machine there and opens its space. **Terminal** in the sandbox's details still opens Herdr in your terminal.
 - **[Amp](docs/ades.md#amp)** · no app, runs in your terminal
   - Installs Amp on the sandbox and opens it in your terminal over SSH.
   - First time: press `y` when Amp asks to log in, open the link it shows on your computer, sign in and check the code.

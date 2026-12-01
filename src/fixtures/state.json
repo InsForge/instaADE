@@ -25,21 +25,24 @@
       "name": "T3 Code",
       "shortName": "T3",
       "version": "0.1.10",
-      "downloadUrl": "https://github.com/pingdotgg/t3code/releases/latest"
+      "downloadUrl": "https://github.com/pingdotgg/t3code/releases/latest",
+      "app": null
     },
     {
       "id": "cmux",
       "name": "cmux",
       "shortName": "cmux",
       "version": "0.64.25",
-      "downloadUrl": "https://github.com/manaflow-ai/cmux/releases/latest"
+      "downloadUrl": "https://github.com/manaflow-ai/cmux/releases/latest",
+      "app": null
     },
     {
       "id": "orca",
       "name": "Orca",
       "shortName": "Orca",
       "version": "1.4.269",
-      "downloadUrl": "https://github.com/stablyai/orca/releases/latest"
+      "downloadUrl": "https://github.com/stablyai/orca/releases/latest",
+      "app": null
     }
   ],
   "sandboxes": [

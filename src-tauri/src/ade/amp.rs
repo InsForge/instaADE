@@ -17,7 +17,11 @@ pub const PLATFORMS: &[Platform] = &[Platform::MacOs, Platform::Windows];
 /// Amp takes no links from InstaADE, so the app opens none for it.
 pub const URL_SCHEME: &str = "";
 
-pub const TERMINAL: Terminal = Terminal { command: "amp" };
+/// Amp has no app of its own that InstaADE opens: it always opens in the terminal.
+pub const TERMINAL: Terminal = Terminal {
+    command: "amp",
+    app: None,
+};
 
 /// What the app says when this computer has no OpenSSH client.
 pub const MISSING: &str =

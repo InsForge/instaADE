@@ -1,15 +1,16 @@
-//! Herdr, a terminal workspace manager for coding agents. It has no desktop app: it runs on the
-//! sandbox, in a terminal. InstaADE installs it there with Herdr's own install script, then
-//! opens the user's terminal with an SSH session that starts `herdr` on the sandbox. Herdr keeps
-//! its panes in a server on the sandbox, so closing the terminal leaves the agents running, and
-//! the next Open attaches to them again.
+//! Herdr, a terminal workspace manager for coding agents. It runs on the sandbox, in a
+//! terminal. InstaADE installs it there with Herdr's own install script, then opens the user's
+//! terminal with an SSH session that starts `herdr` on the sandbox. Herdr keeps its panes in a
+//! server on the sandbox, so closing the terminal leaves the agents running, and the next Open
+//! attaches to them again. When Herdr Desktop is on this computer, Open uses it instead
+//! (`herdr_desktop`), and the terminal stays one click away.
 //! On this computer: the OpenSSH client that the terminal runs, and its version.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::ade::{Platform, Terminal};
+use crate::ade::{Platform, Terminal, herdr_desktop};
 use crate::process::{RunError, command, run_bounded};
 
 pub const ID: &str = "herdr";
@@ -24,7 +25,10 @@ pub const DOWNLOAD_URL: &str =
 /// Herdr takes no links, so the app opens none for it.
 pub const URL_SCHEME: &str = "";
 
-pub const TERMINAL: Terminal = Terminal { command: "herdr" };
+pub const TERMINAL: Terminal = Terminal {
+    command: "herdr",
+    app: Some(herdr_desktop::APP),
+};
 
 /// What the app says when this computer has no OpenSSH client.
 pub const MISSING: &str = "Herdr opens in a terminal over SSH, and this computer has no OpenSSH client. Install it first.";
