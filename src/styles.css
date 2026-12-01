@@ -225,14 +225,44 @@ pre {
   margin-block: auto;
 }
 
+/* No sandboxes yet: the ADE's logo, then the steps to a first prompt. */
+.empty.first-sandbox {
+  padding: 40px 24px 24px;
+}
+.first-sandbox > .ade-logo {
+  border-radius: 8px;
+}
+.first-sandbox > .ade-logo img { width: 26px; height: 26px; }
+.first-sandbox > .ade-logo[data-ade="t3"] img { width: 23px; }
+.first-sandbox > .ade-logo[data-ade="cmux"] img { width: 40px; height: 40px; }
+.first-sandbox > .ade-logo[data-ade="herdr"] img { width: 100%; height: 100%; }
+.empty .first-steps {
+  align-self: stretch;
+  gap: 8px;
+  padding: 12px 12px 12px 32px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  text-align: left;
+  font-size: 12px;
+}
+
+/* The switcher names the ADE, on a bordered button. */
 .ade-picker {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: 0;
-  background: transparent;
+  gap: 6px;
+  height: 28px;
+  padding: 0 2px 0 4px;
+  border: 1px solid var(--control);
+  border-radius: var(--radius);
+  background: rgba(0, 0, 0, 0.3);
+}
+
+.ade-picker-name {
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .ade-picker > img,
@@ -1443,7 +1473,7 @@ pre.banner-text {
   gap: 8px;
 }
 
-/* ADEs: the switcher, badges, the first-run card, the switch hint and the chips */
+/* ADEs: the switcher, badges, the first-run picker and tip, and the chips */
 .ade-badge {
   display: inline-flex;
   align-items: center;
@@ -1513,30 +1543,95 @@ pre.banner-text {
   color: var(--muted);
   white-space: nowrap;
 }
-.ade-card {
+/* The first-run picker: the switcher's menu, full size on a screen of its own. */
+.pick-ade {
+  padding: 4px 10px 10px;
+}
+.pick-ade-head {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  margin: 14px 10px 14px 14px;
-  padding: 12px;
-  background: var(--raised);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-.ade-card-badges {
-  display: flex;
   gap: 4px;
+  padding: 6px 4px 14px;
 }
-.ade-card-text {
+.main-view .pick-ade-head .list-title {
+  font-size: 15px;
+  line-height: 20px;
+}
+.pick-ade-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  line-height: 16px;
+  padding: 4px;
+  background: var(--menu);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
 }
-.ade-card-buttons {
+.pick-ade-row {
+  position: relative;
+  display: flex;
+}
+/* The download tag sits on the row's right end, next to the row's button and not in it. */
+.pick-ade-row.has-get .ade-item {
+  padding-right: 64px;
+}
+.pick-ade-get {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  transform: translateY(-50%);
+  background: transparent;
+  cursor: pointer;
+}
+.pick-ade-get:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.pick-ade-get:focus-visible {
+  outline: 2px solid var(--muted);
+  outline-offset: 2px;
+}
+/* The switcher and its one-time tip. */
+.ade-switch {
+  position: relative;
+  display: flex;
+}
+/* The tip, drawn like the switcher's menu: left of the switcher, at its height, and no taller
+   than the bar. So it never covers New sandbox, under the switcher. */
+.ade-tip {
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 10px);
+  z-index: 6;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  padding: 5px 6px 5px 10px;
+  background: var(--menu);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  font-size: 12px;
+  line-height: 15px;
+  white-space: nowrap;
+  transform: translateY(-50%);
+  pointer-events: auto;
+}
+/* Two lines, so the tip fits left of the switcher. */
+.ade-tip > .strong {
+  width: 90px;
+  white-space: normal;
+  text-wrap: balance;
+}
+.ade-tip-arrow {
+  position: absolute;
+  top: 50%;
+  right: -6px;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  background: var(--menu);
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  border-right: 1px solid rgba(255, 255, 255, 0.12);
+  transform: rotate(45deg);
 }
 /* The free plan's limits under a sandbox's details. */
 .free-line {

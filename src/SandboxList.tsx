@@ -2,8 +2,8 @@ import { useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
 import { agentSignIn, isBrowserPreview, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
 import type { Agent } from "./api";
-import { AdeMissing, ConnectAdeCard } from "./AdeCards";
-import { adeName, connectedHere, hasAde, localAde } from "./ades";
+import { AdeMissing } from "./AdeCards";
+import { AdeBadge, adeName, connectedHere, hasAde, localAde } from "./ades";
 import type { Mode } from "./ades";
 import { AGENTS, agentKey, BUSY, cap, isAsleep, Line, openExternal, StateDot, stateLabel, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
@@ -201,6 +201,37 @@ function PendingRow({
   );
 }
 
+/** The list without sandboxes: the steps from a new sandbox to a first prompt, in the mode. */
+function FirstSandbox({ state, mode, onNew }: { state: AppState; mode: Mode; onNew: () => void }) {
+  const name = mode === "instabox" ? null : adeName(state, mode);
+  const steps = [
+    "Create a sandbox",
+    name ? `Connect it in ${name}` : "Open it in Terminal or over SSH",
+    "Sign in Claude Code or Codex",
+    "Send your first prompt",
+  ];
+  return (
+    <div className="empty first-sandbox">
+      {mode !== "instabox" && <AdeBadge id={mode} size={36} />}
+      <div className="empty-copy">
+        <h1 className="list-title">Create your first sandbox</h1>
+        {name && <p>{`It opens in ${name} as soon as it is ready.`}</p>}
+      </div>
+      <ol className="dialog-steps first-steps">
+        {steps.map((step) => (
+          <li key={step} className="soft">
+            {step}
+          </li>
+        ))}
+      </ol>
+      <button className="btn primary" onClick={onNew}>
+        <Plus />
+        New sandbox
+      </button>
+    </div>
+  );
+}
+
 interface Props extends ListActions {
   /** The main header and the banners, drawn above the sandbox heading. */
   header: ReactNode;
@@ -211,17 +242,13 @@ interface Props extends ListActions {
   agents: AgentCache;
   pending: PendingCreate | null;
   menuFor: string | null;
-  /** Plain Instabox before any pick: offer an ADE. */
-  firstRun: boolean;
   onNew: () => void;
   onSettings: () => void;
-  onPickAde: () => void;
-  onNotNow: () => void;
 }
 
 export default function SandboxList(props: Props) {
-  const { header, showHero = false, state, run, mode, agents, pending, menuFor, firstRun } = props;
-  const { onNew, onSettings, onPickAde, onNotNow, onConnect } = props;
+  const { header, showHero = false, state, run, mode, agents, pending, menuFor } = props;
+  const { onNew, onSettings, onConnect } = props;
   const offered = updateOffered(state.update);
   const p = state.progress;
   const showPending = p !== null && !state.sandboxes.some((s) => s.id === p.machineId);
@@ -258,16 +285,8 @@ export default function SandboxList(props: Props) {
           </>
         )}
         {empty ? (
-          <div className="empty">
-            <div className="empty-copy">
-              <h1 className="list-title">No sandboxes</h1>
-              <p>{mode === "instabox" ? "Create one to get started." : `Create one and open it in ${adeName(state, mode)}.`}</p>
-            </div>
-            <button className="btn primary" onClick={onNew}>
-              <Plus />
-              New sandbox
-            </button>
-          </div>
+          // Until the account is known, its sandboxes are too: nothing is said about none.
+          state.login !== null && <FirstSandbox state={state} mode={mode} onNew={onNew} />
         ) : (
           <ul className="rows">
             {showPending && <PendingRow state={state} run={run} mode={mode} pending={pending} onConnect={onConnect} />}
@@ -276,7 +295,6 @@ export default function SandboxList(props: Props) {
             ))}
           </ul>
         )}
-        {mode === "instabox" && firstRun && <ConnectAdeCard state={state} onConnect={onPickAde} onNotNow={onNotNow} />}
       </div>
       {mode !== "instabox" && missing && (
         <div className="ade-install-notice">

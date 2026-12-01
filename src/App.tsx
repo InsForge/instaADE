@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { connectSandbox, createSandbox, getState, hidePopover, onState, openInAde, openRepo, setScreen, toErrorView } from "./api";
+import AdePicker from "./AdePicker";
 import type { Mode } from "./ades";
 import { agentKey } from "./common";
 import type { AgentCache, OnAgentStatus } from "./common";
@@ -8,7 +9,7 @@ import ErrorNotice from "./ErrorNotice";
 import AppBackground from "./hero/AppBackground";
 import { Back } from "./icons";
 import MainHeader from "./MainHeader";
-import { useMode } from "./mode";
+import { useMode, useTip } from "./mode";
 import NewSandbox from "./NewSandbox";
 import { stepKey } from "./NextSteps";
 import type { CreateArgs } from "./NewSandbox";
@@ -50,7 +51,8 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const [pending, setPending] = useState<PendingCreate | null>(null);
   const [switcher, setSwitcher] = useState(false);
   const root = useRef<HTMLElement>(null);
-  const { mode, picked, choose } = useMode(state);
+  const { mode, ask, choose } = useMode(state);
+  const tip = useTip(state?.login ?? null);
 
   useEffect(() => {
     let off: (() => void) | undefined;
@@ -132,6 +134,16 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   }, []);
 
   const closeMenu = useCallback(() => setMenu(null), []);
+  // Opening the switcher shows what the tip says, so the tip is done. Stable, since the open
+  // menu sets its listeners up again on each new one.
+  const dismissTip = tip.dismiss;
+  const openSwitcher = useCallback(
+    (open: boolean) => {
+      if (open) dismissTip();
+      setSwitcher(open);
+    },
+    [dismissTip],
+  );
 
   // A sandbox that is gone takes its details, its repo picker and its menu with it.
   const has = (id: string) => !!state?.sandboxes.some((s) => s.id === id);
@@ -148,8 +160,9 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
 
   const error = failure ?? state.error;
   const signedOut = !state.signedIn || error?.kind === "signedOut";
-  // Only sign-in is a screen of its own: an ADE is offered in the list, never required.
+  // Sign-in is a screen of its own, and so is the picker that asks once where the user codes.
   const needSetup = signedOut;
+  const picking = !needSetup && ask;
   const current: View = detailsGone ? { name: "list" } : view;
   const sandbox = current.name === "details" || current.name === "repos" ? state.sandboxes.find((s) => s.id === current.id) : undefined;
 
@@ -158,7 +171,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const p = state.progress;
   const pe = p?.error;
   const progressShown =
-    !needSetup && p !== null && (current.name === "list" || current.name === "new" || (current.name === "details" && p.machineId === current.id));
+    !needSetup && !picking && p !== null && (current.name === "list" || current.name === "new" || (current.name === "details" && p.machineId === current.id));
   const progressOwnsError = progressShown && sameError(pe, error);
 
   const go = (v: View) => {
@@ -207,7 +220,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const showError = !!error && error.kind !== "signedOut" && !progressOwnsError;
   const showNotice = !!notice && !needSetup;
 
-  const isList = !needSetup && current.name === "list";
+  const isList = !needSetup && !picking && current.name === "list";
   // Sign-in has no header: it draws its own brand block. The list's header scrolls with it.
   let header = null;
   if (isList) {
@@ -216,12 +229,14 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         state={state}
         mode={mode}
         switcherOpen={switcher}
-        onSwitcherOpenChange={setSwitcher}
+        onSwitcherOpenChange={openSwitcher}
         onChoose={pickMode}
+        tip={tip.shown}
+        onTipDone={tip.dismiss}
         showHero={showHero}
       />
     );
-  } else if (!needSetup) {
+  } else if (!needSetup && !picking) {
     const title =
       current.name === "new"
         ? "New sandbox"
@@ -256,6 +271,8 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   let body;
   if (needSetup) {
     body = <Setup state={state} run={run} />;
+  } else if (picking) {
+    body = <AdePicker state={state} banners={banners} onContinue={pickMode} />;
   } else if (current.name === "new") {
     body = <NewSandbox state={state} run={run} mode={mode} onConnect={connect} onCreate={create} onBack={back} />;
   } else if (current.name === "settings") {
@@ -288,7 +305,6 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         agents={agents}
         pending={pending}
         menuFor={menu?.id ?? null}
-        firstRun={!picked}
         onNew={() => go({ name: "new" })}
         onSettings={() => go({ name: "settings" })}
         onOpen={open}
@@ -297,23 +313,23 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         onChooseRepo={chooseRepo}
         onMenu={toggleMenu}
         onAgentStatus={onAgentStatus}
-        onPickAde={() => setSwitcher(true)}
-        onNotNow={() => choose("instabox")}
       />
     );
   }
 
   const menuSandbox = menu && !needSetup && (current.name === "list" || current.name === "details") ? state.sandboxes.find((s) => s.id === menu.id) : undefined;
   const ambient = !needSetup && !showHero;
+  // The picker keeps the plain look until the pick is saved.
+  const shownMode = needSetup || picking ? "instabox" : mode;
   return (
     <main
-      className={`popover${needSetup ? " sign-in-view" : isList ? " main-view" : ""}${ambient ? " ambient-view" : ""}`}
+      className={`popover${needSetup ? " sign-in-view" : isList || picking ? " main-view" : ""}${ambient ? " ambient-view" : ""}`}
       ref={root}
-      data-mode={needSetup ? "instabox" : mode}
+      data-mode={shownMode}
     >
-      {ambient && <AppBackground mode={mode} />}
+      {ambient && <AppBackground mode={shownMode} />}
       {!isList && header}
-      {!isList && banners}
+      {!isList && !picking && banners}
       {body}
       {menu && menuSandbox && root.current && (
         <SandboxMenu

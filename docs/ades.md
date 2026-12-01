@@ -8,15 +8,25 @@ Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which t
 
 After Claude Code signs in on a sandbox, and in the background at each Open in cmux, Orca, Paradev or Herdr while it is signed in, InstaADE sets `hasCompletedOnboarding` in `~/.claude.json` there, so `claude` in a terminal does not ask to log in again.
 
+## Picking an ADE
+
+The menu at the top picks the ADE your sandboxes open in. InstaADE keeps the pick on this computer, for each instabox account.
+
+- When an account has no pick on this computer, InstaADE asks where you code before it shows the list, such as right after the first sign-in. The ADEs on this computer come first. An ADE that is not here has **Get it**, which opens its download page and does not pick it. **No ADE**, picked at first, shows sandboxes only, with SSH.
+- An account with no pick that has a sandbox with T3 (set up by Instabox 0.1.x) is not asked: InstaADE picks T3 Code for it. T3 Code on this computer alone picks nothing.
+- When the app of the picked ADE is not on this computer, the list says so and offers its download. A pick of an ADE this computer does not run, such as cmux on Windows, shows No ADE.
+- A tip left of the menu points at it once. **Got it**, or opening the menu, ends it on this computer.
+
 ## Next steps
 
 For Orca, Paseo and a first Paradev setup that Paradev's CLI does not do, opening the ADE does not finish the job: you connect, add or set up the host in the ADE. Once Paradev's host runs, its [session](#the-sandboxs-session) has a step too: bring your repo, or first give git a name and email. InstaADE then puts the next step on the sandbox, under its row and at the top of its details: numbered steps, **Copy** for the host name (Orca) or the address (Paseo), and **Done**.
 
 - The step stays through other actions and screens, and when the popover hides. It goes when you click **Done**, when the sandbox is deleted, and when you sign out or the account changes. InstaADE does not keep it when it quits.
 - While a new step of **Install**, **Reconnect** or a new sandbox waits, the popover stays open when the ADE takes the focus, on top of the ADE's window, so you can read the steps while you follow them. When you went on working in another window and the popover hid before the step came, the step shows it again, on top, without taking the focus from what you type in. A step that comes while the popover is on a screen without it, such as Settings, or for a sandbox of another workspace than the one shown, does neither, and a hold ends for good once its sandbox leaves the list.
-- **Escape** or the InstaADE icon hides the popover, and the step stays on the sandbox. While another app has the focus, click into the popover first, then press Escape. **Done**, or going to a screen without the step, such as Settings, lets the popover hide on blur again. **Open** never shows the popover or keeps it open.
+- **Escape** or the InstaADE icon hides the popover, and the step stays on the sandbox. While another app has the focus, click into the popover first, then press Escape. **Done**, or going to a screen without the step, such as Settings, lets the popover hide on blur again, unless an **Open** holds it.
+- Every **Open** in an ADE, from the popover or the tray menu, keeps the popover open when the ADE takes the focus, with or without a step, and does not take the focus. It holds on every screen of the popover until you click the InstaADE icon or press **Escape**. An Open that fails holds nothing. A repo that Paradev's repo step clones holds the popover the same way ([Bring your repo](#bring-your-repo)).
 - After **Done**, **Open in Orca**, **Open in Paseo** and **Open in Paradev** on that sandbox show the step no more until InstaADE quits. **Install** and **Reconnect** show it again. Paradev's set-up step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up. Its git step comes back on every **Open in Paradev** while the session cannot be made, and turns into the repo step once it can.
-- **Open** in the tray menu shows the popover when it leaves a step.
+- **Open** in the tray menu shows the popover when it leaves a step, without taking the focus from the ADE.
 - For Orca on macOS, InstaADE follows you through the steps: see [Following the steps in Orca](#following-the-steps-in-orca). Paseo and Paradev cannot be asked: Paseo's step waits for **Done**, Paradev's set-up step goes once its host runs, and its session steps wait for **Done** or the next **Open in Paradev**.
 - The copy buttons copy text that holds no token. Paradev's SSH address holds one, so its step has no copy button: **Install Paradev** copies the address again.
 
@@ -183,6 +193,7 @@ Paradev's own **Add project** → **Clone from URL** clones onto your Mac, never
    3. InstaADE checks the Paradev app again, then opens `superset://new-workspace?host=<host id>&projectId=<project id>`. As for the session's link, it opens it by its path, only in the same app whose CLI gave the project id, at a version read before and after the CLI and found equal. It takes the project id only as a UUID in lowercase hex.
 
 - While the CLI works, the step shows the repo, a bar and **Cancel**. The CLI gives no percentage, so the bar only shows that it works. InstaADE stops the CLI after 10 minutes.
+- From the click on, the clone holds the popover as an **Open** does, so it stays when Paradev takes the focus. A clone that fails or is cancelled holds nothing.
 - **Cancel** stops the CLI at once. Paradev's host on the sandbox may still finish a clone that the CLI started. When you choose that repo again, InstaADE finds its project.
 - Once Paradev opens the repo, the step turns green, until you click **Done**. **Choose another repo** opens the list again.
 - An error shows in red, in the step or in the list, and you choose again from there: GitHub not signed in, a list that failed, a CLI that failed or ran past its time, or a Paradev app that changed while the CLI ran.
