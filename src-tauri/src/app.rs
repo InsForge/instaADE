@@ -501,6 +501,9 @@ impl Github {
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
     pub signed_in: bool,
+    /// From launch until the app has read the saved sign-in: `signed_in` is not known yet, so
+    /// the UI shows neither the sign-in nor the list. Any account change ends it too.
+    pub starting: bool,
     pub login: Option<String>,
     /// The code to match on the sign-in page, while a sign-in waits.
     pub sign_in_code: Option<String>,
@@ -990,7 +993,8 @@ impl AppState {
         }
     }
 
-    /// The state after sign-out: what belongs to the account is gone.
+    /// The state after sign-out: what belongs to the account is gone. The launch is over
+    /// (`starting`), since the account is known.
     pub fn signed_out(&self) -> AppState {
         AppState {
             t3: self.t3.clone(),
@@ -1577,8 +1581,12 @@ impl Core {
         emit: Emitter,
         home: PathBuf,
     ) -> Core {
-        // The connected set is per user: it loads once the account is known (refresh).
-        let mut state = AppState::default();
+        // The connected set is per user: it loads once the account is known (refresh). The
+        // state is starting until `start` has read the saved sign-in.
+        let mut state = AppState {
+            starting: true,
+            ..AppState::default()
+        };
         for ade in ade::local() {
             state.set_desktop(ade, None);
         }
@@ -2146,6 +2154,20 @@ impl Core {
     // ---- launch and refresh ----
 
     pub async fn start(self: &Arc<Self>) {
+        let base = self.base.clone();
+        self.start_with(move || Session::load(&base)).await;
+    }
+
+    /// `start` with `load`, the read of the saved session. The state is `starting` until the
+    /// session is in place, or the read finds none or fails.
+    async fn start_with(self: &Arc<Self>, load: impl FnOnce() -> Option<Session> + Send + 'static) {
+        let since = self.account();
+        let session = tokio::task::spawn_blocking(load).await.ok().flatten();
+        if session.is_none() {
+            // Nothing saved, or the keychain did not read: the sign-in shows now, not once the
+            // apps are found.
+            self.update(|i| i.state.starting = false);
+        }
         let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
         self.update(|i| {
             for (ade, v) in found {
@@ -2155,12 +2177,8 @@ impl Core {
                 i.state.set_app(ade, v);
             }
         });
-        let since = self.account();
-        let base = self.base.clone();
-        let session = tokio::task::spawn_blocking(move || Session::load(&base))
-            .await
-            .ok()
-            .flatten();
+        // Installing the session ends `starting` (`transition`), and so does any other account
+        // change that came first.
         if let Some(s) = session
             && self.install_session(s, since)
         {
@@ -5841,6 +5859,7 @@ mod tests {
             .collect();
         let want: std::collections::BTreeSet<&str> = [
             "signedIn",
+            "starting",
             "login",
             "signInCode",
             "orgs",
@@ -6198,6 +6217,82 @@ mod tests {
         .unwrap();
         core.install_signed_in(session, core.account()).unwrap();
         core.update(|i| i.data.me = Some(Me { user_id, ..me() }));
+    }
+
+    /// A new core on `base` and every state it emits, as the popover gets them.
+    fn launching_core(base: &Url) -> (Arc<Core>, Arc<Mutex<Vec<AppState>>>) {
+        let emitted = Arc::new(Mutex::new(Vec::<AppState>::new()));
+        let sink = emitted.clone();
+        let core = Arc::new(Core::new(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            Arc::new(MemoryConnectedStore::default()),
+            Arc::new(|_, _| Ok(())),
+            Arc::new(move |s: &AppState| sink.lock().unwrap().push(s.clone())),
+            PathBuf::from("/nonexistent"),
+        ));
+        (core, emitted)
+    }
+
+    /// A launch, such as the restart after an update, with a saved session that reads slowly,
+    /// as the keychain can: until the session is in place the state is starting, never signed
+    /// out, so the popover never shows the sign-in to a signed-in user.
+    #[tokio::test]
+    async fn a_launch_with_a_saved_session_is_starting_until_it_is_in_place() {
+        let (_server, base) = listing_server().await;
+        let (core, emitted) = launching_core(&base);
+        let s = core.state();
+        assert!(s.starting && !s.signed_in, "get_state at launch");
+        let b = base.clone();
+        core.start_with(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            Session::load_from(
+                &b,
+                Some("ibk_test".into()),
+                Arc::new(MemoryStore::default()),
+            )
+        })
+        .await;
+        let states = emitted.lock().unwrap().clone();
+        assert!(!states.is_empty());
+        assert!(
+            states.iter().all(|s| s.starting || s.signed_in),
+            "a state with the sign-in: {states:?}"
+        );
+        let s = core.state();
+        assert!(s.signed_in && !s.starting);
+    }
+
+    /// A launch with no saved session, or whose keychain does not read, shows the sign-in in
+    /// its first state, before the apps on this computer are found, and never stays starting.
+    #[tokio::test]
+    async fn a_launch_without_a_saved_session_shows_the_sign_in_at_once() {
+        struct Unreadable;
+        impl TokenStore for Unreadable {
+            fn load(&self) -> std::result::Result<Option<Tokens>, String> {
+                Err("access denied".into())
+            }
+            fn save(&self, _: &Tokens) -> std::result::Result<(), String> {
+                Err("access denied".into())
+            }
+            fn clear(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+        let (_server, base) = listing_server().await;
+        let stores: [Arc<dyn TokenStore>; 2] =
+            [Arc::new(MemoryStore::default()), Arc::new(Unreadable)];
+        for store in stores {
+            let (core, emitted) = launching_core(&base);
+            let b = base.clone();
+            core.start_with(move || Session::load_from(&b, None, store))
+                .await;
+            let first = emitted.lock().unwrap()[0].clone();
+            assert!(!first.starting && !first.signed_in, "{first:?}");
+            let s = core.state();
+            assert!(!s.starting && !s.signed_in);
+        }
     }
 
     #[tokio::test]

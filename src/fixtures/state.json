@@ -1,5 +1,6 @@
 {
   "signedIn": true,
+  "starting": false,
   "login": "alex",
   "signInCode": null,
   "orgs": [

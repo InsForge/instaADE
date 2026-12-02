@@ -9,6 +9,7 @@ describe("AppState fixture", () => {
     expect(Object.keys(state).sort()).toEqual(
       [
         "signedIn",
+        "starting",
         "login",
         "signInCode",
         "orgs",
