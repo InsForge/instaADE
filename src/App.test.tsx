@@ -22,6 +22,7 @@ import App from "./App";
 /** Typed literal: tsc checks every nested field against AppState. */
 const sample: AppState = {
   signedIn: true,
+  starting: false,
   login: "alex",
   signInCode: null,
   orgs: [{ id: "org-me", name: "org-me", tier: "free", personal: true }],
@@ -1170,6 +1171,38 @@ test("sign-in screen shows the device code", async () => {
   show({ signedIn: false, signInCode: "ABCD-1234" });
   expect(await screen.findByText("ABCD-1234")).toBeTruthy();
   expect(screen.getByText(/Waiting for sign-in in your browser/)).toBeTruthy();
+});
+
+// ---- launch ----
+
+/** The state at launch, such as the restart after an update, before the saved sign-in is read. */
+const launching: Partial<AppState> = { signedIn: false, login: null, starting: true };
+const signInButton = () => screen.queryByRole("button", { name: "Sign in with GitHub" });
+
+test("a launch with a saved sign-in never shows the sign-in: the signed-in view once it is read, then the list", async () => {
+  const { state } = show(launching);
+  await waitFor(() => expect(calls("get_state")).toHaveLength(1));
+  await act(async () => {});
+  expect(signInButton()).toBeNull();
+  // A keychain that answers late: the apps on this computer are found first.
+  act(() => emit({ ...state, ades: [t3Ade, cmuxAde] }));
+  expect(signInButton()).toBeNull();
+  // The session is in place before the account and the sandboxes are read.
+  act(() => emit({ ...state, signedIn: true, starting: false }));
+  expect(await screen.findByRole("button", { name: /Switch ADE/ })).toBeTruthy();
+  expect(signInButton()).toBeNull();
+  act(() => emit({ ...sample, sandboxes: [box] }));
+  expect(await screen.findByText("dev-1")).toBeTruthy();
+  expect(signInButton()).toBeNull();
+});
+
+test("a launch with no saved sign-in, or one that does not read, shows the sign-in once the back end says so", async () => {
+  const { state } = show(launching);
+  await waitFor(() => expect(calls("get_state")).toHaveLength(1));
+  await act(async () => {});
+  expect(signInButton()).toBeNull();
+  act(() => emit({ ...state, starting: false }));
+  expect(await screen.findByRole("button", { name: "Sign in with GitHub" })).toBeTruthy();
 });
 
 test("Check again shows that it is checking, then that it checked", async () => {

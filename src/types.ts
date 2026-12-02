@@ -240,6 +240,9 @@ export interface UpdateView {
 
 export interface AppState {
   signedIn: boolean;
+  /** From launch until the back end has read the saved sign-in: signedIn is not known yet, so
+   * neither the sign-in nor the list shows. */
+  starting: boolean;
   login: string | null;
   signInCode: string | null;
   orgs: OrgView[];

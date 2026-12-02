@@ -189,7 +189,9 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     if (menuGone) setMenu(null);
   }, [menuGone]);
 
-  if (!state) return <main className="popover" ref={root} />;
+  // Until the back end has read the saved sign-in, such as at the restart after an update, the
+  // popover stays empty: signedIn is not known yet, so the sign-in would flash.
+  if (!state || state.starting) return <main className="popover" ref={root} />;
 
   const error = failure ?? state.error;
   const signedOut = !state.signedIn || error?.kind === "signedOut";
