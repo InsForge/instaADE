@@ -501,6 +501,9 @@ impl Github {
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
     pub signed_in: bool,
+    /// From launch until the app has read the saved sign-in: `signed_in` is not known yet, so
+    /// the UI shows neither the sign-in nor the list. Any account change ends it too.
+    pub starting: bool,
     pub login: Option<String>,
     /// The code to match on the sign-in page, while a sign-in waits.
     pub sign_in_code: Option<String>,
@@ -596,6 +599,12 @@ pub struct Data {
     /// clone goes. An Open drops and shows the step again, so it is kept here, until Done or
     /// Later on the step. Kept while the app runs, for the signed-in account.
     pub repos: HashMap<String, RepoStepView>,
+    /// The deletes this app runs now, as a count for each sandbox (`Core::delete`).
+    pub deleting: HashMap<String, usize>,
+    /// The sandboxes this app deleted while it runs, for the signed-in account. A flow of one
+    /// that ended meanwhile, such as a setup whose connection the delete cut, shows no error
+    /// (`Core::deleted_here`).
+    pub deleted: HashSet<String>,
 }
 
 impl Data {
@@ -995,7 +1004,8 @@ impl AppState {
         }
     }
 
-    /// The state after sign-out: what belongs to the account is gone.
+    /// The state after sign-out: what belongs to the account is gone. The launch is over
+    /// (`starting`), since the account is known.
     pub fn signed_out(&self) -> AppState {
         AppState {
             t3: self.t3.clone(),
@@ -1303,6 +1313,9 @@ pub struct Core {
     watches: std::sync::atomic::AtomicU64,
     /// Numbers the Opens in an ADE, so each holds the popover as its own (`open_in_ade`).
     opens: std::sync::atomic::AtomicU64,
+    /// Moves on each time a delete of this app ends, so a flow that waits for one looks again
+    /// (`deleted_here`).
+    deletes_ended: watch::Sender<u64>,
     /// The clipboard for secrets, which clears them a minute later; a test puts its own in
     /// place.
     clipboard: Arc<SecretClipboard>,
@@ -1585,8 +1598,12 @@ impl Core {
         emit: Emitter,
         home: PathBuf,
     ) -> Core {
-        // The connected set is per user: it loads once the account is known (refresh).
-        let mut state = AppState::default();
+        // The connected set is per user: it loads once the account is known (refresh). The
+        // state is starting until `start` has read the saved sign-in.
+        let mut state = AppState {
+            starting: true,
+            ..AppState::default()
+        };
         for ade in ade::local() {
             state.set_desktop(ade, None);
         }
@@ -1618,6 +1635,7 @@ impl Core {
             spaces: Arc::new(show_machine),
             watches: std::sync::atomic::AtomicU64::new(0),
             opens: std::sync::atomic::AtomicU64::new(0),
+            deletes_ended: watch::channel(0).0,
             clipboard: Arc::new(SecretClipboard::system()),
             emit,
             home,
@@ -2155,24 +2173,47 @@ impl Core {
     // ---- launch and refresh ----
 
     pub async fn start(self: &Arc<Self>) {
-        let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
-        self.update(|i| {
-            for (ade, v) in found {
-                i.state.set_desktop(ade, v);
-            }
-            for (ade, v) in apps {
-                i.state.set_app(ade, v);
-            }
-        });
-        let since = self.account();
         let base = self.base.clone();
-        let session = tokio::task::spawn_blocking(move || Session::load(&base))
-            .await
-            .ok()
-            .flatten();
-        if let Some(s) = session
-            && self.install_session(s, since)
-        {
+        self.start_with(move || Session::load(&base), Ade::detect)
+            .await;
+    }
+
+    /// `start` with `load`, the read of the saved session, and `detect`, which finds an ADE's
+    /// desktop app. The session is read and put in place while the apps are looked for, which
+    /// can take seconds, so the popover shows the signed-in view or the sign-in as soon as the
+    /// read ends. The state is `starting` until then. The first refresh runs once both are
+    /// done, as before, so it starts with the apps known.
+    async fn start_with(
+        self: &Arc<Self>,
+        load: impl FnOnce() -> Option<Session> + Send + 'static,
+        detect: fn(Ade) -> Option<String>,
+    ) {
+        let since = self.account();
+        let apps = async {
+            let (found, apps) = tokio::join!(detect_each(ade::local(), detect), self.detect_apps());
+            self.update(|i| {
+                for (ade, v) in found {
+                    i.state.set_desktop(ade, v);
+                }
+                for (ade, v) in apps {
+                    i.state.set_app(ade, v);
+                }
+            });
+        };
+        let installed = async {
+            match tokio::task::spawn_blocking(load).await.ok().flatten() {
+                // Installing it ends `starting` (`transition`), and so does any other account
+                // change that came first.
+                Some(s) => self.install_session(s, since),
+                None => {
+                    // Nothing saved, or the keychain did not read: the sign-in shows now.
+                    self.update(|i| i.state.starting = false);
+                    false
+                }
+            }
+        };
+        let ((), installed) = tokio::join!(apps, installed);
+        if installed {
             self.refresh_and_sync(true).await;
             self.refresh_mcp().await;
         }
@@ -2797,14 +2838,28 @@ impl Core {
             org_id,
         };
         self.begin_progress("create", "creating", None, a.ade, account);
-        let (Some(ade), Some(version)) = (a.ade, version) else {
-            let r = connect::create(&client, &req, &self.progress_cb(account)).await;
-            return self.finish_create(r, account).await;
+        // The new sandbox's id, once the create is accepted: the user may delete it while the
+        // flow runs.
+        let made = OnceLock::new();
+        let to_progress = self.progress_cb(account);
+        let progress = |step: Step| {
+            if let Step::Created(id) = &step {
+                let _ = made.set(id.clone());
+            }
+            to_progress(step);
         };
-        let r =
-            connect::create_and_connect(&client, ade, &req, &version, self.progress_cb(account))
-                .await;
-        self.finish_connect(ade, r, &version, account, in_app).await
+        let (Some(ade), Some(version)) = (a.ade, version) else {
+            let r = connect::create(&client, &req, &progress).await;
+            let id = made.get().map(String::as_str);
+            let out = self.finish_create(r, id, account).await;
+            return self.unless_deleted(account, id, out);
+        };
+        let r = connect::create_and_connect(&client, ade, &req, &version, &progress).await;
+        let id = made.get().map(String::as_str);
+        let out = self
+            .finish_connect(ade, id, r, &version, account, in_app)
+            .await;
+        self.unless_deleted(account, id, out)
     }
 
     /// Connects an existing sandbox: wakes it and sets the ADE up. A pairing ADE (T3) is
@@ -2820,6 +2875,7 @@ impl Core {
     pub async fn connect_sandbox(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let account = self.account();
         let r = self.connect_sandbox_now(id, ade).await;
+        let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
         r
     }
@@ -2853,7 +2909,8 @@ impl Core {
         );
         let r =
             connect::connect_existing(&client, ade, id, &version, self.progress_cb(account)).await;
-        self.finish_connect(ade, r, &version, account, in_app).await
+        self.finish_connect(ade, Some(id), r, &version, account, in_app)
+            .await
     }
 
     /// Open in the ADE's app (`open_in_ade_now`), from the popover or the tray menu. The ADE's
@@ -2871,8 +2928,45 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
         r
+    }
+
+    /// Whether this app deleted sandbox `id` (`Core::delete`), asked by a flow of it that just
+    /// failed: its error then comes from the delete, such as a setup whose connection the
+    /// delete cut, and shows nowhere. While a delete of it runs, waits for the delete to end,
+    /// so a delete that fails leaves the error to show. A sandbox deleted elsewhere, such as on
+    /// another computer, does not count: nothing here says its error came from a delete.
+    /// False when the account changed.
+    async fn deleted_here(&self, account: u64, id: &str) -> bool {
+        let mut ended = self.deletes_ended.subscribe();
+        loop {
+            let Some((deleted, deleting)) = self.read_in(account, |i| {
+                (
+                    i.data.deleted.contains(id),
+                    i.data.deleting.contains_key(id),
+                )
+            }) else {
+                return false;
+            };
+            if deleted || !deleting {
+                return deleted;
+            }
+            if ended.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// The result a command of sandbox `id` gives the UI, which shows its error: Ok in place
+    /// of an error once this app deleted the sandbox. The flow showed none (`deleted_here`).
+    fn unless_deleted(&self, account: u64, id: Option<&str>, r: Res<()>) -> Res<()> {
+        let deleted = |id: &str| self.read_in(account, |i| i.data.deleted.contains(id));
+        match (r, id) {
+            (Err(_), Some(id)) if deleted(id) == Some(true) => Ok(()),
+            (r, _) => r,
+        }
     }
 
     /// After an action of one ADE (a new sandbox, Install, Reconnect, Open, Terminal, Pair
@@ -2960,7 +3054,8 @@ impl Core {
         });
         let (client, account, ade, version) = match snapshot {
             Ok((client, account, (true, Some(ade), version))) => (client, account, ade, version),
-            _ => return self.connect_sandbox(id, asked).await,
+            // `open_in_ade` notes its error and turns it into Ok when the sandbox was deleted.
+            _ => return self.connect_sandbox_now(id, asked).await,
         };
         let r = async {
             if let Open::Terminal(_) = ade.open() {
@@ -3011,7 +3106,7 @@ impl Core {
             };
             self.open_for(account, &link)
         };
-        let out = self.act(account, r).await;
+        let out = self.act_on(account, id, r).await;
         if out.is_ok() {
             self.refresh_probe(ade, id, account);
             self.finish_claude_onboarding(ade, id, account);
@@ -3658,6 +3753,7 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
         r
     }
@@ -3726,7 +3822,7 @@ impl Core {
                 HostSession::Failed(why) => Err(session_failed(ade, &why)),
             }
         };
-        let out = self.act(account, r).await;
+        let out = self.act_on(account, id, r).await;
         if out.is_ok() {
             self.finish_claude_onboarding(ade, id, account);
         }
@@ -4038,6 +4134,7 @@ impl Core {
         if r.is_err() {
             self.release_open(account, number);
         }
+        let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
         r
     }
@@ -4068,7 +4165,7 @@ impl Core {
             );
         }
         let out = self
-            .act(account, self.open_terminal_login(ade, id, account))
+            .act_on(account, id, self.open_terminal_login(ade, id, account))
             .await;
         if out.is_ok() {
             self.finish_claude_onboarding(ade, id, account);
@@ -4113,6 +4210,7 @@ impl Core {
     pub async fn pair_again(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let account = self.account();
         let r = self.pair_again_now(id, ade).await;
+        let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
         r
     }
@@ -4151,7 +4249,7 @@ impl Core {
             linked.store(true, std::sync::atomic::Ordering::SeqCst);
             self.open_for(account, &link)
         };
-        let out = self.act(account, r).await;
+        let out = self.act_on(account, id, r).await;
         if linked.load(std::sync::atomic::Ordering::SeqCst) {
             // After `act`, which clears the error: a failed save stays visible.
             self.remember(id, account).await;
@@ -4685,10 +4783,12 @@ impl Core {
     }
 
     /// Shows the result of a create with no ADE. A failure ends the progress: its Retry would
-    /// set an ADE up.
+    /// set an ADE up. `id`: the new sandbox, once the create was accepted. When this app
+    /// deleted it meanwhile, its error shows nowhere (`deleted_here`).
     async fn finish_create(
         self: &Arc<Self>,
         r: Result<String, SandboxError>,
+        id: Option<&str>,
         account: u64,
     ) -> Res<()> {
         if self.account() != account {
@@ -4696,6 +4796,12 @@ impl Core {
         }
         let made = r.as_ref().ok().cloned();
         let r = r.map(drop).map_err(ErrorView::from);
+        if let (Err(_), Some(id)) = (&r, id)
+            && self.deleted_here(account, id).await
+        {
+            // The delete ended the progress and refreshed the list.
+            return r;
+        }
         self.update_in(account, Inner::clear_progress);
         let out = self.settle_in(account, r);
         if self.account() == account {
@@ -4711,10 +4817,14 @@ impl Core {
     /// ADE: the pairing link, a link ADE's link, or a host ADE's link or host setup. Every
     /// write checks the account as part of the write, so a change at any point drops the rest.
     /// `in_app`: a terminal ADE opens in its own app, as `terminal_app_first` decided before the
-    /// flow touched the sandbox; else in the terminal.
+    /// flow touched the sandbox; else in the terminal. `id`: the sandbox, once known (a create
+    /// knows it once accepted). When this app deleted it meanwhile, the flow's error shows
+    /// nowhere and nothing follows (`deleted_here`), such as a setup whose connection the
+    /// delete cut.
     async fn finish_connect(
         self: &Arc<Self>,
         ade: Ade,
+        id: Option<&str>,
         r: Result<Connected, SandboxError>,
         version: &str,
         account: u64,
@@ -4795,6 +4905,10 @@ impl Core {
                     }
                     None => self.open_link(ade, &c.machine_id, account, true).await,
                 };
+                if opened.is_err() && self.deleted_here(account, &c.machine_id).await {
+                    // The delete ended the progress and refreshed the list.
+                    return opened;
+                }
                 if adds {
                     self.update_in(account, |i| i.state.progress = None);
                 }
@@ -4822,6 +4936,12 @@ impl Core {
             }
             Err(e) => {
                 let view = ErrorView::from(e);
+                if let Some(id) = id
+                    && self.deleted_here(account, id).await
+                {
+                    // The delete ended the progress and refreshed the list.
+                    return Err(view);
+                }
                 self.update_in(account, |i| {
                     i.state.progress = fail_progress(i.state.progress.as_ref(), &view);
                 });
@@ -4849,6 +4969,22 @@ impl Core {
             self.refresh_and_sync(false).await;
         }
         out
+    }
+
+    /// `act` for a flow of sandbox `id` in an ADE, such as an Open. When this app deleted the
+    /// sandbox meanwhile, the flow's error shows nowhere and is only returned
+    /// (`deleted_here`): the delete refreshed the list.
+    async fn act_on(
+        self: &Arc<Self>,
+        account: u64,
+        id: &str,
+        f: impl std::future::Future<Output = Res<()>>,
+    ) -> Res<()> {
+        let r = f.await;
+        if r.is_err() && self.deleted_here(account, id).await {
+            return r;
+        }
+        self.act(account, std::future::ready(r)).await
     }
 
     pub async fn pause(self: &Arc<Self>, id: &str) -> Res<()> {
@@ -4891,8 +5027,14 @@ impl Core {
         self.act(account, r).await
     }
 
+    /// Deletes the sandbox. A flow of it whose error comes meanwhile, such as an ADE's setup
+    /// whose connection the delete cuts, waits for the delete to end, and shows its error only
+    /// when the sandbox is still there (`deleted_here`).
     pub async fn delete(self: &Arc<Self>, id: &str) -> Res<()> {
         let (client, account) = self.signed_in()?;
+        self.update_in(account, |i| {
+            *i.data.deleting.entry(id.to_string()).or_default() += 1;
+        });
         let r = self
             .act(account, async {
                 lifecycle::delete(&client, id)
@@ -4900,6 +5042,19 @@ impl Core {
                     .map_err(ErrorView::from)
             })
             .await;
+        self.update_in(account, |i| {
+            if let Some(n) = i.data.deleting.get_mut(id) {
+                *n -= 1;
+                if *n == 0 {
+                    i.data.deleting.remove(id);
+                }
+            }
+            if r.is_ok() {
+                i.data.deleted.insert(id.to_string());
+            }
+        });
+        // The flows that wait for it look again.
+        self.deletes_ended.send_modify(|n| *n = n.wrapping_add(1));
         if r.is_ok() {
             self.update_in(account, |i| {
                 i.data.ade_versions.remove(id);
@@ -4960,6 +5115,7 @@ impl Core {
     pub async fn reinstall(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let account = self.account();
         let r = self.reinstall_now(id, ade).await;
+        let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
         r
     }
@@ -4975,7 +5131,7 @@ impl Core {
             self.record_version(id, &v, account);
             Ok(())
         };
-        self.act(account, r).await
+        self.act_on(account, id, r).await
     }
 
     pub async fn agent_sign_in(self: &Arc<Self>, id: &str, agent: Agent) -> Res<()> {
@@ -5818,6 +5974,8 @@ mod tests {
             github_later: HashSet::new(),
             github_holding: HashSet::new(),
             repos: HashMap::new(),
+            deleting: HashMap::new(),
+            deleted: HashSet::new(),
         }
     }
 
@@ -5955,6 +6113,7 @@ mod tests {
             .collect();
         let want: std::collections::BTreeSet<&str> = [
             "signedIn",
+            "starting",
             "login",
             "signInCode",
             "orgs",
@@ -6224,7 +6383,7 @@ mod tests {
             host_id: None,
             ..connected_result("t", "0.1.9")
         };
-        core.finish_connect(Ade::T3, Ok(c), "0.1.11", core.account(), false)
+        core.finish_connect(Ade::T3, None, Ok(c), "0.1.11", core.account(), false)
             .await
             .unwrap();
         let v = &core.state().sandboxes[0];
@@ -6246,6 +6405,7 @@ mod tests {
         assert!(!core.state().sandboxes[0].connected);
         core.finish_connect(
             Ade::T3,
+            None,
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             core.account(),
@@ -6274,6 +6434,7 @@ mod tests {
         });
         core.finish_connect(
             Ade::T3,
+            None,
             Ok(connected_result("t", "0.1.12")),
             "0.1.11",
             core.account(),
@@ -6312,6 +6473,182 @@ mod tests {
         .unwrap();
         core.install_signed_in(session, core.account()).unwrap();
         core.update(|i| i.data.me = Some(Me { user_id, ..me() }));
+    }
+
+    /// A new core on `base` whose states go to `emitted`, as the popover gets them.
+    fn launching_core(base: &Url, emitted: &Arc<Mutex<Vec<AppState>>>) -> Arc<Core> {
+        let sink = emitted.clone();
+        Arc::new(Core::new(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            Arc::new(MemoryConnectedStore::default()),
+            Arc::new(|_, _| Ok(())),
+            Arc::new(move |s: &AppState| sink.lock().unwrap().push(s.clone())),
+            PathBuf::from("/nonexistent"),
+        ))
+    }
+
+    /// Finds T3 Code here at 0.1.10 after `SECS` seconds, and no other app.
+    fn slow_detect<const SECS: u64>(ade: Ade) -> Option<String> {
+        std::thread::sleep(Duration::from_secs(SECS));
+        (ade == Ade::T3).then(|| "0.1.10".to_string())
+    }
+
+    /// A launch, such as the restart after an update, with a saved session that reads slowly,
+    /// as the keychain can: until the session is in place the state is starting, never signed
+    /// out, so the popover never shows the sign-in to a signed-in user.
+    #[tokio::test]
+    async fn a_launch_with_a_saved_session_is_starting_until_it_is_in_place() {
+        let (_server, base) = listing_server().await;
+        let emitted = Arc::default();
+        let core = launching_core(&base, &emitted);
+        let s = core.state();
+        assert!(s.starting && !s.signed_in, "get_state at launch");
+        let b = base.clone();
+        core.start_with(
+            move || {
+                std::thread::sleep(Duration::from_millis(200));
+                Session::load_from(
+                    &b,
+                    Some("ibk_test".into()),
+                    Arc::new(MemoryStore::default()),
+                )
+            },
+            |_| None,
+        )
+        .await;
+        let states = emitted.lock().unwrap().clone();
+        assert!(!states.is_empty());
+        assert!(
+            states.iter().all(|s| s.starting || s.signed_in),
+            "a state with the sign-in: {states:?}"
+        );
+        let s = core.state();
+        assert!(s.signed_in && !s.starting);
+    }
+
+    /// The machine list, which also notes whether the last state had the apps found here.
+    struct ListedAfterApps {
+        emitted: Arc<Mutex<Vec<AppState>>>,
+        apps_known: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl wiremock::Respond for ListedAfterApps {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let known = self
+                .emitted
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|s| s.desktop(Ade::T3).is_some());
+            self.apps_known.lock().unwrap().push(known);
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"machines": [], "nextCursor": null}))
+        }
+    }
+
+    /// A launch with a saved session whose apps take 2 s to be found: the signed-in view shows
+    /// as soon as the session is read, before the apps are found. The first refresh asks for
+    /// the machines only once they are, as before.
+    #[tokio::test]
+    async fn a_launch_shows_the_signed_in_view_before_the_apps_are_found() {
+        use wiremock::matchers::{method, path};
+        let emitted: Arc<Mutex<Vec<AppState>>> = Arc::default();
+        let apps_known = Arc::new(Mutex::new(Vec::new()));
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(ListedAfterApps {
+                emitted: emitted.clone(),
+                apps_known: apps_known.clone(),
+            })
+            .mount(&server)
+            .await;
+        let base = Url::parse(&server.uri()).unwrap();
+        let core = launching_core(&base, &emitted);
+        let b = base.clone();
+        let began = Instant::now();
+        let shown = {
+            let core = core.clone();
+            let emitted = emitted.clone();
+            tokio::spawn(async move {
+                // The signed-in view, as the popover gets it.
+                loop {
+                    if emitted.lock().unwrap().iter().any(|s| s.signed_in) {
+                        return (began.elapsed(), core.state().desktop(Ade::T3).is_some());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        core.start_with(
+            move || {
+                Session::load_from(
+                    &b,
+                    Some("ibk_test".into()),
+                    Arc::new(MemoryStore::default()),
+                )
+            },
+            slow_detect::<2>,
+        )
+        .await;
+        let (after, apps_then) = shown.await.unwrap();
+        assert!(after < Duration::from_secs(1), "signed in after {after:?}");
+        assert!(!apps_then, "the apps were found before the signed-in view");
+        let states = emitted.lock().unwrap().clone();
+        let first = states.iter().find(|s| s.signed_in).unwrap();
+        assert!(!first.starting && first.desktop(Ade::T3).is_none());
+        let asked = apps_known.lock().unwrap().clone();
+        assert!(!asked.is_empty(), "the first refresh listed the machines");
+        assert!(
+            asked.iter().all(|k| *k),
+            "the machines were listed before the apps were found"
+        );
+    }
+
+    /// A launch with no saved session, or whose keychain does not read, shows the sign-in in
+    /// its first state, before the apps on this computer are found, and never stays starting.
+    #[tokio::test]
+    async fn a_launch_without_a_saved_session_shows_the_sign_in_at_once() {
+        struct Unreadable;
+        impl TokenStore for Unreadable {
+            fn load(&self) -> std::result::Result<Option<Tokens>, String> {
+                Err("access denied".into())
+            }
+            fn save(&self, _: &Tokens) -> std::result::Result<(), String> {
+                Err("access denied".into())
+            }
+            fn clear(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+        let (_server, base) = listing_server().await;
+        let stores: [Arc<dyn TokenStore>; 2] =
+            [Arc::new(MemoryStore::default()), Arc::new(Unreadable)];
+        for store in stores {
+            let emitted = Arc::default();
+            let core = launching_core(&base, &emitted);
+            let b = base.clone();
+            core.start_with(
+                move || Session::load_from(&b, None, store),
+                slow_detect::<1>,
+            )
+            .await;
+            let first = emitted.lock().unwrap()[0].clone();
+            assert!(!first.starting && !first.signed_in, "{first:?}");
+            assert!(
+                first.desktop(Ade::T3).is_none(),
+                "the sign-in waited for the apps"
+            );
+            let s = core.state();
+            assert!(!s.starting && !s.signed_in);
+            assert_eq!(
+                s.desktop(Ade::T3),
+                Some("0.1.10"),
+                "the apps were still found"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7425,6 +7762,7 @@ mod tests {
         });
         core.finish_connect(
             Ade::T3,
+            None,
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             core.account(),
@@ -7528,6 +7866,7 @@ mod tests {
         let before = core.state();
         core.finish_connect(
             Ade::T3,
+            None,
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             started,
@@ -12716,7 +13055,9 @@ mod tests {
             } else {
                 Err(SandboxError::Timeout)
             };
-            let _ = core.finish_connect(Ade::T3, r, "0.1.11", old, false).await;
+            let _ = core
+                .finish_connect(Ade::T3, None, r, "0.1.11", old, false)
+                .await;
             c.check(core.account() != old, format!("ok={ok}: no switch"));
             let s = core.state();
             c.check(
@@ -13863,6 +14204,8 @@ mod tests {
         core: Arc<Core>,
         opened: Arc<Mutex<Vec<String>>>,
         copied: Arc<Mutex<Vec<String>>>,
+        /// Every error the state showed, on the error line or its progress, in order.
+        shown: Arc<Mutex<Vec<ErrorView>>>,
         app: PathBuf,
         home: tempfile::TempDir,
         _dir: tempfile::TempDir,
@@ -13884,12 +14227,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = ade::paseo::test_bundle(dir.path(), ade::paseo::BUNDLE_ID, "0.17.4");
         let home = tempfile::tempdir().unwrap();
-        let (core, opened) = recording_core(
+        let (mut core, opened) = recording_core(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
             Arc::new(MemorySshStore::default()),
             home.path().to_path_buf(),
         );
+        let shown = Arc::new(Mutex::new(Vec::<ErrorView>::new()));
+        core.emit = errors_into(shown.clone());
         let copied = Arc::new(Mutex::new(Vec::<String>::new()));
         let board: Arc<dyn crate::clipboard::Clipboard> = if clipboard {
             Arc::new(RecordingClipboard(copied.clone()))
@@ -13918,6 +14263,7 @@ mod tests {
             core,
             opened,
             copied,
+            shown,
             app,
             home,
             _dir: dir,
@@ -14490,6 +14836,288 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- a sandbox deleted here while a flow of it runs ----
+
+    /// What instabox says when the sandbox goes away under an exec, as when a delete cuts it.
+    const LOST: &str = "connection to the machine was lost before the command finished";
+
+    /// instabox's answer to an exec whose sandbox went away, after `after`.
+    fn lost_exec(after: Duration) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(503)
+            .set_body_json(serde_json::json!({"error": {
+                "code": "host_unavailable", "message": LOST, "retryable": false}}))
+            .set_delay(after)
+    }
+
+    /// Answers Paseo's setup on m1 with `answer`, ahead of `cmux_server`'s success.
+    async fn paseo_setup_answers(
+        server: &wiremock::MockServer,
+        answer: wiremock::ResponseTemplate,
+    ) {
+        use wiremock::Mock;
+        use wiremock::matchers::{body_string_contains, method, path};
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("@getpaseo/cli@"))
+            .respond_with(answer)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// The error of a delete of m1 that fails.
+    const NOT_DELETED: &str = "Could not delete the sandbox";
+
+    /// A delete of m1 whose operation ends after `after`: the sandbox is gone when
+    /// `succeeds`, else the operation fails with `NOT_DELETED`.
+    async fn delete_of_m1(server: &wiremock::MockServer, after: Duration, succeeds: bool) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("DELETE"))
+            .and(path("/v1/machines/m1"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "id": "opd", "machineId": "m1", "type": "delete", "state": "queued"
+            })))
+            .mount(server)
+            .await;
+        let end = if succeeds {
+            serde_json::json!({"id": "opd", "machineId": "m1", "type": "delete",
+                "state": "succeeded", "machine": {
+                    "id": "m1", "name": "dev 1", "state": "deleted",
+                    "template": {"id": "agent-browser"}, "spec": {"vcpus": 2, "memMiB": 4096},
+                    "metadata": {}, "orgId": "org-me"}})
+        } else {
+            serde_json::json!({"id": "opd", "machineId": "m1", "type": "delete",
+                "state": "failed", "error": {"code": "internal", "message": NOT_DELETED}})
+        };
+        Mock::given(method("GET"))
+            .and(path("/v1/operations/opd"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(end)
+                    .set_delay(after),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// An emitter that writes down every error the state shows, on the error line or its
+    /// progress, in order.
+    fn errors_into(shown: Arc<Mutex<Vec<ErrorView>>>) -> Emitter {
+        Arc::new(move |s: &AppState| {
+            let mut shown = shown.lock().unwrap();
+            let progress = s.progress.as_ref().and_then(|p| p.error.as_ref());
+            for e in [s.error.as_ref(), progress].into_iter().flatten() {
+                if shown.last() != Some(e) {
+                    shown.push(e.clone());
+                }
+            }
+        })
+    }
+
+    /// Runs `flow` and, `delete_at` after it began, a delete of m1 in InstaADE, as the user
+    /// clicks Delete while the flow runs. Returns the flow's result and the delete's.
+    async fn flow_then_delete<F>(
+        core: &Arc<Core>,
+        delete_at: Duration,
+        flow: F,
+    ) -> (Res<()>, Res<()>)
+    where
+        F: std::future::Future<Output = Res<()>> + Send + 'static,
+    {
+        let flow = tokio::spawn(flow);
+        tokio::time::sleep(delete_at).await;
+        let deleted = core.delete("m1").await;
+        (flow.await.unwrap(), deleted)
+    }
+
+    #[tokio::test]
+    async fn deleting_a_sandbox_while_paseo_sets_it_up_shows_no_error() {
+        // The setup's connection drops while the delete still runs, and after it ended.
+        for (setup_ends, delete_ends) in [
+            (Duration::from_millis(400), Duration::from_millis(1000)),
+            (Duration::from_millis(800), Duration::ZERO),
+        ] {
+            let (server, base) = cmux_server(serde_json::json!({})).await;
+            paseo_setup_answers(&server, lost_exec(setup_ends)).await;
+            delete_of_m1(&server, delete_ends, true).await;
+            let p = paseo_core(&base, OrcaHere::Real, true);
+            let c = p.core.clone();
+            let (install, deleted) =
+                flow_then_delete(&p.core, Duration::from_millis(150), async move {
+                    c.connect_sandbox("m1", Some(Ade::Paseo)).await
+                })
+                .await;
+            assert_eq!(deleted, Ok(()));
+            // The UI shows the error a command rejects with: the Install has none.
+            assert_eq!(
+                install,
+                Ok(()),
+                "setup ends {setup_ends:?}, delete ends {delete_ends:?}"
+            );
+            assert_eq!(*p.shown.lock().unwrap(), [], "no error showed at any time");
+            let s = p.core.state();
+            assert_eq!((s.error, s.progress), (None, None));
+            assert_eq!(s.next_steps, []);
+            assert!(p.opened.lock().unwrap().is_empty(), "Paseo did not start");
+            let r = requests(&server).await;
+            assert!(!r.iter().any(|x| x.starts_with("PATCH")), "no mark: {r:?}");
+            assert!(p.core.lock().data.ade_error.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_sandbox_while_cmux_preps_it_shows_no_error() {
+        use wiremock::Mock;
+        use wiremock::matchers::{method, path};
+        // Every ADE's Install goes the same way: cmux's prep is its one exec there.
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .respond_with(lost_exec(Duration::from_millis(400)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        delete_of_m1(&server, Duration::from_millis(600), true).await;
+        let shown = Arc::new(Mutex::new(Vec::<ErrorView>::new()));
+        let errors = shown.clone();
+        let c = cmux_core_with(
+            &base,
+            Arc::new(MemorySshStore::default()),
+            CmuxHere::Real,
+            move |mut core| {
+                core.emit = errors_into(errors);
+                core
+            },
+        );
+        c.core
+            .update(|i| i.state.set_desktop(Ade::Cmux, Some("0.64.25".into())));
+        let core = c.core.clone();
+        let (install, deleted) =
+            flow_then_delete(&c.core, Duration::from_millis(150), async move {
+                core.connect_sandbox("m1", Some(Ade::Cmux)).await
+            })
+            .await;
+        assert_eq!((install, deleted), (Ok(()), Ok(())));
+        assert_eq!(*shown.lock().unwrap(), []);
+        assert!(c.opened.lock().unwrap().is_empty(), "no link opened");
+    }
+
+    #[tokio::test]
+    async fn a_new_sandbox_deleted_while_paseo_sets_it_up_shows_no_error() {
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        paseo_setup_answers(&server, lost_exec(Duration::from_millis(400))).await;
+        delete_of_m1(&server, Duration::from_millis(600), true).await;
+        let p = paseo_core(&base, OrcaHere::Real, true);
+        let c = p.core.clone();
+        let (create, deleted) = flow_then_delete(&p.core, Duration::from_millis(200), async move {
+            c.create_sandbox(CreateArgs {
+                name: "dev 1".into(),
+                snapshot_id: None,
+                vcpus: 2,
+                mem_mib: 4096,
+                auto_suspend_after_seconds: Some(1800),
+                ade: Some(Ade::Paseo),
+            })
+            .await
+        })
+        .await;
+        assert_eq!((create, deleted), (Ok(()), Ok(())));
+        assert_eq!(*p.shown.lock().unwrap(), []);
+        let s = p.core.state();
+        assert_eq!((s.error, s.progress), (None, None));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_sandbox_while_it_opens_in_paseo_shows_no_error_and_holds_nothing() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "paseo", "instabox-ades": "paseo"}))
+                .await;
+        // The sandbox is gone by the time its token is asked for.
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/ssh-tokens"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(serde_json::json!({"error": {
+                        "code": "machine_not_found", "message": "machine not found"}}))
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        delete_of_m1(&server, Duration::ZERO, true).await;
+        let p = paseo_core(&base, OrcaHere::Real, true);
+        p.core.refresh(false).await;
+        let c = p.core.clone();
+        let (open, deleted) = flow_then_delete(&p.core, Duration::from_millis(150), async move {
+            c.open_in_ade("m1", Some(Ade::Paseo)).await
+        })
+        .await;
+        assert_eq!((open, deleted), (Ok(()), Ok(())));
+        assert_eq!(*p.shown.lock().unwrap(), []);
+        assert_eq!(p.core.state().error, None);
+        // Nothing opened, so the popover is not held, and no probe goes to the gone sandbox.
+        assert!(p.core.lock().data.open_holds.is_empty());
+        assert!(p.opened.lock().unwrap().is_empty());
+        p.core.probes_settled().await;
+        assert_eq!(exec_cmds(&server).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_fails_leaves_the_setup_error_of_the_sandbox_it_kept() {
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        paseo_setup_answers(&server, lost_exec(Duration::from_millis(400))).await;
+        delete_of_m1(&server, Duration::from_millis(800), false).await;
+        let p = paseo_core(&base, OrcaHere::Real, true);
+        let c = p.core.clone();
+        let (install, deleted) =
+            flow_then_delete(&p.core, Duration::from_millis(150), async move {
+                c.connect_sandbox("m1", Some(Ade::Paseo)).await
+            })
+            .await;
+        assert_eq!(deleted.unwrap_err().message, NOT_DELETED);
+        // The setup's error waited for the delete, which kept the sandbox: it shows, with
+        // Retry on its progress.
+        assert_eq!(install.unwrap_err().message, LOST);
+        let s = p.core.state();
+        assert_eq!(s.error.map(|e| e.message).as_deref(), Some(LOST));
+        let progress = s.progress.unwrap();
+        assert_eq!(progress.machine_id.as_deref(), Some("m1"));
+        assert_eq!(progress.error.map(|e| e.message).as_deref(), Some(LOST));
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_deleted_elsewhere_during_its_setup_shows_the_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        paseo_setup_answers(&server, lost_exec(Duration::from_millis(100))).await;
+        // Another device deleted it: the list no longer has it.
+        Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"machines": [], "nextCursor": null})),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let p = paseo_core(&base, OrcaHere::Real, true);
+        let e = p
+            .core
+            .connect_sandbox("m1", Some(Ade::Paseo))
+            .await
+            .unwrap_err();
+        // InstaADE did not delete it, so it cannot tell the lost connection was on purpose.
+        assert_eq!(e.message, LOST);
+        let s = p.core.state();
+        assert_eq!(s.error.map(|e| e.message).as_deref(), Some(LOST));
+        // Its progress goes with it: Retry would point at a sandbox that is gone.
+        assert_eq!(s.progress, None);
     }
 
     // ---- a host that cannot take a new token ----
@@ -16681,7 +17309,7 @@ mod tests {
             let account = plain.core.account();
             plain
                 .core
-                .finish_create(Ok("m1".into()), account)
+                .finish_create(Ok("m1".into()), None, account)
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -16691,7 +17319,7 @@ mod tests {
             let app = core(&s.base, Some(Arc::new(MemorySettings::default()))).await;
             let account = app.core.account();
             app.core
-                .finish_create(Ok("m1".into()), account)
+                .finish_create(Ok("m1".into()), None, account)
                 .await
                 .unwrap();
             let v = view_when(&app.core, "m1", |_| true).await;

@@ -8,6 +8,8 @@ Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which t
 
 After Claude Code signs in on a sandbox, and in the background at each Open in cmux, Orca, Paradev or Herdr while it is signed in, InstaADE sets `hasCompletedOnboarding` in `~/.claude.json` there, so `claude` in a terminal does not ask to log in again.
 
+When you delete a sandbox in InstaADE while an ADE's action runs on it (a new sandbox, **Open**, **Install**, **Reconnect**, **Terminal**, **Pair again**, **Reinstall** or **No repo? Open a session**), such as Paseo's setup, that action shows no error: the delete cut it on purpose. An error that comes while the delete runs waits for it, and shows only when the delete fails and the sandbox stays. A sandbox deleted elsewhere, such as in the dashboard or on another computer, does not count: InstaADE cannot tell why the connection dropped, so the error shows. The line of a failed **Install**, **Reconnect** or new sandbox, with its **Retry**, goes once the list no longer has the sandbox.
+
 ## Picking an ADE
 
 The menu at the top picks the ADE your sandboxes open in. InstaADE keeps the pick on this computer, for each instabox account.
