@@ -13969,7 +13969,7 @@ mod tests {
     /// the sandbox shows the step no more: the settings keep the Done.
     #[tokio::test]
     async fn done_on_paseos_step_lasts_across_a_restart() {
-        let (_server, base) =
+        let (server, base) =
             cmux_server(serde_json::json!({"instabox-bridge": "paseo", "instabox-ades": "paseo"}))
                 .await;
         let dir = tempfile::tempdir().unwrap();
@@ -13993,9 +13993,14 @@ mod tests {
             serde_json::json!({"stepsDone": {"7": {"paseo": ["m1"]}}})
         );
 
-        // A restart: the full refresh reads the Done back.
+        // A restart: the full refresh reads the Done back. It also reads the ADEs on this
+        // computer, so Paseo's version is set again: Reconnect reads the one set here, never
+        // this computer's.
         let again = start();
         again.core.refresh_and_find_gone(true).await;
+        again
+            .core
+            .update(|i| i.state.set_desktop(Ade::Paseo, Some("0.17.4".into())));
         again
             .core
             .open_in_ade("m1", Some(Ade::Paseo))
@@ -14017,6 +14022,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again.core.state().next_steps, [paseo_step("m1")]);
+        let setups: Vec<String> = exec_cmds(&server)
+            .await
+            .into_iter()
+            .filter(|c| c.contains("npm install -g"))
+            .collect();
+        assert_eq!(setups, [ade::paseo::setup_script("0.17.4")]);
         again.core.probes_settled().await;
     }
 
