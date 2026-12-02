@@ -1323,6 +1323,9 @@ pub struct Core {
     /// The T3 local proxy, with the gate `INSTAADE_T3_PROXY` gave at startup. Set at startup
     /// unless that turns it off.
     t3_proxy: OnceLock<(Arc<t3proxy::Hub>, t3proxy::Gate)>,
+    /// The T3 proxy's folder, set at startup also when `INSTAADE_T3_PROXY` turns it off: a
+    /// direct pairing then clears what a failed proxy pairing left there.
+    t3_proxy_dir: OnceLock<PathBuf>,
     /// Shows the popover when it is hidden, without taking the focus. Set once, at startup;
     /// a test that does not set it shows nothing.
     show_popover: OnceLock<Arc<dyn Fn() + Send + Sync>>,
@@ -1618,6 +1621,7 @@ impl Core {
             probing: Mutex::new(HashSet::new()),
             onboarded: Mutex::new(HashSet::new()),
             t3_proxy: OnceLock::new(),
+            t3_proxy_dir: OnceLock::new(),
             show_popover: OnceLock::new(),
             popover_shown: OnceLock::new(),
             settings: OnceLock::new(),
@@ -1854,6 +1858,22 @@ impl Core {
             desktop.unwrap_or("(unknown)")
         ));
         None
+    }
+
+    pub fn set_t3_proxy_dir(&self, dir: PathBuf) {
+        let _ = self.t3_proxy_dir.set(dir);
+    }
+
+    /// T3 Code pairs with sandbox `id` at its published address, not through the proxy.
+    async fn t3_paired_directly(&self, ade: Ade, id: &str) {
+        if ade != Ade::T3 {
+            return;
+        }
+        if let Some((hub, _)) = self.t3_proxy.get() {
+            hub.paired_directly(id).await;
+        } else if let Some(dir) = self.t3_proxy_dir.get() {
+            t3proxy::hub::paired_directly_in(dir, id);
+        }
     }
 
     /// Pairs T3 Code with the proxy of running sandbox `id`.
@@ -2971,9 +2991,13 @@ impl Core {
                     link
                 }
                 // The port URL stays the same, so the app updates the environment it saved.
-                None => connect::pair_link(&client, ade, id)
-                    .await
-                    .map_err(ErrorView::from)?,
+                None => {
+                    let link = connect::pair_link(&client, ade, id)
+                        .await
+                        .map_err(ErrorView::from)?;
+                    self.t3_paired_directly(ade, id).await;
+                    link
+                }
             };
             self.open_for(account, &link)
         };
@@ -4106,11 +4130,13 @@ impl Core {
                 }
                 link
             } else {
-                connect::pair_again(&client, ade, id, desktop.as_deref(), |v, out| {
+                let link = connect::pair_again(&client, ade, id, desktop.as_deref(), |v, out| {
                     self.record_sync(id, v, out, account)
                 })
                 .await
-                .map_err(ErrorView::from)?
+                .map_err(ErrorView::from)?;
+                self.t3_paired_directly(ade, id).await;
+                link
             };
             linked.store(true, std::sync::atomic::Ordering::SeqCst);
             self.open_for(account, &link)
@@ -4658,7 +4684,10 @@ impl Core {
                                 }
                                 None => Err(not_signed_in()),
                             },
-                            None => self.open_for(account, link),
+                            None => {
+                                self.t3_paired_directly(ade, &c.machine_id).await;
+                                self.open_for(account, link)
+                            }
                         }
                     }
                     None => self.open_link(ade, &c.machine_id, account, true).await,
@@ -8996,6 +9025,95 @@ mod tests {
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert_eq!(take(&opened).len(), 1, "the pairing link opens");
         assert_eq!(core.state().t3_switch, None);
+    }
+
+    #[tokio::test]
+    async fn a_direct_pairing_after_a_failed_first_proxy_pairing_brings_the_switch_guide_back() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, server) = t3_switch_core(false, Some(dir.path())).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert!(core.connect_sandbox("m1", Some(Ade::T3)).await.is_err());
+        core.ade_switched();
+        // T3 Code 0.1.10 saves the sandbox under its published address.
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
+        assert!(!dir.path().join("m1").exists());
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert!(take(&opened).is_empty(), "the guide shows instead");
+        assert_eq!(core.state().t3_switch.map(|g| g.id), Some("m1".into()));
+    }
+
+    #[tokio::test]
+    async fn a_direct_pairing_after_a_first_proxy_pairing_brings_the_switch_guide_back() {
+        for direct in ["open", "pair again", "connect"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
+            assert_eq!(core.connect_sandbox("m1", Some(Ade::T3)).await, Ok(()));
+            assert_eq!(take(&opened).len(), 1);
+            core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
+            let r = match direct {
+                "open" => core.open_in_ade("m1", Some(Ade::T3)).await,
+                "pair again" => core.pair_again("m1", Some(Ade::T3)).await,
+                _ => core.connect_sandbox("m1", Some(Ade::T3)).await,
+            };
+            assert_eq!(r, Ok(()), "{direct}");
+            assert_eq!(take(&opened).len(), 1, "{direct}");
+            core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
+            assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+            assert!(
+                take(&opened).is_empty(),
+                "{direct}: the guide shows instead"
+            );
+            assert_eq!(core.state().t3_switch.map(|g| g.id), Some("m1".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_direct_pairing_after_a_proxy_retry_also_clears_the_first_failures_marker() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, server) = t3_switch_core(false, Some(dir.path())).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert!(core.connect_sandbox("m1", Some(Ade::T3)).await.is_err());
+        core.ade_switched();
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1, "the retry pairs through the proxy");
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
+        assert!(!dir.path().join("m1").join("switch-guide-done").exists());
+    }
+
+    #[tokio::test]
+    async fn a_direct_pairing_with_the_t3_proxy_off_clears_its_switch_guide_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, _server) = t3_switch_core(true, None).await;
+        core.set_t3_proxy_dir(dir.path().to_path_buf());
+        for id in ["m1", "m2"] {
+            std::fs::create_dir(dir.path().join(id)).unwrap();
+            std::fs::write(dir.path().join(id).join("switch-guide-done"), b"").unwrap();
+        }
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
+        assert!(!dir.path().join("m1").exists());
+        assert!(dir.path().join("m2").join("switch-guide-done").exists());
     }
 
     #[tokio::test]

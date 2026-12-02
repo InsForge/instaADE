@@ -29,6 +29,42 @@ const RETIRED_PORTS: &str = "retired-ports.json";
 /// In a sandbox's folder before its proxy has a record: its switch guide is not due.
 const SWITCH_GUIDE_DONE: &str = "switch-guide-done";
 
+/// `Hub::paired_directly` for the hub in `dir` that is not running: the proxy is off.
+pub fn paired_directly_in(dir: &std::path::Path, id: &str) {
+    if !valid_id(id) {
+        return;
+    }
+    let dir = dir.join(id);
+    clear_switch_guide_marker(&dir);
+    let path = runtime::record_path(&dir);
+    let Some(mut r) = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
+    else {
+        return;
+    };
+    if r.switch_guide_done {
+        r.switch_guide_done = false;
+        let saved = serde_json::to_vec_pretty(&r)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| super::store::write_private(&path, &b));
+        if let Err(e) = saved {
+            log_warn!("{id}: bringing the switch guide back: {e:#}");
+        }
+    }
+}
+
+fn clear_switch_guide_marker(dir: &std::path::Path) {
+    match std::fs::remove_file(dir.join(SWITCH_GUIDE_DONE)) {
+        Ok(()) => {
+            // Left by a failed first pairing only: nothing else is in it.
+            let _ = std::fs::remove_dir(dir);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log_warn!("{}: clearing the switch guide marker: {e}", dir.display()),
+    }
+}
+
 /// Issues a bearer session for the proxy on a T3 without DPoP, printed alone on stdout. The base
 /// directory is the `t3-instabox` service's (see `t3::PAIR_SCRIPT`).
 pub const ISSUE_TOKEN_SCRIPT: &str = r#"t3 auth session issue --base-dir "$HOME/.t3-instabox/$(cat /etc/machine-id)" --token-only --ttl 3650d --label instaade-proxy"#;
@@ -686,6 +722,16 @@ impl Hub {
         }
     }
 
+    /// T3 Code paired with sandbox `id` at its published address: when the proxy pairs it
+    /// later, the guide to switch from there is due again.
+    pub async fn paired_directly(&self, id: &str) {
+        if let Some(rt) = self.runtime(id).await {
+            rt.update_record(|r| r.switch_guide_done = false);
+        }
+        // Also the marker a failed first pairing left: a later restart reads it again.
+        paired_directly_in(&self.dir, id);
+    }
+
     /// A new pairing URL of sandbox `id`'s proxy, the one T3 Code's Add route takes:
     /// `http://localhost:<port>/pair#token=<code>`. Its code replaces the one before and works
     /// once, for 15 minutes.
@@ -856,6 +902,25 @@ mod tests {
         assert_eq!(hub.retired_ports().unwrap(), [port], "listed once");
         let next = hub.free_port().await.unwrap();
         assert_ne!(next.local_addr().unwrap().port(), port);
+    }
+
+    #[test]
+    fn a_direct_pairing_brings_back_the_switch_guide_of_a_saved_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("m1");
+        std::fs::create_dir_all(&d).unwrap();
+        let r = Record {
+            id: "m1".into(),
+            port: BASE_PORT + 1,
+            switch_guide_done: true,
+            ..Record::default()
+        };
+        std::fs::write(runtime::record_path(&d), serde_json::to_vec(&r).unwrap()).unwrap();
+        paired_directly_in(dir.path(), "m1");
+        let saved: Record =
+            serde_json::from_slice(&std::fs::read(runtime::record_path(&d)).unwrap()).unwrap();
+        assert!(!saved.switch_guide_done);
+        assert_eq!(saved.port, BASE_PORT + 1, "the rest stays");
     }
 
     #[tokio::test]

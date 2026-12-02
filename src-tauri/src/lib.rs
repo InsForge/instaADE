@@ -175,17 +175,19 @@ pub fn run() {
             core.set_start_at_login(login::is_enabled(&handle));
             // The T3 local proxy: on unless INSTAADE_T3_PROXY turns it off.
             let gate = t3proxy::Gate::from_env();
+            let t3_proxy_dir = handle
+                .path()
+                .app_config_dir()
+                .unwrap_or_default()
+                .join("t3-proxy");
+            core.set_t3_proxy_dir(t3_proxy_dir.clone());
             if gate.on() {
                 let source: t3proxy::hub::ClientSource = {
                     let core = Arc::downgrade(&core);
                     Arc::new(move || core.upgrade().and_then(|c| c.current_client()))
                 };
                 let hub = t3proxy::Hub::new(
-                    handle
-                        .path()
-                        .app_config_dir()
-                        .unwrap_or_default()
-                        .join("t3-proxy"),
+                    t3_proxy_dir,
                     Arc::new(t3proxy::hub::Instabox::new(source)),
                     Arc::new(t3proxy::hub::KeyringTokenStore),
                     t3proxy::runtime::Tuning::default(),
