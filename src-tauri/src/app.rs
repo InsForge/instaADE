@@ -1856,6 +1856,15 @@ impl Core {
         None
     }
 
+    /// T3 Code pairs with sandbox `id` at its published address, not through the proxy.
+    fn t3_paired_directly(&self, ade: Ade, id: &str) {
+        if ade == Ade::T3
+            && let Some((hub, _)) = self.t3_proxy.get()
+        {
+            hub.paired_directly(id);
+        }
+    }
+
     /// Pairs T3 Code with the proxy of running sandbox `id`.
     async fn proxy_pair_link(
         &self,
@@ -2971,9 +2980,13 @@ impl Core {
                     link
                 }
                 // The port URL stays the same, so the app updates the environment it saved.
-                None => connect::pair_link(&client, ade, id)
-                    .await
-                    .map_err(ErrorView::from)?,
+                None => {
+                    let link = connect::pair_link(&client, ade, id)
+                        .await
+                        .map_err(ErrorView::from)?;
+                    self.t3_paired_directly(ade, id);
+                    link
+                }
             };
             self.open_for(account, &link)
         };
@@ -4106,11 +4119,13 @@ impl Core {
                 }
                 link
             } else {
-                connect::pair_again(&client, ade, id, desktop.as_deref(), |v, out| {
+                let link = connect::pair_again(&client, ade, id, desktop.as_deref(), |v, out| {
                     self.record_sync(id, v, out, account)
                 })
                 .await
-                .map_err(ErrorView::from)?
+                .map_err(ErrorView::from)?;
+                self.t3_paired_directly(ade, id);
+                link
             };
             linked.store(true, std::sync::atomic::Ordering::SeqCst);
             self.open_for(account, &link)
@@ -4658,7 +4673,10 @@ impl Core {
                                 }
                                 None => Err(not_signed_in()),
                             },
-                            None => self.open_for(account, link),
+                            None => {
+                                self.t3_paired_directly(ade, &c.machine_id);
+                                self.open_for(account, link)
+                            }
                         }
                     }
                     None => self.open_link(ade, &c.machine_id, account, true).await,
@@ -8996,6 +9014,46 @@ mod tests {
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert_eq!(take(&opened).len(), 1, "the pairing link opens");
         assert_eq!(core.state().t3_switch, None);
+    }
+
+    #[tokio::test]
+    async fn a_direct_pairing_after_a_failed_first_proxy_pairing_brings_the_switch_guide_back() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, server) = t3_switch_core(false, Some(dir.path())).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert!(core.connect_sandbox("m1", Some(Ade::T3)).await.is_err());
+        core.ade_switched();
+        // T3 Code 0.1.10 saves the sandbox under its published address.
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
+        assert!(!dir.path().join("m1").exists());
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert!(take(&opened).is_empty(), "the guide shows instead");
+        assert_eq!(core.state().t3_switch.map(|g| g.id), Some("m1".into()));
+    }
+
+    #[test]
+    fn a_start_with_the_t3_proxy_off_clears_the_switch_guide_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let marked = dir.path().join("m1");
+        std::fs::create_dir(&marked).unwrap();
+        std::fs::write(marked.join("switch-guide-done"), b"").unwrap();
+        let kept = dir.path().join("m2");
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::write(kept.join("record.json"), b"{}").unwrap();
+        t3proxy::hub::clear_switch_guide_markers(dir.path());
+        assert!(!marked.exists());
+        assert!(kept.join("record.json").exists());
     }
 
     #[tokio::test]

@@ -29,6 +29,25 @@ const RETIRED_PORTS: &str = "retired-ports.json";
 /// In a sandbox's folder before its proxy has a record: its switch guide is not due.
 const SWITCH_GUIDE_DONE: &str = "switch-guide-done";
 
+/// Removes what `finish_switch_guide` keeps for the sandboxes in `dir` that have no proxy
+/// yet. A start with the proxy off calls it: T3 Code may pair them directly from there.
+pub fn clear_switch_guide_markers(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        clear_switch_guide_marker(&entry.path());
+    }
+}
+
+fn clear_switch_guide_marker(dir: &std::path::Path) {
+    match std::fs::remove_file(dir.join(SWITCH_GUIDE_DONE)) {
+        Ok(()) => {
+            // Left by a failed first pairing only: nothing else is in it.
+            let _ = std::fs::remove_dir(dir);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log_warn!("{}: clearing the switch guide marker: {e}", dir.display()),
+    }
+}
+
 /// Issues a bearer session for the proxy on a T3 without DPoP, printed alone on stdout. The base
 /// directory is the `t3-instabox` service's (see `t3::PAIR_SCRIPT`).
 pub const ISSUE_TOKEN_SCRIPT: &str = r#"t3 auth session issue --base-dir "$HOME/.t3-instabox/$(cat /etc/machine-id)" --token-only --ttl 3650d --label instaade-proxy"#;
@@ -683,6 +702,14 @@ impl Hub {
             {
                 log_warn!("{id}: keeping the switch guide off: {e}");
             }
+        }
+    }
+
+    /// T3 Code paired with sandbox `id` at its published address: when the proxy pairs it
+    /// later, the guide to switch from there is due again.
+    pub fn paired_directly(&self, id: &str) {
+        if valid_id(id) {
+            clear_switch_guide_marker(&self.dir.join(id));
         }
     }
 

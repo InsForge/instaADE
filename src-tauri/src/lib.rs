@@ -194,6 +194,14 @@ pub fn run() {
                 );
                 core.set_t3_proxy(hub.clone(), gate);
                 tauri::async_runtime::spawn(async move { hub.start_saved().await });
+            } else {
+                t3proxy::hub::clear_switch_guide_markers(
+                    &handle
+                        .path()
+                        .app_config_dir()
+                        .unwrap_or_default()
+                        .join("t3-proxy"),
+                );
             }
             // A connect's next step shows a hidden popover, without the focus.
             core.set_show_popover({
