@@ -9055,17 +9055,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_direct_pairing_after_a_first_proxy_pairing_brings_the_switch_guide_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
-        assert_eq!(core.connect_sandbox("m1", Some(Ade::T3)).await, Ok(()));
-        assert_eq!(take(&opened).len(), 1);
-        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
-        assert_eq!(take(&opened).len(), 1);
-        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
-        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
-        assert!(take(&opened).is_empty(), "the guide shows instead");
-        assert_eq!(core.state().t3_switch.map(|g| g.id), Some("m1".into()));
+        for direct in ["open", "pair again", "connect"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
+            assert_eq!(core.connect_sandbox("m1", Some(Ade::T3)).await, Ok(()));
+            assert_eq!(take(&opened).len(), 1);
+            core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
+            let r = match direct {
+                "open" => core.open_in_ade("m1", Some(Ade::T3)).await,
+                "pair again" => core.pair_again("m1", Some(Ade::T3)).await,
+                _ => core.connect_sandbox("m1", Some(Ade::T3)).await,
+            };
+            assert_eq!(r, Ok(()), "{direct}");
+            assert_eq!(take(&opened).len(), 1, "{direct}");
+            core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
+            assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+            assert!(
+                take(&opened).is_empty(),
+                "{direct}: the guide shows instead"
+            );
+            assert_eq!(core.state().t3_switch.map(|g| g.id), Some("m1".into()));
+        }
     }
 
     #[tokio::test]
