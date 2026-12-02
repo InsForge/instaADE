@@ -1179,13 +1179,17 @@ test("sign-in screen shows the device code", async () => {
 const launching: Partial<AppState> = { signedIn: false, login: null, starting: true };
 const signInButton = () => screen.queryByRole("button", { name: "Sign in with GitHub" });
 
-test("a launch with a saved sign-in never shows the sign-in, only the list once it is read", async () => {
+test("a launch with a saved sign-in never shows the sign-in: the signed-in view once it is read, then the list", async () => {
   const { state } = show(launching);
   await waitFor(() => expect(calls("get_state")).toHaveLength(1));
   await act(async () => {});
   expect(signInButton()).toBeNull();
-  // The apps on this computer are found before the session is in place.
+  // A keychain that answers late: the apps on this computer are found first.
   act(() => emit({ ...state, ades: [t3Ade, cmuxAde] }));
+  expect(signInButton()).toBeNull();
+  // The session is in place before the account and the sandboxes are read.
+  act(() => emit({ ...state, signedIn: true, starting: false }));
+  expect(await screen.findByRole("button", { name: /Switch ADE/ })).toBeTruthy();
   expect(signInButton()).toBeNull();
   act(() => emit({ ...sample, sandboxes: [box] }));
   expect(await screen.findByText("dev-1")).toBeTruthy();

@@ -2155,33 +2155,46 @@ impl Core {
 
     pub async fn start(self: &Arc<Self>) {
         let base = self.base.clone();
-        self.start_with(move || Session::load(&base)).await;
+        self.start_with(move || Session::load(&base), Ade::detect)
+            .await;
     }
 
-    /// `start` with `load`, the read of the saved session. The state is `starting` until the
-    /// session is in place, or the read finds none or fails.
-    async fn start_with(self: &Arc<Self>, load: impl FnOnce() -> Option<Session> + Send + 'static) {
+    /// `start` with `load`, the read of the saved session, and `detect`, which finds an ADE's
+    /// desktop app. The session is read and put in place while the apps are looked for, which
+    /// can take seconds, so the popover shows the signed-in view or the sign-in as soon as the
+    /// read ends. The state is `starting` until then. The first refresh runs once both are
+    /// done, as before, so it starts with the apps known.
+    async fn start_with(
+        self: &Arc<Self>,
+        load: impl FnOnce() -> Option<Session> + Send + 'static,
+        detect: fn(Ade) -> Option<String>,
+    ) {
         let since = self.account();
-        let session = tokio::task::spawn_blocking(load).await.ok().flatten();
-        if session.is_none() {
-            // Nothing saved, or the keychain did not read: the sign-in shows now, not once the
-            // apps are found.
-            self.update(|i| i.state.starting = false);
-        }
-        let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
-        self.update(|i| {
-            for (ade, v) in found {
-                i.state.set_desktop(ade, v);
+        let apps = async {
+            let (found, apps) = tokio::join!(detect_each(ade::local(), detect), self.detect_apps());
+            self.update(|i| {
+                for (ade, v) in found {
+                    i.state.set_desktop(ade, v);
+                }
+                for (ade, v) in apps {
+                    i.state.set_app(ade, v);
+                }
+            });
+        };
+        let installed = async {
+            match tokio::task::spawn_blocking(load).await.ok().flatten() {
+                // Installing it ends `starting` (`transition`), and so does any other account
+                // change that came first.
+                Some(s) => self.install_session(s, since),
+                None => {
+                    // Nothing saved, or the keychain did not read: the sign-in shows now.
+                    self.update(|i| i.state.starting = false);
+                    false
+                }
             }
-            for (ade, v) in apps {
-                i.state.set_app(ade, v);
-            }
-        });
-        // Installing the session ends `starting` (`transition`), and so does any other account
-        // change that came first.
-        if let Some(s) = session
-            && self.install_session(s, since)
-        {
+        };
+        let ((), installed) = tokio::join!(apps, installed);
+        if installed {
             self.refresh_and_sync(true).await;
             self.refresh_mcp().await;
         }
@@ -6219,11 +6232,10 @@ mod tests {
         core.update(|i| i.data.me = Some(Me { user_id, ..me() }));
     }
 
-    /// A new core on `base` and every state it emits, as the popover gets them.
-    fn launching_core(base: &Url) -> (Arc<Core>, Arc<Mutex<Vec<AppState>>>) {
-        let emitted = Arc::new(Mutex::new(Vec::<AppState>::new()));
+    /// A new core on `base` whose states go to `emitted`, as the popover gets them.
+    fn launching_core(base: &Url, emitted: &Arc<Mutex<Vec<AppState>>>) -> Arc<Core> {
         let sink = emitted.clone();
-        let core = Arc::new(Core::new(
+        Arc::new(Core::new(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
             Arc::new(MemorySshStore::default()),
@@ -6231,8 +6243,13 @@ mod tests {
             Arc::new(|_, _| Ok(())),
             Arc::new(move |s: &AppState| sink.lock().unwrap().push(s.clone())),
             PathBuf::from("/nonexistent"),
-        ));
-        (core, emitted)
+        ))
+    }
+
+    /// Finds T3 Code here at 0.1.10 after `SECS` seconds, and no other app.
+    fn slow_detect<const SECS: u64>(ade: Ade) -> Option<String> {
+        std::thread::sleep(Duration::from_secs(SECS));
+        (ade == Ade::T3).then(|| "0.1.10".to_string())
     }
 
     /// A launch, such as the restart after an update, with a saved session that reads slowly,
@@ -6241,18 +6258,22 @@ mod tests {
     #[tokio::test]
     async fn a_launch_with_a_saved_session_is_starting_until_it_is_in_place() {
         let (_server, base) = listing_server().await;
-        let (core, emitted) = launching_core(&base);
+        let emitted = Arc::default();
+        let core = launching_core(&base, &emitted);
         let s = core.state();
         assert!(s.starting && !s.signed_in, "get_state at launch");
         let b = base.clone();
-        core.start_with(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            Session::load_from(
-                &b,
-                Some("ibk_test".into()),
-                Arc::new(MemoryStore::default()),
-            )
-        })
+        core.start_with(
+            move || {
+                std::thread::sleep(Duration::from_millis(200));
+                Session::load_from(
+                    &b,
+                    Some("ibk_test".into()),
+                    Arc::new(MemoryStore::default()),
+                )
+            },
+            |_| None,
+        )
         .await;
         let states = emitted.lock().unwrap().clone();
         assert!(!states.is_empty());
@@ -6262,6 +6283,85 @@ mod tests {
         );
         let s = core.state();
         assert!(s.signed_in && !s.starting);
+    }
+
+    /// The machine list, which also notes whether the last state had the apps found here.
+    struct ListedAfterApps {
+        emitted: Arc<Mutex<Vec<AppState>>>,
+        apps_known: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl wiremock::Respond for ListedAfterApps {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let known = self
+                .emitted
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|s| s.desktop(Ade::T3).is_some());
+            self.apps_known.lock().unwrap().push(known);
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"machines": [], "nextCursor": null}))
+        }
+    }
+
+    /// A launch with a saved session whose apps take 2 s to be found: the signed-in view shows
+    /// as soon as the session is read, before the apps are found. The first refresh asks for
+    /// the machines only once they are, as before.
+    #[tokio::test]
+    async fn a_launch_shows_the_signed_in_view_before_the_apps_are_found() {
+        use wiremock::matchers::{method, path};
+        let emitted: Arc<Mutex<Vec<AppState>>> = Arc::default();
+        let apps_known = Arc::new(Mutex::new(Vec::new()));
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(ListedAfterApps {
+                emitted: emitted.clone(),
+                apps_known: apps_known.clone(),
+            })
+            .mount(&server)
+            .await;
+        let base = Url::parse(&server.uri()).unwrap();
+        let core = launching_core(&base, &emitted);
+        let b = base.clone();
+        let began = Instant::now();
+        let shown = {
+            let core = core.clone();
+            let emitted = emitted.clone();
+            tokio::spawn(async move {
+                // The signed-in view, as the popover gets it.
+                loop {
+                    if emitted.lock().unwrap().iter().any(|s| s.signed_in) {
+                        return (began.elapsed(), core.state().desktop(Ade::T3).is_some());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        core.start_with(
+            move || {
+                Session::load_from(
+                    &b,
+                    Some("ibk_test".into()),
+                    Arc::new(MemoryStore::default()),
+                )
+            },
+            slow_detect::<2>,
+        )
+        .await;
+        let (after, apps_then) = shown.await.unwrap();
+        assert!(after < Duration::from_secs(1), "signed in after {after:?}");
+        assert!(!apps_then, "the apps were found before the signed-in view");
+        let states = emitted.lock().unwrap().clone();
+        let first = states.iter().find(|s| s.signed_in).unwrap();
+        assert!(!first.starting && first.desktop(Ade::T3).is_none());
+        let asked = apps_known.lock().unwrap().clone();
+        assert!(!asked.is_empty(), "the first refresh listed the machines");
+        assert!(
+            asked.iter().all(|k| *k),
+            "the machines were listed before the apps were found"
+        );
     }
 
     /// A launch with no saved session, or whose keychain does not read, shows the sign-in in
@@ -6284,14 +6384,27 @@ mod tests {
         let stores: [Arc<dyn TokenStore>; 2] =
             [Arc::new(MemoryStore::default()), Arc::new(Unreadable)];
         for store in stores {
-            let (core, emitted) = launching_core(&base);
+            let emitted = Arc::default();
+            let core = launching_core(&base, &emitted);
             let b = base.clone();
-            core.start_with(move || Session::load_from(&b, None, store))
-                .await;
+            core.start_with(
+                move || Session::load_from(&b, None, store),
+                slow_detect::<1>,
+            )
+            .await;
             let first = emitted.lock().unwrap()[0].clone();
             assert!(!first.starting && !first.signed_in, "{first:?}");
+            assert!(
+                first.desktop(Ade::T3).is_none(),
+                "the sign-in waited for the apps"
+            );
             let s = core.state();
             assert!(!s.starting && !s.signed_in);
+            assert_eq!(
+                s.desktop(Ade::T3),
+                Some("0.1.10"),
+                "the apps were still found"
+            );
         }
     }
 
