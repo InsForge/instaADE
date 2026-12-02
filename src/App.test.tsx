@@ -391,6 +391,36 @@ test("Delete sandbox asks to confirm inside the menu", async () => {
   expect(invoke).toHaveBeenCalledWith("delete", { id: "a" });
 });
 
+const T3_LEFTOVER = "T3 Code still lists dev-1. In T3 Code, open Settings → Environments and remove it.";
+
+test("deleting a sandbox T3 Code paired with says to remove it in T3 Code", async () => {
+  show({}, [{}]);
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Delete sandbox" }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Confirm delete" }));
+  expect(await screen.findByText(T3_LEFTOVER)).toBeTruthy();
+});
+
+test("no T3 Code note after deleting a sandbox it never paired with, or a failed delete", async () => {
+  show({}, [{ connected: false }]);
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Delete sandbox" }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Confirm delete" }));
+  await waitFor(() => expect(calls("delete").length).toBe(1));
+  expect(screen.queryByText(T3_LEFTOVER)).toBeNull();
+  cleanup();
+
+  show({}, [{}], { delete: () => Promise.reject({ kind: "api", message: "machine_busy" }) });
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Delete sandbox" }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Confirm delete" }));
+  expect(await screen.findByText("machine_busy")).toBeTruthy();
+  expect(screen.queryByText(T3_LEFTOVER)).toBeNull();
+});
+
 test("Copy SSH command asks for the command only when chosen and copies it", async () => {
   const user = userEvent.setup();
   show({}, [{}]);
@@ -968,6 +998,7 @@ test("details: Pause, Pair again and a confirmed delete", async () => {
   expect(calls("delete").length).toBe(0);
   await userEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
   expect(invoke).toHaveBeenCalledWith("delete", { id: "a" });
+  expect(await screen.findByText(T3_LEFTOVER)).toBeTruthy();
 });
 
 // ---- settings ----

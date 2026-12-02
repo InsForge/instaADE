@@ -1460,6 +1460,31 @@ async fn two_pairings_at_once_share_one_proxy() {
 }
 
 #[tokio::test]
+async fn a_new_sandboxs_port_is_listed_as_given_when_it_pairs() {
+    let (t3, upstream_url) = fake_t3(true).await;
+    let (_api, client) = instabox_api(&upstream_url, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(
+        dir.path().to_path_buf(),
+        FakeControl::new("running", true, t3.clone()),
+        Arc::new(MemoryTokenStore::default()),
+        tuning(Duration::from_secs(60)),
+        false,
+    );
+    hub.pair_link(&client, "m_test", "qa").await.unwrap();
+    let port: u16 = hub
+        .switch_guide("m_test")
+        .await
+        .unwrap()
+        .new_address
+        .strip_prefix("http://localhost:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(hub.given_ports().unwrap(), [port]);
+}
+
+#[tokio::test]
 async fn pairing_goes_through_the_proxy() {
     let (t3, upstream_url) = fake_t3(true).await;
     // A T3 with DPoP: no bearer session is issued (no exec of `t3 auth session issue`).

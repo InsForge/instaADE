@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { adeSwitched, connectSandbox, createSandbox, getState, hidePopover, onState, openInAde, openRepo, setScreen, toErrorView } from "./api";
+import { adeSwitched, connectSandbox, createSandbox, deleteSandbox, getState, hidePopover, onState, openInAde, openRepo, setScreen, toErrorView } from "./api";
 import AdePicker from "./AdePicker";
 import type { Mode } from "./ades";
 import { agentKey } from "./common";
@@ -21,7 +21,7 @@ import SandboxMenu from "./SandboxMenu";
 import Settings from "./Settings";
 import Setup from "./Setup";
 import T3SwitchGuide from "./T3SwitchGuide";
-import type { AdeId, AppState, ErrorView } from "./types";
+import type { AdeId, AppState, ErrorView, SandboxView } from "./types";
 
 /** repos: the repo picker of Paradev's repo step on sandbox `id`, opened from the list or its details (`from`). */
 type View =
@@ -36,6 +36,8 @@ const sameError = (a: ErrorView | null | undefined, b: ErrorView | null | undefi
   !!a && !!b && a.kind === b.kind && a.message === b.message;
 
 export const SSH_COPIED = "SSH command copied";
+/** T3 Code keeps a deleted sandbox it paired with, and has no way for InstaADE to remove it. */
+export const t3Leftover = (name: string) => `T3 Code still lists ${name}. In T3 Code, open Settings → Environments and remove it.`;
 
 /** `showHero`: the browser preview's original hero layout (`?layout=hero`). */
 export default function App({ showHero = false }: { showHero?: boolean }) {
@@ -234,6 +236,11 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const open = (id: string, ade: AdeId) => {
     void run(() => openInAde(id, ade));
   };
+  const remove = (s: SandboxView) => {
+    void run(() => deleteSandbox(s.id)).then((ok) => {
+      if (ok && s.connected) setNotice(t3Leftover(s.name));
+    });
+  };
   const create = (args: CreateArgs, size: string) => {
     made.current = null;
     setPending({ name: args.name, size });
@@ -331,6 +338,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         onOpen={open}
         onConnect={connect}
         onChooseRepo={chooseRepo}
+        onDelete={remove}
       />
     );
   } else {
@@ -382,6 +390,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
           onOpen={open}
           onConnect={connect}
           onCopied={() => setNotice(SSH_COPIED)}
+          onDelete={remove}
           onClose={closeMenu}
         />
       )}

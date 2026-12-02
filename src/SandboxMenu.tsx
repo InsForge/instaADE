@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { deleteSandbox, openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
+import { openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { BUSY, copyText, isAsleep, isFree } from "./common";
@@ -20,6 +20,7 @@ interface Props {
   onOpen: (id: string, ade: AdeId) => void;
   onConnect: (id: string, ade: AdeId) => void;
   onCopied: () => void;
+  onDelete: (s: SandboxView) => void;
   onClose: () => void;
 }
 
@@ -36,7 +37,7 @@ function Item({ children, onClick, disabled, danger }: { children: ReactNode; on
 
 const Sep = () => <div className="menu-sep" role="separator" />;
 
-export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onClose }: Props) {
+export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onDelete, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const hint = useId();
   const [sub, setSub] = useState<"size" | "sleep" | null>(null);
@@ -51,6 +52,10 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
   const act = (f: () => Promise<unknown>) => {
     close(true);
     void run(f);
+  };
+  const remove = () => {
+    close(true);
+    onDelete(s);
   };
   const items = () => [...(ref.current?.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:not(:disabled)') ?? [])];
 
@@ -220,7 +225,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       <Item onClick={() => act(() => openSsh(s.id))}>Open in Terminal</Item>
       <Sep />
       {paired && !s.desktopBehind && <Item onClick={() => act(() => reinstallT3(s.id))}>Reinstall T3</Item>}
-      <Item danger onClick={() => (confirmDelete ? act(() => deleteSandbox(s.id)) : setConfirmDelete(true))}>
+      <Item danger onClick={() => (confirmDelete ? remove() : setConfirmDelete(true))}>
         {confirmDelete ? "Confirm delete" : "Delete sandbox"}
       </Item>
     </div>

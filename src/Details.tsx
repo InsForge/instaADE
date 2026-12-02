@@ -2,7 +2,6 @@ import { useEffect, useId, useState } from "react";
 import {
   agentSignIn,
   agentStatus,
-  deleteSandbox,
   openSsh,
   pairAgain,
   pause,
@@ -42,6 +41,7 @@ interface Props {
   onConnect: (id: string, ade: AdeId) => void;
   /** Opens the repo picker of Paradev's repo step on the sandbox. */
   onChooseRepo: (id: string) => void;
+  onDelete: (s: SandboxView) => void;
 }
 
 export function formatMinutes(m: number): string {
@@ -107,7 +107,7 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
 /** The SSH box: nothing asked yet, the login command, or why it could not be made. */
 type Ssh = { command: string } | { error: string } | null;
 
-export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo }: Props) {
+export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo, onDelete }: Props) {
   const free = isFree(s, state.tier);
   // Pairing and reconnect controls follow the selected ADE; the connection list shows every ADE.
   const ade = mode === "instabox" ? null : mode;
@@ -393,7 +393,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           )}
 
           <hr className="delete-divider" />
-          <button className="btn text red lg" onClick={() => (confirmDelete ? run(() => deleteSandbox(s.id)) : setConfirmDelete(true))}>
+          <button className="btn text red lg" onClick={() => (confirmDelete ? onDelete(s) : setConfirmDelete(true))}>
             {confirmDelete ? "Confirm delete" : "Delete sandbox"}
           </button>
         </div>
