@@ -111,10 +111,11 @@ pub async fn open_ade_in_terminal(core: Shared<'_>, id: String, ade: Option<Ade>
     core.inner().clone().open_ade_in_terminal(&id, ade).await
 }
 
-/// Done on the next step in the ADE on the sandbox (`AppState::next_steps`).
+/// Done on the next step in the ADE on the sandbox (`AppState::next_steps`). Orca's and
+/// Paseo's is saved for the user, so it lasts across restarts.
 #[tauri::command]
-pub fn dismiss_next_step(core: Shared<'_>, id: String, ade: Ade) {
-    core.dismiss_next_step(&id, ade);
+pub async fn dismiss_next_step(core: Shared<'_>, id: String, ade: Ade) -> Res<()> {
+    core.inner().clone().done_next_step(&id, ade).await
 }
 
 /// Hides the popover at Escape, also while a next step holds it.
