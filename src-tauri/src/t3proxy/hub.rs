@@ -29,11 +29,10 @@ const RETIRED_PORTS: &str = "retired-ports.json";
 /// In a sandbox's folder before its proxy has a record: its switch guide is not due.
 const SWITCH_GUIDE_DONE: &str = "switch-guide-done";
 
-/// Removes what `finish_switch_guide` keeps for the sandboxes in `dir` that have no proxy
-/// yet. A start with the proxy off calls it: T3 Code may pair them directly from there.
-pub fn clear_switch_guide_markers(dir: &std::path::Path) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        clear_switch_guide_marker(&entry.path());
+/// `Hub::paired_directly` for the hub in `dir` that is not running: the proxy is off.
+pub fn paired_directly_in(dir: &std::path::Path, id: &str) {
+    if valid_id(id) {
+        clear_switch_guide_marker(&dir.join(id));
     }
 }
 
@@ -708,9 +707,7 @@ impl Hub {
     /// T3 Code paired with sandbox `id` at its published address: when the proxy pairs it
     /// later, the guide to switch from there is due again.
     pub fn paired_directly(&self, id: &str) {
-        if valid_id(id) {
-            clear_switch_guide_marker(&self.dir.join(id));
-        }
+        paired_directly_in(&self.dir, id);
     }
 
     /// A new pairing URL of sandbox `id`'s proxy, the one T3 Code's Add route takes:

@@ -1323,6 +1323,9 @@ pub struct Core {
     /// The T3 local proxy, with the gate `INSTAADE_T3_PROXY` gave at startup. Set at startup
     /// unless that turns it off.
     t3_proxy: OnceLock<(Arc<t3proxy::Hub>, t3proxy::Gate)>,
+    /// The T3 proxy's folder, set at startup also when `INSTAADE_T3_PROXY` turns it off: a
+    /// direct pairing then clears what a failed proxy pairing left there.
+    t3_proxy_dir: OnceLock<PathBuf>,
     /// Shows the popover when it is hidden, without taking the focus. Set once, at startup;
     /// a test that does not set it shows nothing.
     show_popover: OnceLock<Arc<dyn Fn() + Send + Sync>>,
@@ -1618,6 +1621,7 @@ impl Core {
             probing: Mutex::new(HashSet::new()),
             onboarded: Mutex::new(HashSet::new()),
             t3_proxy: OnceLock::new(),
+            t3_proxy_dir: OnceLock::new(),
             show_popover: OnceLock::new(),
             popover_shown: OnceLock::new(),
             settings: OnceLock::new(),
@@ -1856,12 +1860,19 @@ impl Core {
         None
     }
 
+    pub fn set_t3_proxy_dir(&self, dir: PathBuf) {
+        let _ = self.t3_proxy_dir.set(dir);
+    }
+
     /// T3 Code pairs with sandbox `id` at its published address, not through the proxy.
     fn t3_paired_directly(&self, ade: Ade, id: &str) {
-        if ade == Ade::T3
-            && let Some((hub, _)) = self.t3_proxy.get()
-        {
+        if ade != Ade::T3 {
+            return;
+        }
+        if let Some((hub, _)) = self.t3_proxy.get() {
             hub.paired_directly(id);
+        } else if let Some(dir) = self.t3_proxy_dir.get() {
+            t3proxy::hub::paired_directly_in(dir, id);
         }
     }
 
@@ -9042,18 +9053,19 @@ mod tests {
         assert_eq!(core.state().t3_switch.map(|g| g.id), Some("m1".into()));
     }
 
-    #[test]
-    fn a_start_with_the_t3_proxy_off_clears_the_switch_guide_markers() {
+    #[tokio::test]
+    async fn a_direct_pairing_with_the_t3_proxy_off_clears_its_switch_guide_marker() {
         let dir = tempfile::tempdir().unwrap();
-        let marked = dir.path().join("m1");
-        std::fs::create_dir(&marked).unwrap();
-        std::fs::write(marked.join("switch-guide-done"), b"").unwrap();
-        let kept = dir.path().join("m2");
-        std::fs::create_dir(&kept).unwrap();
-        std::fs::write(kept.join("record.json"), b"{}").unwrap();
-        t3proxy::hub::clear_switch_guide_markers(dir.path());
-        assert!(!marked.exists());
-        assert!(kept.join("record.json").exists());
+        let (core, opened, _, _server) = t3_switch_core(true, None).await;
+        core.set_t3_proxy_dir(dir.path().to_path_buf());
+        for id in ["m1", "m2"] {
+            std::fs::create_dir(dir.path().join(id)).unwrap();
+            std::fs::write(dir.path().join(id).join("switch-guide-done"), b"").unwrap();
+        }
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
+        assert!(!dir.path().join("m1").exists());
+        assert!(dir.path().join("m2").join("switch-guide-done").exists());
     }
 
     #[tokio::test]
