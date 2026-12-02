@@ -725,10 +725,11 @@ impl Hub {
     /// T3 Code paired with sandbox `id` at its published address: when the proxy pairs it
     /// later, the guide to switch from there is due again.
     pub async fn paired_directly(&self, id: &str) {
-        match self.runtime(id).await {
-            Some(rt) => rt.update_record(|r| r.switch_guide_done = false),
-            None => paired_directly_in(&self.dir, id),
+        if let Some(rt) = self.runtime(id).await {
+            rt.update_record(|r| r.switch_guide_done = false);
         }
+        // Also the marker a failed first pairing left: a later restart reads it again.
+        paired_directly_in(&self.dir, id);
     }
 
     /// A new pairing URL of sandbox `id`'s proxy, the one T3 Code's Add route takes:

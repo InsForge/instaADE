@@ -9069,6 +9069,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_direct_pairing_after_a_proxy_retry_also_clears_the_first_failures_marker() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, server) = t3_switch_core(false, Some(dir.path())).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert!(core.connect_sandbox("m1", Some(Ade::T3)).await.is_err());
+        core.ade_switched();
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1, "the retry pairs through the proxy");
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
+        assert!(!dir.path().join("m1").join("switch-guide-done").exists());
+    }
+
+    #[tokio::test]
     async fn a_direct_pairing_with_the_t3_proxy_off_clears_its_switch_guide_marker() {
         let dir = tempfile::tempdir().unwrap();
         let (core, opened, _, _server) = t3_switch_core(true, None).await;
