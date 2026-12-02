@@ -26,6 +26,8 @@ pub const BASE_PORT: u16 = 37800;
 const PORT_RANGE: u16 = 1000;
 /// The file in the hub's folder that lists the ports of deleted sandboxes.
 const RETIRED_PORTS: &str = "retired-ports.json";
+/// In a sandbox's folder before its proxy has a record: its switch guide is not due.
+const SWITCH_GUIDE_DONE: &str = "switch-guide-done";
 
 /// Issues a bearer session for the proxy on a T3 without DPoP, printed alone on stdout. The base
 /// directory is the `t3-instabox` service's (see `t3::PAIR_SCRIPT`).
@@ -614,7 +616,8 @@ impl Hub {
                     environment_id,
                     upstream_url: upstream.clone(),
                     client_tokens: saved.client_tokens,
-                    switch_guide_done: saved.switch_guide_done,
+                    switch_guide_done: saved.switch_guide_done
+                        || self.dir.join(id).join(SWITCH_GUIDE_DONE).exists(),
                 };
                 self.start(record, credential.clone(), listener).await?
             }
@@ -672,6 +675,14 @@ impl Hub {
     pub async fn finish_switch_guide(&self, id: &str) {
         if let Some(rt) = self.runtime(id).await {
             rt.update_record(|r| r.switch_guide_done = true);
+        } else if valid_id(id) {
+            // No proxy yet (its first pairing failed): the record it gets later takes this.
+            let dir = self.dir.join(id);
+            if let Err(e) = std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(dir.join(SWITCH_GUIDE_DONE), b""))
+            {
+                log_warn!("{id}: keeping the switch guide off: {e}");
+            }
         }
     }
 
