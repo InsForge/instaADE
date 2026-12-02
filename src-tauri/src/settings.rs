@@ -36,6 +36,15 @@ pub trait SettingsStore: Send + Sync {
     ) -> Result<HashSet<String>, String>;
     /// Keeps that `user` clicked Done on the next step in `ade` on sandbox `id`.
     fn add_step_done(&self, user: i64, id: &str, ade: Ade, gate: &dyn Gate) -> Result<(), String>;
+    /// Forgets that `user` clicked Done on the next step in `ade` on sandbox `id`: an Install or
+    /// Reconnect showed it again.
+    fn remove_step_done(
+        &self,
+        user: i64,
+        id: &str,
+        ade: Ade,
+        gate: &dyn Gate,
+    ) -> Result<(), String>;
     /// Drops the Dones of `user` whose sandbox `listed` (the whole machine list) does not have,
     /// and returns the rest of `user`'s, in the ADEs this build knows.
     fn prune_steps_done(
@@ -256,6 +265,22 @@ impl SettingsStore for FileSettings {
         })
     }
 
+    fn remove_step_done(
+        &self,
+        user: i64,
+        id: &str,
+        ade: Ade,
+        gate: &dyn Gate,
+    ) -> Result<(), String> {
+        self.change_done(gate, |done| {
+            let removed = done
+                .get_mut(&user.to_string())
+                .and_then(|ades| ades.get_mut(ade.id()))
+                .is_some_and(|ids| ids.remove(id));
+            (removed, ())
+        })
+    }
+
     fn prune_steps_done(
         &self,
         user: i64,
@@ -320,6 +345,22 @@ impl SettingsStore for MemorySettings {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert((user, id.to_string(), ade));
+        });
+        Ok(())
+    }
+
+    fn remove_step_done(
+        &self,
+        user: i64,
+        id: &str,
+        ade: Ade,
+        gate: &dyn Gate,
+    ) -> Result<(), String> {
+        guarded(gate, || {
+            self.done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(user, id.to_string(), ade));
         });
         Ok(())
     }
@@ -578,6 +619,49 @@ mod tests {
     }
 
     #[test]
+    fn remove_drops_only_that_users_done_of_that_sandbox_and_ade() {
+        let (_d, path) = file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"githubLater": {"7": ["m1"]}, "stepsDone": {"7": {"later-ade": ["m1"], "orca": ["m1"], "paseo": ["m1", "m2"]}, "8": {"paseo": ["m1"]}}}"#,
+        )
+        .unwrap();
+        let store = FileSettings::new(path.clone());
+        store.remove_step_done(7, "m1", Ade::Paseo, &Open).unwrap();
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({
+                "githubLater": {"7": ["m1"]},
+                "stepsDone": {
+                    "7": {"later-ade": ["m1"], "orca": ["m1"], "paseo": ["m2"]},
+                    "8": {"paseo": ["m1"]}
+                }
+            })
+        );
+        // The last one of a user goes with its ADE and user.
+        store.remove_step_done(8, "m1", Ade::Paseo, &Open).unwrap();
+        assert_eq!(
+            saved(&path)["stepsDone"],
+            serde_json::json!({"7": {"later-ade": ["m1"], "orca": ["m1"], "paseo": ["m2"]}})
+        );
+        // Nothing to remove, or a closed gate: the file stays as it is.
+        let before = std::fs::read_to_string(&path).unwrap();
+        store.remove_step_done(9, "m1", Ade::Paseo, &Open).unwrap();
+        store.remove_step_done(7, "m3", Ade::Orca, &Open).unwrap();
+        store.remove_step_done(7, "m1", Ade::Orca, &Closed).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // An unreadable value is never written over.
+        let text = r#"{"stepsDone": {"7": ["m1"]}}"#;
+        std::fs::write(&path, text).unwrap();
+        let err = store
+            .remove_step_done(7, "m1", Ade::Paseo, &Open)
+            .unwrap_err();
+        assert!(err.contains("left unchanged"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
     fn done_of_an_unknown_ade_is_kept_and_an_unreadable_one_never_written_over() {
         let (_d, path) = file();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -633,6 +717,22 @@ mod tests {
         assert_eq!(
             store.prune_steps_done(8, &set(&["gone"]), &Open).unwrap(),
             done(&[("gone", Ade::Paseo)])
+        );
+        store
+            .remove_step_done(8, "gone", Ade::Paseo, &Open)
+            .unwrap();
+        store
+            .remove_step_done(7, "kept", Ade::Orca, &Closed)
+            .unwrap();
+        assert!(
+            store
+                .prune_steps_done(8, &set(&["gone"]), &Open)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.prune_steps_done(7, &set(&["kept"]), &Open).unwrap(),
+            done(&[("kept", Ade::Orca)])
         );
     }
 }
