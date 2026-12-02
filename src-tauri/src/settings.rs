@@ -1,8 +1,13 @@
-//! The app's saved settings, `settings.json` in the app config dir. It holds the sandboxes
-//! whose GitHub sign-in each instabox user put off with Later, so the offer does not come back
-//! after a restart: `{"githubLater": {"<user id>": ["<sandbox id>", ...]}}`. Each user's Later
-//! stands on its own: another user signed in on this computer neither sees nor drops it, also
-//! for a sandbox they share in a workspace.
+//! The app's saved settings, `settings.json` in the app config dir. For each instabox user it
+//! holds:
+//! - the sandboxes whose GitHub sign-in the user put off with Later, so the offer does not come
+//!   back after a restart: `{"githubLater": {"<user id>": ["<sandbox id>", ...]}}`;
+//! - the next steps of an SSH host ADE (Orca, Paseo) the user clicked Done on, so an Open does
+//!   not show them again after a restart: `{"stepsDone": {"<user id>": {"<ADE id>":
+//!   ["<sandbox id>", ...]}}}`. The ADE's app keeps the host the user added there.
+//!
+//! Each user's entries stand on their own: another user signed in on this computer neither sees
+//! nor drops them, also for a sandbox they share in a workspace.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -10,9 +15,11 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
+use crate::ade::Ade;
 use crate::gate::{Gate, guarded};
 
 const GITHUB_LATER: &str = "githubLater";
+const STEPS_DONE: &str = "stepsDone";
 
 /// Every write goes through the caller's gate, right when it happens: a change of a flow whose
 /// account has changed since is not written, and that is not an error.
@@ -27,10 +34,24 @@ pub trait SettingsStore: Send + Sync {
         listed: &HashSet<String>,
         gate: &dyn Gate,
     ) -> Result<HashSet<String>, String>;
+    /// Keeps that `user` clicked Done on the next step in `ade` on sandbox `id`.
+    fn add_step_done(&self, user: i64, id: &str, ade: Ade, gate: &dyn Gate) -> Result<(), String>;
+    /// Drops the Dones of `user` whose sandbox `listed` (the whole machine list) does not have,
+    /// and returns the rest of `user`'s, in the ADEs this build knows.
+    fn prune_steps_done(
+        &self,
+        user: i64,
+        listed: &HashSet<String>,
+        gate: &dyn Gate,
+    ) -> Result<HashSet<(String, Ade)>, String>;
 }
 
 /// The sandboxes each user put off, by user id.
 type Later = BTreeMap<String, BTreeSet<String>>;
+
+/// The sandboxes whose next step each user clicked Done on, by user id, then ADE id. An ADE id
+/// this build does not know is kept as it is.
+type Done = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
 
 /// `githubLater` as written now, `{"<user id>": ["<sandbox id>", ...]}`, or as the first
 /// builds wrote it, `{"<sandbox id>": <user id>}`, which kept one user per sandbox. The flag
@@ -133,6 +154,22 @@ impl FileSettings {
         std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
     }
 
+    /// Reads, lets `f` change the file's object, and writes it through `gate` when `f` says
+    /// so. Returns what `f` returns.
+    fn edit<R>(
+        &self,
+        gate: &dyn Gate,
+        f: impl FnOnce(&mut Map<String, Value>) -> Result<(bool, R), String>,
+    ) -> Result<R, String> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.read()?;
+        let (write, out) = f(&mut map)?;
+        if write {
+            guarded(gate, || self.write(&map)).unwrap_or(Ok(()))?;
+        }
+        Ok(out)
+    }
+
     /// Reads, lets `f` change the Later entries, and writes through `gate` when `f` changed
     /// them or the file had the first shape. Returns what `f` returns.
     fn change<R>(
@@ -140,20 +177,44 @@ impl FileSettings {
         gate: &dyn Gate,
         f: impl FnOnce(&mut Later) -> (bool, R),
     ) -> Result<R, String> {
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.read()?;
-        // A shape from a newer build is not ours to fix: leave the file alone.
-        let (mut later, old) =
-            parse_later(map.remove(GITHUB_LATER)).map_err(|r| self.unreadable(r))?;
-        let (changed, out) = f(&mut later);
-        later.retain(|_, ids| !ids.is_empty());
-        if changed || old {
+        self.edit(gate, |map| {
+            // A shape from a newer build is not ours to fix: leave the file alone.
+            let (mut later, old) =
+                parse_later(map.remove(GITHUB_LATER)).map_err(|r| self.unreadable(r))?;
+            let (changed, out) = f(&mut later);
+            later.retain(|_, ids| !ids.is_empty());
             if !later.is_empty() {
                 map.insert(GITHUB_LATER.into(), later_value(&later));
             }
-            guarded(gate, || self.write(&map)).unwrap_or(Ok(()))?;
-        }
-        Ok(out)
+            Ok((changed || old, out))
+        })
+    }
+
+    /// Reads, lets `f` change the Done entries, and writes through `gate` when `f` changed
+    /// them. Returns what `f` returns.
+    fn change_done<R>(
+        &self,
+        gate: &dyn Gate,
+        f: impl FnOnce(&mut Done) -> (bool, R),
+    ) -> Result<R, String> {
+        self.edit(gate, |map| {
+            // A shape from a newer build is not ours to fix: leave the file alone.
+            let mut done: Done = match map.remove(STEPS_DONE) {
+                None => Done::new(),
+                Some(v) => serde_json::from_value(v)
+                    .map_err(|e| self.unreadable(&format!("stepsDone: {e}")))?,
+            };
+            let (changed, out) = f(&mut done);
+            for ades in done.values_mut() {
+                ades.retain(|_, ids| !ids.is_empty());
+            }
+            done.retain(|_, ades| !ades.is_empty());
+            if !done.is_empty() {
+                let value = serde_json::to_value(&done).map_err(|e| e.to_string())?;
+                map.insert(STEPS_DONE.into(), value);
+            }
+            Ok((changed, out))
+        })
     }
 }
 
@@ -182,16 +243,53 @@ impl SettingsStore for FileSettings {
             (mine.len() != before, kept)
         })
     }
+
+    fn add_step_done(&self, user: i64, id: &str, ade: Ade, gate: &dyn Gate) -> Result<(), String> {
+        self.change_done(gate, |done| {
+            let added = done
+                .entry(user.to_string())
+                .or_default()
+                .entry(ade.id().to_string())
+                .or_default()
+                .insert(id.to_string());
+            (added, ())
+        })
+    }
+
+    fn prune_steps_done(
+        &self,
+        user: i64,
+        listed: &HashSet<String>,
+        gate: &dyn Gate,
+    ) -> Result<HashSet<(String, Ade)>, String> {
+        self.change_done(gate, |done| {
+            let mut changed = false;
+            let mut kept = HashSet::new();
+            for (ade, ids) in done.entry(user.to_string()).or_default() {
+                let before = ids.len();
+                ids.retain(|id| listed.contains(id));
+                changed |= ids.len() != before;
+                if let Some(ade) = Ade::from_id(ade) {
+                    kept.extend(ids.iter().map(|id| (id.clone(), ade)));
+                }
+            }
+            (changed, kept)
+        })
+    }
 }
 
-/// Settings in memory, for tests: the (user, sandbox) pairs.
+/// Settings in memory, for tests: the (user, sandbox) pairs of Later, and the (user, sandbox,
+/// ADE) triples of Done.
 #[derive(Default)]
-pub struct MemorySettings(Mutex<HashSet<(i64, String)>>);
+pub struct MemorySettings {
+    later: Mutex<HashSet<(i64, String)>>,
+    done: Mutex<HashSet<(i64, String, Ade)>>,
+}
 
 impl SettingsStore for MemorySettings {
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
         guarded(gate, || {
-            self.0
+            self.later
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert((user, id.to_string()));
@@ -205,7 +303,7 @@ impl SettingsStore for MemorySettings {
         listed: &HashSet<String>,
         gate: &dyn Gate,
     ) -> Result<HashSet<String>, String> {
-        let mut later = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut later = self.later.lock().unwrap_or_else(|e| e.into_inner());
         guarded(gate, || {
             later.retain(|(u, id)| *u != user || listed.contains(id));
         });
@@ -213,6 +311,33 @@ impl SettingsStore for MemorySettings {
             .iter()
             .filter(|(u, _)| *u == user)
             .map(|(_, id)| id.clone())
+            .collect())
+    }
+
+    fn add_step_done(&self, user: i64, id: &str, ade: Ade, gate: &dyn Gate) -> Result<(), String> {
+        guarded(gate, || {
+            self.done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((user, id.to_string(), ade));
+        });
+        Ok(())
+    }
+
+    fn prune_steps_done(
+        &self,
+        user: i64,
+        listed: &HashSet<String>,
+        gate: &dyn Gate,
+    ) -> Result<HashSet<(String, Ade)>, String> {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        guarded(gate, || {
+            done.retain(|(u, id, _)| *u != user || listed.contains(id));
+        });
+        Ok(done
+            .iter()
+            .filter(|(u, ..)| *u == user)
+            .map(|(_, id, ade)| (id.clone(), *ade))
             .collect())
     }
 }
@@ -406,6 +531,81 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("m1"));
     }
 
+    fn done(pairs: &[(&str, Ade)]) -> HashSet<(String, Ade)> {
+        pairs
+            .iter()
+            .map(|(id, ade)| (id.to_string(), *ade))
+            .collect()
+    }
+
+    #[test]
+    fn done_survives_a_new_store_per_user_and_ade_next_to_later() {
+        let (_d, path) = file();
+        let store = FileSettings::new(path.clone());
+        store.add_github_later(7, "m1", &Open).unwrap();
+        store.add_step_done(7, "m1", Ade::Paseo, &Open).unwrap();
+        store.add_step_done(7, "m2", Ade::Orca, &Open).unwrap();
+        store.add_step_done(8, "m1", Ade::Paseo, &Open).unwrap();
+        let again = FileSettings::new(path.clone());
+        let all = set(&["m1", "m2"]);
+        assert_eq!(
+            again.prune_steps_done(7, &all, &Open).unwrap(),
+            done(&[("m1", Ade::Paseo), ("m2", Ade::Orca)])
+        );
+        assert_eq!(
+            again.prune_steps_done(8, &all, &Open).unwrap(),
+            done(&[("m1", Ade::Paseo)])
+        );
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({
+                "githubLater": {"7": ["m1"]},
+                "stepsDone": {"7": {"orca": ["m2"], "paseo": ["m1"]}, "8": {"paseo": ["m1"]}}
+            })
+        );
+        // m1 is gone from user 7's list: only their Done on it goes, and Later keeps its own.
+        assert_eq!(
+            again.prune_steps_done(7, &set(&["m2"]), &Open).unwrap(),
+            done(&[("m2", Ade::Orca)])
+        );
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({
+                "githubLater": {"7": ["m1"]},
+                "stepsDone": {"7": {"orca": ["m2"]}, "8": {"paseo": ["m1"]}}
+            })
+        );
+    }
+
+    #[test]
+    fn done_of_an_unknown_ade_is_kept_and_an_unreadable_one_never_written_over() {
+        let (_d, path) = file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A newer build's ADE: not returned, and kept while its sandbox is listed.
+        std::fs::write(&path, r#"{"stepsDone": {"7": {"later-ade": ["m1"]}}}"#).unwrap();
+        let store = FileSettings::new(path.clone());
+        store.add_step_done(7, "m1", Ade::Paseo, &Open).unwrap();
+        assert_eq!(
+            store.prune_steps_done(7, &set(&["m1"]), &Open).unwrap(),
+            done(&[("m1", Ade::Paseo)])
+        );
+        assert_eq!(
+            saved(&path),
+            serde_json::json!({"stepsDone": {"7": {"later-ade": ["m1"], "paseo": ["m1"]}}})
+        );
+        for text in [
+            r#"{"stepsDone": [1]}"#,
+            r#"{"stepsDone": {"7": ["m1"]}}"#,
+            r#"{"stepsDone": {"7": {"paseo": [1]}}}"#,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = store.add_step_done(7, "m1", Ade::Paseo, &Open).unwrap_err();
+            assert!(err.contains("left unchanged"), "{err}");
+            assert!(store.prune_steps_done(7, &set(&[]), &Open).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
     #[test]
     fn memory_settings_follow_the_same_rules() {
         let store = MemorySettings::default();
@@ -422,6 +622,17 @@ mod tests {
                 .prune_github_later(8, &set(&["theirs", "kept"]), &Open)
                 .unwrap(),
             set(&["theirs", "kept"])
+        );
+        store.add_step_done(7, "gone", Ade::Paseo, &Open).unwrap();
+        store.add_step_done(7, "kept", Ade::Orca, &Open).unwrap();
+        store.add_step_done(8, "gone", Ade::Paseo, &Open).unwrap();
+        assert_eq!(
+            store.prune_steps_done(7, &set(&["kept"]), &Open).unwrap(),
+            done(&[("kept", Ade::Orca)])
+        );
+        assert_eq!(
+            store.prune_steps_done(8, &set(&["gone"]), &Open).unwrap(),
+            done(&[("gone", Ade::Paseo)])
         );
     }
 }

@@ -122,7 +122,8 @@ pub fn run() {
                 emit,
                 dirs::home_dir().unwrap_or_default(),
             ));
-            // Later on the GitHub sign-in of a sandbox lasts across restarts.
+            // Later on the GitHub sign-in of a sandbox, and Done on Orca's and Paseo's next step,
+            // last across restarts.
             core.set_settings(Arc::new(FileSettings::new(
                 handle
                     .path()

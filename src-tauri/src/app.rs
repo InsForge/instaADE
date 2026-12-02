@@ -557,7 +557,8 @@ pub struct Data {
     pub open_probes: HashMap<(String, Ade), String>,
     /// The sandboxes and ADEs whose next step the user clicked Done on. An Open shows that
     /// step no more; an Install or Reconnect shows it again. Kept while the app runs, for the
-    /// signed-in account.
+    /// signed-in account. An SSH host ADE's Done (Orca, Paseo) is also in the settings, and
+    /// read back at each full refresh (`load_steps_done`).
     pub steps_done: HashSet<(String, Ade)>,
     /// The next steps that hold the popover open when it loses focus: each came with an
     /// Install, a Reconnect or a create, and the user has not hidden the popover or left the
@@ -1332,9 +1333,10 @@ pub struct Core {
     /// Whether the popover shows now, so a watch asks only while someone can see its ticks.
     /// Set once, at startup; without it, it never shows, as in a test that does not set it.
     popover_shown: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
-    /// The app's saved settings, which keep Later on the GitHub sign-in. Set once, at startup
-    /// (`set_settings`). A test that does not set them keeps Later in memory, and its connects
-    /// and creates check no GitHub, so the commands they run stay as they are.
+    /// The app's saved settings, which keep Later on the GitHub sign-in and Done on an SSH host
+    /// ADE's next step. Set once, at startup (`set_settings`). A test that does not set them
+    /// keeps Later and Done in memory, and its connects and creates check no GitHub, so the
+    /// commands they run stay as they are.
     settings: OnceLock<Arc<dyn SettingsStore>>,
     /// The GitHub sign-ins that run, by sandbox, with their account and the sender that
     /// cancels them (`github_cancel`).
@@ -2355,14 +2357,15 @@ impl Core {
     /// `refresh` and its syncs. A full one also finds the SSH hosts (Orca, Paseo) whose sandbox the
     /// account's whole machine list no longer has. Only hosts written before the list was read
     /// count: one written since may be of a sandbox made after it. None when the list failed,
-    /// was not whole, or the account changed. A full one reads Later on the GitHub sign-in too
-    /// (`load_github_later`).
+    /// was not whole, or the account changed. A full one reads Later on the GitHub sign-in and
+    /// Done on the next steps too (`load_github_later`, `load_steps_done`).
     async fn refresh_and_find_gone(self: &Arc<Self>, full: bool) -> Option<Gone> {
         let before = if full { self.host_ids().await } else { None };
         let (jobs, listed) = self.refresh_listed(full).await;
         self.spawn_sync(jobs);
         if full && let Some(l) = &listed {
             self.load_github_later(l).await;
+            self.load_steps_done(l).await;
         }
         let (before, listed) = (before?, listed?);
         Some(Gone {
@@ -4289,7 +4292,8 @@ impl Core {
     /// shows the step no more while the app runs; an Install or Reconnect shows it again. A
     /// repo step showed the GitHub sign-in in place of its own block, so its Done also ends
     /// the block that says GitHub signed in there (`github_done`): it does not show after it.
-    pub fn dismiss_next_step(&self, id: &str, ade: Ade) {
+    /// False when the sandbox had no such step. The app saves it with `done_next_step`.
+    pub fn dismiss_next_step(&self, id: &str, ade: Ade) -> bool {
         self.update(|i| {
             let Some(kind) = i
                 .state
@@ -4298,7 +4302,7 @@ impl Core {
                 .find(|s| s.is(id, ade))
                 .map(|s| s.kind)
             else {
-                return;
+                return false;
             };
             i.state.next_steps.retain(|s| !s.is(id, ade));
             i.data.steps_holding.remove(&(id.to_string(), ade));
@@ -4310,6 +4314,66 @@ impl Core {
                 *just = None;
                 i.github_views();
             }
+            true
+        })
+    }
+
+    /// Done on the next step in `ade` on sandbox `id` (`dismiss_next_step`). An SSH host ADE's
+    /// app (Orca, Paseo) keeps the host the user connected or added there, and reaches it by
+    /// itself after the sandbox slept. So the settings keep its Done for this user, and an Open
+    /// after a restart shows the step no more. Without a known user, or the settings, it lasts
+    /// until the app quits.
+    pub async fn done_next_step(self: &Arc<Self>, id: &str, ade: Ade) -> Res<()> {
+        let account = self.account();
+        if !self.dismiss_next_step(id, ade) || !matches!(ade.open(), Open::SshHost(_)) {
+            return Ok(());
+        }
+        let user = self.read_in(account, |i| i.data.user()).flatten();
+        let (Some(store), Some(user)) = (self.settings.get().cloned(), user) else {
+            return Ok(());
+        };
+        let (core, sid) = (self.clone(), id.to_string());
+        let r = tokio::task::spawn_blocking(move || {
+            store.add_step_done(user, &sid, ade, &core.gate(account))
+        })
+        .await;
+        let err = match r {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => e,
+            Err(e) => e.to_string(),
+        };
+        // Done holds for this run all the same.
+        self.settle_in(
+            account,
+            Err(ErrorView::other(format!("Could not save Done: {err}"))),
+        )
+    }
+
+    /// Reads which next steps the user clicked Done on (`done_next_step`), and drops those of
+    /// sandboxes that `listed`, the account's whole machine list, no longer has. Only in the app
+    /// (`set_settings`). Settings that cannot be read keep what this run knows, and go to the
+    /// log.
+    async fn load_steps_done(self: &Arc<Self>, listed: &Listed) {
+        let Some(store) = self.settings.get().cloned() else {
+            return;
+        };
+        let account = listed.account;
+        let Some(Some(user)) = self.read_in(account, |i| i.data.user()) else {
+            return;
+        };
+        let (core, ids) = (self.clone(), listed.ids.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            store.prune_steps_done(user, &ids, &core.gate(account))
+        })
+        .await;
+        let saved = match r {
+            Ok(Ok(saved)) => saved,
+            Ok(Err(e)) => return self.log(format!("Next steps done: {e}")),
+            Err(e) => return self.log(format!("Next steps done: {e}")),
+        };
+        self.update_in(account, |i| {
+            i.data.steps_done.retain(|(id, _)| listed.ids.contains(id));
+            i.data.steps_done.extend(saved);
         });
     }
 
@@ -4898,8 +4962,9 @@ impl Core {
 
     // ---- GitHub ----
 
-    /// Sets the app's saved settings, which keep Later on the GitHub sign-in, and turns on the
-    /// GitHub check after a connect or create. Once, at startup.
+    /// Sets the app's saved settings, which keep Later on the GitHub sign-in and Done on an SSH
+    /// host ADE's next step, and turns on the GitHub check after a connect or create. Once, at
+    /// startup.
     pub fn set_settings(&self, settings: Arc<dyn SettingsStore>) {
         let _ = self.settings.set(settings);
     }
@@ -13897,6 +13962,62 @@ mod tests {
             ["ssh://instabox-dev-1", "ssh://instabox-dev-1"]
         );
         assert_eq!(p.opened.lock().unwrap().len(), 2);
+    }
+
+    /// The user added the host in Paseo and clicked Done. Paseo keeps the host and connects to
+    /// it by itself, also after the sandbox slept, so after a restart of InstaADE an Open of
+    /// the sandbox shows the step no more: the settings keep the Done.
+    #[tokio::test]
+    async fn done_on_paseos_step_lasts_across_a_restart() {
+        let (_server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "paseo", "instabox-ades": "paseo"}))
+                .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let start = || {
+            let p = paseo_core(&base, OrcaHere::Real, true);
+            p.core
+                .set_settings(Arc::new(crate::settings::FileSettings::new(file.clone())));
+            p
+        };
+        let p = start();
+        p.core.refresh(false).await;
+        p.core.open_in_ade("m1", Some(Ade::Paseo)).await.unwrap();
+        assert_eq!(p.core.state().next_steps, [paseo_step("m1")]);
+        p.core.done_next_step("m1", Ade::Paseo).await.unwrap();
+        p.core.probes_settled().await;
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"stepsDone": {"7": {"paseo": ["m1"]}}})
+        );
+
+        // A restart: the full refresh reads the Done back.
+        let again = start();
+        again.core.refresh_and_find_gone(true).await;
+        again
+            .core
+            .open_in_ade("m1", Some(Ade::Paseo))
+            .await
+            .unwrap();
+        assert!(
+            again.core.state().next_steps.is_empty(),
+            "Paseo has the host"
+        );
+        assert_eq!(
+            *again.opened.lock().unwrap(),
+            [again.app.display().to_string()],
+            "Paseo still opens"
+        );
+        // Reconnect still says again what to do in Paseo.
+        again
+            .core
+            .connect_sandbox("m1", Some(Ade::Paseo))
+            .await
+            .unwrap();
+        assert_eq!(again.core.state().next_steps, [paseo_step("m1")]);
+        again.core.probes_settled().await;
     }
 
     /// The probe hash Open recorded for sandbox m1 in Paseo.
