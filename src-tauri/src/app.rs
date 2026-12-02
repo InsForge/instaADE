@@ -1865,12 +1865,12 @@ impl Core {
     }
 
     /// T3 Code pairs with sandbox `id` at its published address, not through the proxy.
-    fn t3_paired_directly(&self, ade: Ade, id: &str) {
+    async fn t3_paired_directly(&self, ade: Ade, id: &str) {
         if ade != Ade::T3 {
             return;
         }
         if let Some((hub, _)) = self.t3_proxy.get() {
-            hub.paired_directly(id);
+            hub.paired_directly(id).await;
         } else if let Some(dir) = self.t3_proxy_dir.get() {
             t3proxy::hub::paired_directly_in(dir, id);
         }
@@ -2995,7 +2995,7 @@ impl Core {
                     let link = connect::pair_link(&client, ade, id)
                         .await
                         .map_err(ErrorView::from)?;
-                    self.t3_paired_directly(ade, id);
+                    self.t3_paired_directly(ade, id).await;
                     link
                 }
             };
@@ -4135,7 +4135,7 @@ impl Core {
                 })
                 .await
                 .map_err(ErrorView::from)?;
-                self.t3_paired_directly(ade, id);
+                self.t3_paired_directly(ade, id).await;
                 link
             };
             linked.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4685,7 +4685,7 @@ impl Core {
                                 None => Err(not_signed_in()),
                             },
                             None => {
-                                self.t3_paired_directly(ade, &c.machine_id);
+                                self.t3_paired_directly(ade, &c.machine_id).await;
                                 self.open_for(account, link)
                             }
                         }
@@ -9047,6 +9047,21 @@ mod tests {
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert_eq!(take(&opened).len(), 1);
         assert!(!dir.path().join("m1").exists());
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert!(take(&opened).is_empty(), "the guide shows instead");
+        assert_eq!(core.state().t3_switch.map(|g| g.id), Some("m1".into()));
+    }
+
+    #[tokio::test]
+    async fn a_direct_pairing_after_a_first_proxy_pairing_brings_the_switch_guide_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
+        assert_eq!(core.connect_sandbox("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1);
         core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(take(&opened).is_empty(), "the guide shows instead");
