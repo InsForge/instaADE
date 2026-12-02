@@ -8979,6 +8979,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_first_pairing_through_the_t3_proxy_shows_no_switch_guide_after() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, server) = t3_switch_core(false, Some(dir.path())).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert!(core.connect_sandbox("m1", Some(Ade::T3)).await.is_err());
+        core.ade_switched();
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(take(&opened).len(), 1, "the pairing link opens");
+        assert_eq!(core.state().t3_switch, None);
+    }
+
+    #[tokio::test]
     async fn the_t3_proxy_is_on_by_default_only_for_the_t3_code_versions_it_was_tried_with() {
         let dir = tempfile::tempdir().unwrap();
         let (core, opened, _, _server) = t3_switch_core(true, Some(dir.path())).await;

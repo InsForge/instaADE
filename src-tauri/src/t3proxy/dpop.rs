@@ -521,6 +521,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_gateway_that_keeps_failing_is_asked_five_times() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        let key = DpopKey::generate().unwrap();
+        let http = reqwest::Client::new();
+        let e = exchange_with(
+            &http,
+            &server.uri(),
+            &key,
+            "pc-1",
+            BOOTSTRAP_TOKEN_TYPE,
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("HTTP 502"), "{e}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            GATEWAY_TRIES as usize
+        );
+    }
+
+    #[tokio::test]
     async fn a_refusal_is_not_asked_again() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
