@@ -370,7 +370,7 @@ Rex takes requests from its CLI only while **Remote Control** is on, in Rex's **
 - **Remote Control on, and Rex does not list the host:** Rex opens **Add Remote Host…**. The address is already copied, so you paste it as the **URL** and click **Add**. The step shows again, also after a **Done**, and says this.
 - **Remote Control off:** Rex only starts. The step, while it shows, says to turn Remote Control on.
 
-InstaADE finds the host in `rex hosts list` by its address, `ssh://instabox-<name>`. It asks Rex for the session through the sandbox's Rex server, as Rex does not find the session through the server on your Mac. It waits about 30 seconds for Rex to start and 45 seconds for Rex to connect to the sandbox. A failure goes to the log only. One request runs at a time for each sandbox, so a second Open meanwhile makes no second session.
+InstaADE finds the host in `rex hosts list` by its address, `ssh://instabox-<name>`. It asks Rex for the session through the sandbox's Rex server, as Rex does not find the session through the server on your Mac. On that server it finds your Rex by your Mac's name. When Rex on another Mac with the same name is connected to the sandbox too, InstaADE does not guess which one is yours, and shows no session. Each `rex` call stops after 20 seconds. InstaADE waits up to 30 seconds for Rex to start and up to 45 seconds for Rex to connect to the sandbox, and stops after 90 seconds in all. A failure goes to the log only, without the SSH token, which an ssh error can name. One request runs at a time for each sandbox, so a second Open meanwhile makes no second session.
 
 InstaADE never updates or restarts a Rex the sandbox already has: its server may be running agents.
 

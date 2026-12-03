@@ -213,6 +213,9 @@ pub struct CliTimes {
     pub host: Duration,
     /// How long to wait before it looks again.
     pub retry: Duration,
+    /// How long it all takes at most. No run goes past it, and no run while it waits for the
+    /// app goes past the end of `app` or `host`.
+    pub total: Duration,
 }
 
 pub const CLI_TIMES: CliTimes = CliTimes {
@@ -220,15 +223,16 @@ pub const CLI_TIMES: CliTimes = CliTimes {
     app: Duration::from_secs(30),
     host: Duration::from_secs(45),
     retry: Duration::from_secs(1),
+    total: Duration::from_secs(90),
 };
 
 /// Has the Rex app at `app` show the sandbox's session (`SshHost::session`). macOS only. See
 /// `show_session_with`.
-pub fn show_session(app: &Path, address: &str, name: &str) -> SessionShown {
+pub fn show_session(app: &Path, address: &str, name: &str, secret: &str) -> SessionShown {
     if !cfg!(target_os = "macos") {
         return SessionShown::NotTried("Rex's CLI is used on macOS only");
     }
-    show_session_with(&app.join(CLI_IN_BUNDLE), address, name, CLI_TIMES)
+    show_session_with(&app.join(CLI_IN_BUNDLE), address, name, secret, CLI_TIMES)
 }
 
 /// Has the Rex app show the sandbox's session, with the CLI at `cli`. The app acts on the CLI's
@@ -249,9 +253,20 @@ pub fn show_session(app: &Path, address: &str, name: &str) -> SessionShown {
 /// 6. `-S <label> -C <client> do session.select` has the app show it. The request goes through
 ///    the sandbox's server: through the server here, the app does not find the session.
 ///
+/// It stops at 1 or 4 when more than one app matches, such as Rex on two Macs with the same
+/// name, both connected to the sandbox: it does not guess which one is this Mac's.
+///
 /// Every run has `--autostart=false`, so it never starts a server here, and the bare
-/// environment of `bare`.
-pub fn show_session_with(cli: &Path, address: &str, name: &str, times: CliTimes) -> SessionShown {
+/// environment of `bare`. It all ends within `CliTimes::total`. `secret`, the token in the
+/// sandbox's SSH login, is taken out of all a run prints before any of it is read (`redact`):
+/// an ssh error can name the login, and the CLI may pass it on.
+pub fn show_session_with(
+    cli: &Path,
+    address: &str,
+    name: &str,
+    secret: &str,
+    times: CliTimes,
+) -> SessionShown {
     let name = name.trim();
     if !cli.is_file() {
         return SessionShown::NotTried("the Rex app has no CLI");
@@ -260,25 +275,39 @@ pub fn show_session_with(cli: &Path, address: &str, name: &str, times: CliTimes)
     if name.is_empty() || name.starts_with('-') {
         return SessionShown::NotTried("the sandbox has no plain name");
     }
-    let run = |args: &[&str]| {
+    let end = Instant::now() + times.total;
+    // One run, for `times.call` at most and never past `until`.
+    let run = |args: &[&str], until: Instant| {
+        let limit = until
+            .saturating_duration_since(Instant::now())
+            .min(times.call);
+        if limit.is_zero() {
+            return Err(RunError::TimedOut);
+        }
         let mut cmd = command(cli);
         cmd.arg("--autostart=false").args(args);
         bare(&mut cmd);
-        run_bounded(cmd, times.call)
+        run_bounded(cmd, limit)
+            .map(|(code, out, err)| (code, redact(out, secret), redact(err, secret)))
     };
-    let Some(app) = again(times.app, times.retry, || {
-        json_of(run(&["client", "ls", "--json"]))
+    let until = end.min(Instant::now() + times.app);
+    let app = match again(until, times.retry, || {
+        json_of(run(&["client", "ls", "--json"], until))
             .ok()
             .and_then(|v| app_client(&v, None))
-    }) else {
-        return SessionShown::NotTried("the Rex app does not answer");
+    }) {
+        Some(Ok(app)) => app,
+        Some(Err(())) => {
+            return SessionShown::Failed("More than one Rex app is connected here".into());
+        }
+        None => return SessionShown::NotTried("the Rex app does not answer"),
     };
-    let hosts = match json_of(run(&["hosts", "list", "--json"])) {
+    let hosts = match json_of(run(&["hosts", "list", "--json"], end)) {
         Ok(v) => v,
         Err(why) => return SessionShown::Failed(format!("Could not list Rex's hosts: {why}")),
     };
     let Some(host) = find_host(&hosts, address) else {
-        return match act(run(&["-C", &app.id, "do", "client.host.add"])) {
+        return match act(run(&["-C", &app.id, "do", "client.host.add"], end)) {
             Acted::Done => SessionShown::AddHost,
             Acted::NotAllowed => SessionShown::NotAllowed,
             Acted::Failed(why) => SessionShown::Failed(why),
@@ -290,17 +319,28 @@ pub fn show_session_with(cli: &Path, address: &str, name: &str, times: CliTimes)
         );
     };
     let connect = format!("host={label}");
-    if act(run(&["-C", &app.id, "do", "client.host.connect", &connect])) == Acted::NotAllowed {
+    let connected = act(run(
+        &["-C", &app.id, "do", "client.host.connect", &connect],
+        end,
+    ));
+    if connected == Acted::NotAllowed {
         return SessionShown::NotAllowed;
     }
-    let Some(there) = again(times.host, times.retry, || {
-        json_of(run(&["-S", label, "client", "ls", "--json"]))
+    let until = end.min(Instant::now() + times.host);
+    let there = match again(until, times.retry, || {
+        json_of(run(&["-S", label, "client", "ls", "--json"], until))
             .ok()
             .and_then(|v| app_client(&v, app.label.as_deref()))
-    }) else {
-        return SessionShown::Failed("Rex did not connect to the sandbox".into());
+    }) {
+        Some(Ok(there)) => there,
+        Some(Err(())) => {
+            return SessionShown::Failed(
+                "More than one Rex app with this Mac's name is connected to the sandbox".into(),
+            );
+        }
+        None => return SessionShown::Failed("Rex did not connect to the sandbox".into()),
     };
-    let sessions = match json_of(run(&["-S", label, "session", "ls", "--json"])) {
+    let sessions = match json_of(run(&["-S", label, "session", "ls", "--json"], end)) {
         Ok(v) => v,
         Err(why) => {
             return SessionShown::Failed(format!("Could not list the sandbox's sessions: {why}"));
@@ -310,7 +350,10 @@ pub fn show_session_with(cli: &Path, address: &str, name: &str, times: CliTimes)
         Err(why) => return SessionShown::Failed(why.into()),
         Ok(Some(id)) => (id, false),
         Ok(None) => {
-            let made = json_of(run(&["-S", label, "new", name, "-c", PARENT_DIR, "--json"]));
+            let made = json_of(run(
+                &["-S", label, "new", name, "-c", PARENT_DIR, "--json"],
+                end,
+            ));
             match made.map(|v| plain_id(&v["session_id"], "session:")) {
                 Ok(Some(id)) => (id, true),
                 Ok(None) => {
@@ -323,29 +366,31 @@ pub fn show_session_with(cli: &Path, address: &str, name: &str, times: CliTimes)
         }
     };
     let select = format!("session_id={session}");
-    match act(run(&[
-        "-S",
-        label,
-        "-C",
-        &there.id,
-        "do",
-        "session.select",
-        &select,
-    ])) {
+    match act(run(
+        &[
+            "-S",
+            label,
+            "-C",
+            &there.id,
+            "do",
+            "session.select",
+            &select,
+        ],
+        end,
+    )) {
         Acted::Done => SessionShown::Shown { created },
         Acted::NotAllowed => SessionShown::NotAllowed,
         Acted::Failed(why) => SessionShown::Failed(why),
     }
 }
 
-/// Asks `f` until it answers or `limit` passes, `retry` apart.
-fn again<T>(limit: Duration, retry: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
-    let start = Instant::now();
+/// Asks `f` until it answers or `until` comes, `retry` apart. It never asks again past `until`.
+fn again<T>(until: Instant, retry: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
         if let Some(v) = f() {
             return Some(v);
         }
-        if start.elapsed() + retry >= limit {
+        if Instant::now() + retry >= until {
             return None;
         }
         std::thread::sleep(retry);
@@ -359,10 +404,11 @@ struct AppClient {
     label: Option<String>,
 }
 
-/// The Rex app among the clients `client ls --json` printed: a connected client of kind `app`,
-/// with the label `label` when that is given. The newest one counts.
-fn app_client(v: &serde_json::Value, label: Option<&str>) -> Option<AppClient> {
-    v["clients"]
+/// The Rex app among the clients `client ls --json` printed: the one connected client of kind
+/// `app`, with the label `label` when that is given. None: none, or one with an id that is not
+/// plain. Err: more than one, which it does not choose from.
+fn app_client(v: &serde_json::Value, label: Option<&str>) -> Option<Result<AppClient, ()>> {
+    let mut apps = v["clients"]
         .as_array()?
         .iter()
         .filter(|c| c["info"]["kind"].as_str() == Some("app"))
@@ -371,15 +417,14 @@ fn app_client(v: &serde_json::Value, label: Option<&str>) -> Option<AppClient> {
                 .as_str()
                 .is_none_or(|s| s == "connected")
         })
-        .filter(|c| label.is_none_or(|l| c["info"]["label"].as_str() == Some(l)))
-        .filter_map(|c| {
-            let id = plain_id(&c["client_id"], "client:")?;
-            let at = c["connected_at"].as_str().unwrap_or("").to_string();
-            let label = c["info"]["label"].as_str().map(str::to_string);
-            Some((at, AppClient { id, label }))
-        })
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, c)| c)
+        .filter(|c| label.is_none_or(|l| c["info"]["label"].as_str() == Some(l)));
+    let c = apps.next()?;
+    if apps.next().is_some() {
+        return Some(Err(()));
+    }
+    let id = plain_id(&c["client_id"], "client:")?;
+    let label = c["info"]["label"].as_str().map(str::to_string);
+    Some(Ok(AppClient { id, label }))
 }
 
 /// The host `hosts list --json` lists at `address`, the first one.
@@ -487,6 +532,16 @@ fn last_words(stderr: &[u8], stdout: &[u8]) -> String {
         out.push('…');
     }
     out
+}
+
+/// `bytes` with `secret` as `***`. An ssh error can name the login, whose user is the token.
+fn redact(bytes: Vec<u8>, secret: &str) -> Vec<u8> {
+    if secret.is_empty() || !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()) {
+        return bytes;
+    }
+    String::from_utf8_lossy(&bytes)
+        .replace(secret, "***")
+        .into_bytes()
 }
 
 /// Gives `cmd` only `HOME` and `CLI_PATH`, so nothing of InstaADE's own environment reaches
@@ -999,13 +1054,19 @@ mod tests {
     const MADE: &str = "session:01a23a10-59af-7007-902c-d0ca03b2cad9";
     #[cfg(unix)]
     const ADDRESS: &str = "ssh://instabox-dev-1";
+    /// The token in the sandbox's SSH login.
+    #[cfg(unix)]
+    const TOKEN: &str = "ibssh_AbC-12_x";
 
+    /// Short waits for the app, which still leave a stand-in run time on a busy machine: a run
+    /// while it waits ends with the wait.
     #[cfg(unix)]
     const QUICK: CliTimes = CliTimes {
         call: Duration::from_secs(10),
-        app: Duration::from_millis(300),
-        host: Duration::from_millis(300),
+        app: Duration::from_secs(2),
+        host: Duration::from_secs(2),
         retry: Duration::from_millis(20),
+        total: Duration::from_secs(10),
     };
 
     /// A client row of `client ls --json`, in the form Rex 1.0 prints it.
@@ -1045,7 +1106,9 @@ mod tests {
     /// the folder changes what it does:
     /// - `rc-off`: every `do` fails as in Rex 1.0 while Remote Control is off;
     /// - `connected`: the app is connected to the sandbox. Only then does the sandbox's server
-    ///   list it, and a connect is not available. A connect makes the file.
+    ///   list it, and a connect is not available. A connect makes the file;
+    /// - `hang`: the run it names, such as `here client ls`, never ends;
+    /// - `fails`: the run it names prints the file `err` and fails, as ssh does.
     #[cfg(unix)]
     struct FakeRex {
         dir: tempfile::TempDir,
@@ -1070,6 +1133,9 @@ server=here
 [ "$1" = -S ] && {{ server="$2"; shift 2; }}
 client=
 [ "$1" = -C ] && {{ client="$2"; shift 2; }}
+k="$server $1 $2"
+if [ -e "$d/hang" ] && [ "$(cat "$d/hang")" = "$k" ]; then exec sleep 30; fi
+if [ -e "$d/fails" ] && [ "$(cat "$d/fails")" = "$k" ]; then cat "$d/err" >&2; exit 255; fi
 if [ "$1" = do ] && [ -e "$d/rc-off" ]; then
   echo "Error: Rex.app is not accepting actions. Turn on Remote Control in its Settings under General." >&2
   exit 1
@@ -1131,7 +1197,11 @@ esac
         }
 
         fn mark(&self, name: &str) {
-            std::fs::write(self.dir.path().join(name), "").unwrap();
+            self.put(name, "");
+        }
+
+        fn put(&self, name: &str, text: &str) {
+            std::fs::write(self.dir.path().join(name), text).unwrap();
         }
 
         fn calls(&self) -> Vec<String> {
@@ -1143,7 +1213,11 @@ esac
         }
 
         fn show(&self) -> SessionShown {
-            show_session_with(&self.cli, ADDRESS, "dev-1", QUICK)
+            self.show_in(QUICK)
+        }
+
+        fn show_in(&self, times: CliTimes) -> SessionShown {
+            show_session_with(&self.cli, ADDRESS, "dev-1", TOKEN, times)
         }
     }
 
@@ -1322,14 +1396,188 @@ esac
 
         let fake = FakeRex::new();
         assert_eq!(
-            show_session_with(&fake.cli, ADDRESS, "-dev", QUICK),
+            show_session_with(&fake.cli, ADDRESS, "-dev", TOKEN, QUICK),
             SessionShown::NotTried("the sandbox has no plain name")
         );
         assert_eq!(
-            show_session_with(&fake.dir.path().join("none"), ADDRESS, "dev-1", QUICK),
+            show_session_with(
+                &fake.dir.path().join("none"),
+                ADDRESS,
+                "dev-1",
+                TOKEN,
+                QUICK
+            ),
             SessionShown::NotTried("the Rex app has no CLI")
         );
         assert!(fake.calls().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_token_never_reaches_a_reason() {
+        // ssh names the login, whose user is the token, and the CLI passes it on.
+        let fake = FakeRex::new();
+        fake.put("fails", "instabox-dev-1 session ls");
+        fake.put(
+            "err",
+            &format!("{TOKEN}@127.0.0.1: Permission denied (publickey).\n"),
+        );
+        assert_eq!(
+            fake.show(),
+            SessionShown::Failed(
+                "Could not list the sandbox's sessions: ***@127.0.0.1: Permission denied \
+                 (publickey)"
+                    .into()
+            )
+        );
+        // At the 200-character cut, too, where a cut alone would keep its first part.
+        let fake = FakeRex::new();
+        fake.put("fails", "instabox-dev-1 do session.select");
+        fake.put(
+            "err",
+            &format!("Error: {}{TOKEN}@127.0.0.1: denied\n", "x".repeat(195)),
+        );
+        let SessionShown::Failed(why) = fake.show() else {
+            panic!("the select failed");
+        };
+        assert_eq!(why, format!("{}***@1…", "x".repeat(195)));
+        assert!(!fake.calls().iter().any(|c| c.contains(TOKEN)));
+    }
+
+    #[test]
+    fn redact_takes_out_every_copy_of_the_secret() {
+        let secret = "ibssh_AbC-12_x";
+        assert_eq!(
+            redact(b"ibssh_AbC-12_x@h: denied, ibssh_AbC-12_x".to_vec(), secret),
+            b"***@h: denied, ***"
+        );
+        assert_eq!(redact(b"no token".to_vec(), secret), b"no token");
+        assert_eq!(redact(b"ibssh_AbC-12_x".to_vec(), ""), b"ibssh_AbC-12_x");
+        // Bytes that are not UTF-8 stay as they are when the secret is not in them.
+        assert_eq!(redact(vec![0xff, 0x00], secret), [0xff, 0x00]);
+    }
+
+    /// Limits where only `total` is short: each case below would take 30 s without it.
+    #[cfg(unix)]
+    const SHORT: CliTimes = CliTimes {
+        call: Duration::from_secs(30),
+        app: Duration::from_secs(30),
+        host: Duration::from_secs(30),
+        retry: Duration::from_millis(20),
+        total: Duration::from_secs(4),
+    };
+
+    #[cfg(unix)]
+    #[test]
+    fn it_all_ends_within_the_total_time() {
+        // A run that never ends is stopped at the end, not after `call`.
+        let fake = FakeRex::new();
+        fake.put("hang", "instabox-dev-1 session ls");
+        let start = Instant::now();
+        assert_eq!(
+            fake.show_in(SHORT),
+            SessionShown::Failed(
+                "Could not list the sandbox's sessions: Rex's CLI did not answer in time".into()
+            )
+        );
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+
+        // Rex that never reaches the sandbox is not asked again past it, nor for `host`.
+        let fake = FakeRex::new();
+        fake.write("there.json", serde_json::json!({"clients": []}));
+        let start = Instant::now();
+        assert_eq!(
+            fake.show_in(SHORT),
+            SessionShown::Failed("Rex did not connect to the sandbox".into())
+        );
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_while_it_waits_for_the_app_ends_with_that_wait() {
+        let fake = FakeRex::new();
+        fake.put("hang", "here client ls");
+        let start = Instant::now();
+        let times = CliTimes {
+            app: Duration::from_secs(2),
+            total: Duration::from_secs(30),
+            ..SHORT
+        };
+        assert_eq!(
+            fake.show_in(times),
+            SessionShown::NotTried("the Rex app does not answer")
+        );
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_apps_that_match_make_it_stop_without_a_guess() {
+        // Rex on another Mac with the same name, connected to the same sandbox.
+        let fake = FakeRex::new();
+        fake.write(
+            "there.json",
+            serde_json::json!({"clients": [
+                client_row(THERE, "app", "Mac", "2026-12-03T01:29:05Z"),
+                client_row(OTHER_MAC, "app", "Mac", "2026-12-03T02:00:00Z"),
+            ]}),
+        );
+        assert_eq!(
+            fake.show(),
+            SessionShown::Failed(
+                "More than one Rex app with this Mac's name is connected to the sandbox".into()
+            )
+        );
+        let mut want = to_connect();
+        want.push("rex [--autostart=false] [-S] [instabox-dev-1] [client] [ls] [--json]".into());
+        assert_eq!(fake.calls(), want);
+
+        // Two apps on the server here.
+        let fake = FakeRex::new();
+        fake.write(
+            "here.json",
+            serde_json::json!({"clients": [
+                client_row(HERE, "app", "Mac", "2026-12-02T20:29:05-05:00"),
+                client_row(OTHER_MAC, "app", "Other Mac", "2026-12-02T20:30:00-05:00"),
+            ]}),
+        );
+        assert_eq!(
+            fake.show(),
+            SessionShown::Failed("More than one Rex app is connected here".into())
+        );
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[test]
+    fn only_a_plain_label_or_id_goes_to_the_cli() {
+        for good in ["instabox-dev-1", "dev 1", "Mac"] {
+            assert!(plain_label(good), "{good:?}");
+        }
+        for bad in ["", "-S", "--autostart=true", "dev\n1", "dev\u{7}1"] {
+            assert!(!plain_label(bad), "{bad:?}");
+        }
+        let id = |v: serde_json::Value| plain_id(&v, "session:");
+        assert_eq!(
+            id(serde_json::json!("session:01a23992-aef5-73ab")),
+            Some("session:01a23992-aef5-73ab".into())
+        );
+        for bad in [
+            serde_json::json!("client:01a23992"),
+            serde_json::json!("session:"),
+            serde_json::json!("session:01a2 --json"),
+            serde_json::json!("session:01a2;rm"),
+            serde_json::json!("session:../01a2"),
+            serde_json::json!("Session:01a2"),
+            serde_json::json!(42),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(id(bad.clone()), None, "{bad}");
+        }
     }
 
     #[test]

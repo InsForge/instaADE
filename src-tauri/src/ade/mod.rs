@@ -132,8 +132,9 @@ pub struct SshHost {
 
 /// Has the CLI in the desktop app at the path show the sandbox's session in the app, on the
 /// host the app keeps for the address, found by the sandbox's name or made (`SshHost::session`).
-/// It blocks for up to a minute.
-pub type ShowSession = fn(&Path, &str, &str) -> SessionShown;
+/// The last: the token in the sandbox's SSH login, only to keep it out of what it says. It
+/// blocks for up to 90 seconds.
+pub type ShowSession = fn(&Path, &str, &str, &str) -> SessionShown;
 
 /// What an SSH host ADE's app did when asked to show the sandbox's session (`SshHost::session`).
 #[derive(Debug, Clone, PartialEq, Eq)]

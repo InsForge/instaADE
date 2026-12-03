@@ -81,8 +81,8 @@ pub type AppRunning = Arc<dyn Fn(Ade) -> bool + Send + Sync>;
 /// Asks an ADE's app at a path about the host with an alias (`ade::SshHost::watch`).
 pub type HostSeer = Arc<dyn Fn(Ade, &Path, &str) -> HostSeen + Send + Sync>;
 /// Has an SSH host ADE's app at a path show the sandbox's session, on the host at an address,
-/// by the sandbox's name (`ade::SshHost::session`).
-pub type SessionShower = Arc<dyn Fn(Ade, &Path, &str, &str) -> SessionShown + Send + Sync>;
+/// by the sandbox's name, kept clear of the token in its SSH login (`ade::SshHost::session`).
+pub type SessionShower = Arc<dyn Fn(Ade, &Path, &str, &str, &str) -> SessionShown + Send + Sync>;
 /// Has an ADE's app at a path add the sandbox as a host over an SSH login (`ade::Host::add`).
 pub type HostAdder = Arc<dyn Fn(Ade, &Path, &SshLogin<'_>, &dyn Fn()) -> HostAdded + Send + Sync>;
 /// Has an ADE's app at a path find or make the sandbox's session on the host with an id, by
@@ -129,12 +129,12 @@ fn host_seen(ade: Ade, app: &Path, alias: &str) -> HostSeen {
 }
 
 /// Has the ADE's own app show the sandbox's session, for an SSH host ADE whose CLI can (Rex).
-fn ssh_host_session(ade: Ade, app: &Path, address: &str, name: &str) -> SessionShown {
+fn ssh_host_session(ade: Ade, app: &Path, address: &str, name: &str, secret: &str) -> SessionShown {
     match ade.open() {
         Open::SshHost(ade::SshHost {
             session: Some(show),
             ..
-        }) => show(app, address, name),
+        }) => show(app, address, name, secret),
         _ => SessionShown::NotTried("its app shows no session"),
     }
 }
@@ -1716,7 +1716,7 @@ impl Core {
         self.seer = Arc::new(|_, _, _| HostSeen::CannotSay);
         self.adder = Arc::new(|_, _, _, _| HostAdded::NotTried("a test app has no CLI"));
         self.sessions = Arc::new(|_, _, _, _| HostSession::NotTried("a test app has no CLI"));
-        self.shower = Arc::new(|_, _, _, _| SessionShown::NotTried("a test app has no CLI"));
+        self.shower = Arc::new(|_, _, _, _, _| SessionShown::NotTried("a test app has no CLI"));
         self.projects = Arc::new(|_, _, _, _, _, _| Project::NotTried("a test app has no CLI"));
         self.projects_ready = Arc::new(|_, _| Err("a test app has no CLI"));
         // A test computer has no Herdr Desktop, so Herdr opens in the terminal.
@@ -3416,7 +3416,7 @@ impl Core {
                     self.watch_host(account, id, ade);
                 }
                 if opened.is_ok() && h.session.is_some() {
-                    self.show_session(account, step, app.clone(), title);
+                    self.show_session(account, step, app.clone(), title, t.token.clone());
                 }
                 opened
             }
@@ -4642,8 +4642,9 @@ impl Core {
 
     /// Has an SSH host ADE's app show the sandbox's own session once an Open started it
     /// (`ade::SshHost::session`, Rex), on the host at the address of the Open's step `step`, by
-    /// the sandbox's name `name`. Open never waits for it, and one runs at a time for a sandbox
-    /// and ADE. What the app did shows in the sandbox's step:
+    /// the sandbox's name `name`, with `secret`, the token in the host, kept out of the log.
+    /// Open never waits for it, and one runs at a time for a sandbox and ADE. What the app did
+    /// shows in the sandbox's step:
     /// - it shows the session: the app has the host, so a step that shows is done, as after
     ///   Done;
     /// - it takes no requests (`SessionShown::NotAllowed`): a step that shows says how to allow
@@ -4659,6 +4660,7 @@ impl Core {
         step: NextStepView,
         app: PathBuf,
         name: String,
+        secret: String,
     ) {
         let Some(address) = step.address.clone() else {
             return;
@@ -4673,9 +4675,10 @@ impl Core {
         let core = self.clone();
         tokio::spawn(async move {
             let shower = core.shower.clone();
-            let shown = tokio::task::spawn_blocking(move || shower(ade, &app, &address, &name))
-                .await
-                .unwrap_or_else(|_| SessionShown::Failed("The CLI run stopped".into()));
+            let shown =
+                tokio::task::spawn_blocking(move || shower(ade, &app, &address, &name, &secret))
+                    .await
+                    .unwrap_or_else(|_| SessionShown::Failed("The CLI run stopped".into()));
             let what = ade.name();
             match shown {
                 SessionShown::Shown { created } => {
@@ -16052,19 +16055,19 @@ mod tests {
         }
     }
 
-    /// The address and name each session was asked for with.
-    type SessionsAsked = Arc<Mutex<Vec<(String, String)>>>;
+    /// The address, name and secret each session was asked for with.
+    type SessionsAsked = Arc<Mutex<Vec<(String, String, String)>>>;
 
-    /// A stand-in for Rex's CLI: it records the address and name it was asked for, waits
-    /// `wait`, and answers `answer`.
+    /// A stand-in for Rex's CLI: it records the address, name and secret it was asked for,
+    /// waits `wait`, and answers `answer`.
     fn rex_shower(answer: SessionShown, wait: Duration) -> (SessionShower, SessionsAsked) {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let sink = asked.clone();
-        let shower: SessionShower = Arc::new(move |ade, _, address, name| {
+        let shower: SessionShower = Arc::new(move |ade, _, address, name, secret| {
             assert_eq!(ade, Ade::Rex);
             sink.lock()
                 .unwrap()
-                .push((address.to_string(), name.to_string()));
+                .push((address.to_string(), name.to_string(), secret.to_string()));
             std::thread::sleep(wait);
             answer.clone()
         });
@@ -16116,9 +16119,14 @@ mod tests {
         assert!(r.core.state().next_steps.is_empty());
         let key = ("m1".to_string(), Ade::Rex);
         assert!(r.core.lock().data.steps_done.contains(&key));
+        // The token in the host it wrote, so the CLI's output is kept clear of it.
         assert_eq!(
             *asked.lock().unwrap(),
-            [("ssh://instabox-dev-1".to_string(), "dev 1".to_string())]
+            [(
+                "ssh://instabox-dev-1".to_string(),
+                "dev 1".to_string(),
+                "ibssh_new".to_string()
+            )]
         );
         assert!(logged(
             &r.core,
@@ -16205,7 +16213,13 @@ mod tests {
     fn only_an_ssh_host_ade_with_sessions_is_asked_for_one() {
         for ade in [Ade::Paseo, Ade::Orca] {
             assert_eq!(
-                ssh_host_session(ade, Path::new("/nowhere"), "ssh://instabox-dev-1", "dev 1"),
+                ssh_host_session(
+                    ade,
+                    Path::new("/nowhere"),
+                    "ssh://instabox-dev-1",
+                    "dev 1",
+                    "ibssh_new"
+                ),
                 SessionShown::NotTried("its app shows no session")
             );
         }
