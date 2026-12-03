@@ -32,7 +32,7 @@ For Orca, Paseo, Rex, a first Paradev setup that Paradev's CLI does not do, and 
 - A popover held on top of another app takes your first click: a button there works at once, though the other app has the focus (the window's `acceptFirstMouse`).
 - After **Done**, **Open in Orca**, **Open in Paseo**, **Open in Rex**, **Open in Paradev** and **Open in Herdr** on that sandbox show the step no more. **Install** and **Reconnect** show it again. Orca, Paseo and Rex keep the host you added there, and connect to it by themselves, also after the sandbox slept. So InstaADE keeps their **Done** for your instabox account on this computer (`settings.json`), and an Open shows their step no more also after InstaADE quits. The saved **Done** goes when an **Install** or **Reconnect** shows the step again, until you click **Done** on it, and when the sandbox is deleted. For Paradev and Herdr, **Done** lasts until InstaADE quits. Paradev's set-up step goes by itself once its host runs, so its Install and Reconnect show it again only while the host is not set up.
 - **Open** in the tray menu shows the popover when it leaves a step that shows in the pick, without taking the focus from the ADE.
-- For Orca on macOS, InstaADE follows you through the steps: see [Following the steps in Orca](#following-the-steps-in-orca). Paseo, Rex and Paradev cannot be asked: Paseo's and Rex's steps wait for **Done**, Paradev's set-up step goes once its host runs, and its repo step follows the GitHub sign-in and the clone that InstaADE runs, and waits for **Done**.
+- For Orca on macOS, InstaADE follows you through the steps: see [Following the steps in Orca](#following-the-steps-in-orca). Paseo, Rex and Paradev cannot be asked: Paseo's step waits for **Done**, and so does Rex's, unless Rex shows the sandbox's session with Remote Control on ([Going straight to the sandbox's session](#going-straight-to-the-sandboxs-session)). Paradev's set-up step goes once its host runs, and its repo step follows the GitHub sign-in and the clone that InstaADE runs, and waits for **Done**.
 - The copy buttons copy text that holds no token. Paradev's SSH address holds one, so its step has no copy button: **Install Paradev** copies the address again.
 
 ## SSH tokens
@@ -360,7 +360,17 @@ Rex runs a server on every machine it works on, and its app connects to that ser
 3. InstaADE writes the sandbox as a host in `~/.ssh/instabox/config`, the same host as for [Orca](#orca), with the same `Include` line, token renewal and cleanup. Then it copies `ssh://instabox-<name>` and starts Rex. The address holds no token: ssh reads the login from the host.
 4. In Rex, open **Settings**, click **Remote Hosts**, then **Add Remote Host…**. Paste the address as the **URL** and click **Add**. Rex keeps the host. The sandbox shows this as its [next step](#next-steps), whose **Copy** copies the address.
 
-**Open in Rex** wakes the sandbox, writes the host, copies the address and starts Rex. It runs nothing on the sandbox. **Reconnect** runs the setup again: it installs nothing while Rex is there, and `rex server install` keeps a server with sessions running, so its agents go on.
+**Open in Rex** wakes the sandbox, writes the host, copies the address and starts Rex. It runs no setup on the sandbox. **Reconnect** runs the setup again: it installs nothing while Rex is there, and `rex server install` keeps a server with sessions running, so its agents go on.
+
+### Going straight to the sandbox's session
+
+Rex takes requests from its CLI only while **Remote Control** is on, in Rex's **Settings** → **General**. It is off by default. After each Open, Install or Reconnect in Rex, once Rex started, InstaADE uses the `rex` CLI inside Rex.app. The Open does not wait for it.
+
+- **Remote Control on, and Rex lists the sandbox's host:** Rex connects to the host and shows the sandbox's own session. That is the session named after the sandbox. When the sandbox has none, Rex makes it in `/data/home`. The sandbox's step then goes, as after **Done**.
+- **Remote Control on, and Rex does not list the host:** Rex opens **Add Remote Host…**. The address is already copied, so you paste it as the **URL** and click **Add**. The step shows again, also after a **Done**, and says this.
+- **Remote Control off:** Rex only starts. The step, while it shows, says to turn Remote Control on.
+
+InstaADE finds the host in `rex hosts list` by its address, `ssh://instabox-<name>`. It asks Rex for the session through the sandbox's Rex server, as Rex does not find the session through the server on your Mac. It waits about 30 seconds for Rex to start and 45 seconds for Rex to connect to the sandbox. A failure goes to the log only. One request runs at a time for each sandbox, so a second Open meanwhile makes no second session.
 
 InstaADE never updates or restarts a Rex the sandbox already has: its server may be running agents.
 

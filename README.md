@@ -82,6 +82,7 @@ Every **Open in** wakes the sandbox first.
 - **[Rex](docs/ades.md#rex-macos)** · macOS 15 or later, Apple silicon
   - Installs Rex's server on the sandbox, adds it as an SSH host, copies its address and starts Rex.
   - First time: in Rex, open **Settings** → **Remote Hosts** → **Add Remote Host…**, paste the address as the URL and click **Add**.
+  - With **Remote Control** on in Rex (**Settings** → **General**), Open in Rex goes straight to the sandbox's session.
 
 > [!NOTE]
 > If a sandbox stays awake while cmux, Orca, Paseo or T3 Code is open, update InstaADE to 0.1.14 or later, then open the sandbox from InstaADE again.

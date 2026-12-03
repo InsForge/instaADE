@@ -124,6 +124,31 @@ pub struct SshHost {
     /// what InstaADE adds next to the part the desktop app brings (Orca's activity probe), given
     /// the desktop version. It runs at Install, before the mark. None: nothing to set up.
     pub setup: Option<fn(&str) -> String>,
+    /// Has the desktop app show the sandbox's own session on the host, when its CLI can (Rex).
+    /// Open asks it once the app started, and never waits for it. None: the app shows the host
+    /// as it likes (Orca, Paseo).
+    pub session: Option<ShowSession>,
+}
+
+/// Has the CLI in the desktop app at the path show the sandbox's session in the app, on the
+/// host the app keeps for the address, found by the sandbox's name or made (`SshHost::session`).
+/// It blocks for up to a minute.
+pub type ShowSession = fn(&Path, &str, &str) -> SessionShown;
+
+/// What an SSH host ADE's app did when asked to show the sandbox's session (`SshHost::session`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionShown {
+    /// It did not try, for the reason given (for the log): no CLI, or the app does not answer.
+    NotTried(&'static str),
+    /// The app takes no requests from its CLI until the user allows them (Rex's Remote
+    /// Control).
+    NotAllowed,
+    /// The app does not list the host: it shows its own form to add one.
+    AddHost,
+    /// The app shows the session. `created`: the CLI made it just now.
+    Shown { created: bool },
+    /// A step failed. Why, in a form that holds no secret.
+    Failed(String),
 }
 
 /// What an ADE's desktop app says about a host InstaADE wrote (`SshHost::watch`).

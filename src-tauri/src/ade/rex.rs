@@ -5,16 +5,18 @@
 //! start at boot. On this computer it writes the sandbox as a host in the SSH config
 //! (`ssh_config`, as for Paseo), copies `ssh://<alias>` and starts Rex. Rex keeps its remote
 //! hosts in the app, and `rex hosts add` does not reach that list, so the user adds the host
-//! once, under Settings, Remote Hosts, Add Remote Host.
+//! once, under Settings, Remote Hosts, Add Remote Host. Once Rex started, its CLI has the app
+//! show the sandbox's own session (`show_session`), when the user allows it to.
 //! On this computer: find the real Rex app by its bundle identifier and signature, and read its
 //! version from its `Info.plist`.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::ade::{Platform, SshHost};
-use crate::process::{command, run_bounded};
+use crate::ade::{Platform, SessionShown, SshHost};
+use crate::process::{RunError, command, run_bounded};
+use crate::repos::PARENT_DIR;
 
 pub const ID: &str = "rex";
 pub const NAME: &str = "Rex";
@@ -26,10 +28,12 @@ pub const DOWNLOAD_URL: &str = "https://superlogical.com/rex";
 pub const URL_SCHEME: &str = "";
 
 pub const SSH_HOST: SshHost = SshHost {
-    // Rex's CLI lists the hosts of `rex hosts`, not the ones the app keeps.
+    // InstaADE does not follow Rex's step. With Remote Control on, `session` ends it once Rex
+    // shows the sandbox's session.
     watch: None,
     address: Some(address),
     setup: Some(setup_script),
+    session: Some(show_session),
 };
 
 /// The address Rex adds the host `alias` by. It holds no token: ssh takes the login from the
@@ -135,6 +139,312 @@ pub(crate) fn test_bundle(dir: &Path, id: &str, version: &str) -> PathBuf {
         .to_file_xml(app.join("Contents").join("Info.plist"))
         .unwrap();
     app
+}
+
+// ---- this computer: the sandbox's session in the app ----
+
+/// Rex's CLI in the app bundle. It reaches the Rex server here, which the app runs, and the
+/// server on a host over that host's SSH.
+const CLI_IN_BUNDLE: &str = "Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
+/// Where the CLI finds `ssh`.
+const CLI_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The time limits of `show_session`.
+#[derive(Debug, Clone, Copy)]
+pub struct CliTimes {
+    /// One run of the CLI.
+    pub call: Duration,
+    /// How long the app has to show up as a client of the server here: it may still start.
+    pub app: Duration,
+    /// How long the app has to show up as a client of the sandbox's server once asked to
+    /// connect: it logs in over SSH, and the server there may still start.
+    pub host: Duration,
+    /// How long to wait before it looks again.
+    pub retry: Duration,
+}
+
+pub const CLI_TIMES: CliTimes = CliTimes {
+    call: Duration::from_secs(20),
+    app: Duration::from_secs(30),
+    host: Duration::from_secs(45),
+    retry: Duration::from_secs(1),
+};
+
+/// Has the Rex app at `app` show the sandbox's session (`SshHost::session`). macOS only. See
+/// `show_session_with`.
+pub fn show_session(app: &Path, address: &str, name: &str) -> SessionShown {
+    if !cfg!(target_os = "macos") {
+        return SessionShown::NotTried("Rex's CLI is used on macOS only");
+    }
+    show_session_with(&app.join(CLI_IN_BUNDLE), address, name, CLI_TIMES)
+}
+
+/// Has the Rex app show the sandbox's session, with the CLI at `cli`. The app acts on the CLI's
+/// requests only while Remote Control is on in its settings (General). Else the CLI says so,
+/// and it stops (`SessionShown::NotAllowed`). A sandbox has one session, named after it
+/// (`name`):
+/// 1. `client ls --json` on the server here finds the app. It is asked again until
+///    `CliTimes::app` passes, as the app may still start.
+/// 2. `hosts list --json` lists the hosts the app keeps. Without one at `address`, the app shows
+///    its form to add a host (`client.host.add`), where the user pastes the copied address
+///    (`SessionShown::AddHost`).
+/// 3. Else the app connects to the host by its label (`client.host.connect`). An app that is
+///    connected says the action is not available, and it goes on.
+/// 4. `-S <label> client ls --json` finds the app among the clients of the sandbox's server, by
+///    the app's label here. It is asked again until `CliTimes::host` passes.
+/// 5. `-S <label> session ls --json` finds the session named `name`. Without one, `-S <label>
+///    new <name> -c /data/home --json` makes it.
+/// 6. `-S <label> -C <client> do session.select` has the app show it. The request goes through
+///    the sandbox's server: through the server here, the app does not find the session.
+///
+/// Every run has `--autostart=false`, so it never starts a server here, and the bare
+/// environment of `bare`.
+pub fn show_session_with(cli: &Path, address: &str, name: &str, times: CliTimes) -> SessionShown {
+    let name = name.trim();
+    if !cli.is_file() {
+        return SessionShown::NotTried("the Rex app has no CLI");
+    }
+    // The name is the label argument of `rex new`: one that starts with "-" would be a flag.
+    if name.is_empty() || name.starts_with('-') {
+        return SessionShown::NotTried("the sandbox has no plain name");
+    }
+    let run = |args: &[&str]| {
+        let mut cmd = command(cli);
+        cmd.arg("--autostart=false").args(args);
+        bare(&mut cmd);
+        run_bounded(cmd, times.call)
+    };
+    let Some(app) = again(times.app, times.retry, || {
+        json_of(run(&["client", "ls", "--json"]))
+            .ok()
+            .and_then(|v| app_client(&v, None))
+    }) else {
+        return SessionShown::NotTried("the Rex app does not answer");
+    };
+    let hosts = match json_of(run(&["hosts", "list", "--json"])) {
+        Ok(v) => v,
+        Err(why) => return SessionShown::Failed(format!("Could not list Rex's hosts: {why}")),
+    };
+    let Some(host) = find_host(&hosts, address) else {
+        return match act(run(&["-C", &app.id, "do", "client.host.add"])) {
+            Acted::Done => SessionShown::AddHost,
+            Acted::NotAllowed => SessionShown::NotAllowed,
+            Acted::Failed(why) => SessionShown::Failed(why),
+        };
+    };
+    let Some(label) = host["label"].as_str().filter(|l| plain_label(l)) else {
+        return SessionShown::Failed(
+            "Rex lists the host with a label InstaADE does not use".into(),
+        );
+    };
+    let connect = format!("host={label}");
+    if act(run(&["-C", &app.id, "do", "client.host.connect", &connect])) == Acted::NotAllowed {
+        return SessionShown::NotAllowed;
+    }
+    let Some(there) = again(times.host, times.retry, || {
+        json_of(run(&["-S", label, "client", "ls", "--json"]))
+            .ok()
+            .and_then(|v| app_client(&v, app.label.as_deref()))
+    }) else {
+        return SessionShown::Failed("Rex did not connect to the sandbox".into());
+    };
+    let sessions = match json_of(run(&["-S", label, "session", "ls", "--json"])) {
+        Ok(v) => v,
+        Err(why) => {
+            return SessionShown::Failed(format!("Could not list the sandbox's sessions: {why}"));
+        }
+    };
+    let (session, created) = match named_session(&sessions, name) {
+        Err(why) => return SessionShown::Failed(why.into()),
+        Ok(Some(id)) => (id, false),
+        Ok(None) => {
+            let made = json_of(run(&["-S", label, "new", name, "-c", PARENT_DIR, "--json"]));
+            match made.map(|v| plain_id(&v["session_id"], "session:")) {
+                Ok(Some(id)) => (id, true),
+                Ok(None) => {
+                    return SessionShown::Failed("Rex made the session but gave no id".into());
+                }
+                Err(why) => {
+                    return SessionShown::Failed(format!("Could not make the session: {why}"));
+                }
+            }
+        }
+    };
+    let select = format!("session_id={session}");
+    match act(run(&[
+        "-S",
+        label,
+        "-C",
+        &there.id,
+        "do",
+        "session.select",
+        &select,
+    ])) {
+        Acted::Done => SessionShown::Shown { created },
+        Acted::NotAllowed => SessionShown::NotAllowed,
+        Acted::Failed(why) => SessionShown::Failed(why),
+    }
+}
+
+/// Asks `f` until it answers or `limit` passes, `retry` apart.
+fn again<T>(limit: Duration, retry: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if start.elapsed() + retry >= limit {
+            return None;
+        }
+        std::thread::sleep(retry);
+    }
+}
+
+/// The Rex app as a client of a server.
+struct AppClient {
+    id: String,
+    /// The name the app gives itself there, such as the computer's name.
+    label: Option<String>,
+}
+
+/// The Rex app among the clients `client ls --json` printed: a connected client of kind `app`,
+/// with the label `label` when that is given. The newest one counts.
+fn app_client(v: &serde_json::Value, label: Option<&str>) -> Option<AppClient> {
+    v["clients"]
+        .as_array()?
+        .iter()
+        .filter(|c| c["info"]["kind"].as_str() == Some("app"))
+        .filter(|c| {
+            c["connection_state"]
+                .as_str()
+                .is_none_or(|s| s == "connected")
+        })
+        .filter(|c| label.is_none_or(|l| c["info"]["label"].as_str() == Some(l)))
+        .filter_map(|c| {
+            let id = plain_id(&c["client_id"], "client:")?;
+            let at = c["connected_at"].as_str().unwrap_or("").to_string();
+            let label = c["info"]["label"].as_str().map(str::to_string);
+            Some((at, AppClient { id, label }))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, c)| c)
+}
+
+/// The host `hosts list --json` lists at `address`, the first one.
+fn find_host<'a>(v: &'a serde_json::Value, address: &str) -> Option<&'a serde_json::Value> {
+    v["hosts"].as_array()?.iter().map(|h| &h["host"]).find(|h| {
+        h["endpoints"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|e| e.as_str() == Some(address)))
+    })
+}
+
+/// A host label the CLI takes as one argument and reads as a label: not empty, no flag, no
+/// control character.
+fn plain_label(label: &str) -> bool {
+    !label.is_empty() && !label.starts_with('-') && !label.chars().any(char::is_control)
+}
+
+/// The id of the first session named `name` that `session ls --json` printed. An answer with
+/// no list of sessions is an error, so a form InstaADE does not know never makes a second one.
+fn named_session(v: &serde_json::Value, name: &str) -> Result<Option<String>, &'static str> {
+    let sessions = v["sessions"]
+        .as_array()
+        .ok_or("Rex listed the sessions in a form InstaADE does not know")?;
+    Ok(sessions
+        .iter()
+        .filter(|s| s["label"].as_str() == Some(name))
+        .find_map(|s| plain_id(&s["session_id"], "session:")))
+}
+
+/// A Rex id with its kind, such as `session:01a23992-209d-…`, when it has `prefix` and only
+/// letters, digits and dashes after it.
+fn plain_id(v: &serde_json::Value, prefix: &str) -> Option<String> {
+    let id = v.as_str()?;
+    let rest = id.strip_prefix(prefix)?;
+    let plain = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    plain.then(|| id.to_string())
+}
+
+/// What a run of the CLI printed, read as JSON, or why not.
+fn json_of(r: Result<crate::process::Captured, RunError>) -> Result<serde_json::Value, String> {
+    match r {
+        Ok((Some(0), out, _)) => serde_json::from_slice(&out)
+            .map_err(|_| "Rex's CLI answered in a form InstaADE does not know".to_string()),
+        Ok((_, out, err)) => Err(last_words(&err, &out)),
+        Err(RunError::TimedOut) => Err("Rex's CLI did not answer in time".into()),
+        Err(RunError::Spawn(_)) => Err("Rex's CLI did not start".into()),
+    }
+}
+
+/// What `rex do` did with an action for the app.
+#[derive(Debug, PartialEq, Eq)]
+enum Acted {
+    Done,
+    /// The app takes no actions: Remote Control is off.
+    NotAllowed,
+    Failed(String),
+}
+
+/// Reads a run of `rex do`. The CLI says `Error: ` when the app did not act. Rex 1.0 says
+/// "Rex.app is not accepting actions. Turn on Remote Control in its Settings under General."
+/// while Remote Control is off.
+fn act(r: Result<crate::process::Captured, RunError>) -> Acted {
+    match r {
+        Ok((code, out, err)) => {
+            let said = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            if said.contains("Remote Control") {
+                Acted::NotAllowed
+            } else if code == Some(0) && !said.lines().any(|l| l.trim().starts_with("Error: ")) {
+                Acted::Done
+            } else {
+                Acted::Failed(last_words(&err, &out))
+            }
+        }
+        Err(RunError::TimedOut) => Acted::Failed("Rex did not act in time".into()),
+        Err(RunError::Spawn(_)) => Acted::Failed("Rex's CLI did not start".into()),
+    }
+}
+
+/// What a failed run said, in a line for the log: the CLI's own `Error: ` line, else the last
+/// line it printed, cut to 200 characters.
+fn last_words(stderr: &[u8], stdout: &[u8]) -> String {
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    );
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .rev()
+        .find_map(|l| l.strip_prefix("Error: "))
+        .or(lines.last().copied())
+        .unwrap_or("It exited with an error")
+        .trim_end_matches('.');
+    let mut out: String = line.chars().take(200).collect();
+    if out.chars().count() < line.chars().count() {
+        out.push('…');
+    }
+    out
+}
+
+/// Gives `cmd` only `HOME` and `CLI_PATH`, so nothing of InstaADE's own environment reaches
+/// the CLI. ssh reads the host from the SSH config under `HOME`.
+fn bare(cmd: &mut std::process::Command) {
+    cmd.env_clear();
+    if let Some(home) = dirs::home_dir() {
+        cmd.env("HOME", home);
+    }
+    cmd.env("PATH", CLI_PATH);
 }
 
 // ---- the sandbox ----
@@ -472,5 +782,379 @@ mod tests {
             r.err
         );
         assert_eq!(r.out, "");
+    }
+
+    // ---- the sandbox's session ----
+
+    /// The app as a client of the server here, and of the sandbox's server.
+    #[cfg(unix)]
+    const HERE: &str = "client:01a23984-fa97-768b-9c90-0f7e2a669994";
+    #[cfg(unix)]
+    const THERE: &str = "client:01a23992-0d1e-7c55-8a1b-3f2e4d5c6b7a";
+    /// Rex on another Mac, connected to the same sandbox.
+    #[cfg(unix)]
+    const OTHER_MAC: &str = "client:01a23990-5e6f-7a8b-9c0d-1e2f3a4b5c6d";
+    #[cfg(unix)]
+    const SESSION: &str = "session:01a23992-aef5-73ab-903d-35eceabcc300";
+    /// The session the stand-in makes.
+    #[cfg(unix)]
+    const MADE: &str = "session:01a23a10-59af-7007-902c-d0ca03b2cad9";
+    #[cfg(unix)]
+    const ADDRESS: &str = "ssh://instabox-dev-1";
+
+    #[cfg(unix)]
+    const QUICK: CliTimes = CliTimes {
+        call: Duration::from_secs(10),
+        app: Duration::from_millis(300),
+        host: Duration::from_millis(300),
+        retry: Duration::from_millis(20),
+    };
+
+    /// A client row of `client ls --json`, in the form Rex 1.0 prints it.
+    #[cfg(unix)]
+    fn client_row(id: &str, kind: &str, label: &str, at: &str) -> serde_json::Value {
+        serde_json::json!({
+            "client_id": id,
+            "info": {"kind": kind, "platform": "macos", "name": "Rex", "label": label},
+            "connected_at": at,
+            "connection_state": "connected",
+        })
+    }
+
+    /// `hosts list --json` with one host the app added, at `address`, in the form Rex 1.0
+    /// prints it.
+    #[cfg(unix)]
+    fn hosts_at(address: &str) -> serde_json::Value {
+        serde_json::json!({
+            "home": {"label": "", "this_machine": true, "reached": true},
+            "hosts": [{
+                "host": {
+                    "id": "host:01a23938-b967-7249-9974-91b10183cf17",
+                    "label": "instabox-dev-1",
+                    "endpoints": [address],
+                    "added_from": "Mac",
+                },
+                "from": "home",
+                "held": false,
+            }],
+            "warnings": [],
+        })
+    }
+
+    /// A stand-in for Rex's CLI in a temporary folder. It logs each run's arguments to `calls`
+    /// and its environment to `env`, and answers with the folder's JSON files: `here.json` and
+    /// `there.json` (the clients of each server), `hosts.json` and `sessions.json`. A file in
+    /// the folder changes what it does:
+    /// - `rc-off`: every `do` fails as in Rex 1.0 while Remote Control is off;
+    /// - `connected`: the app is connected to the sandbox. Only then does the sandbox's server
+    ///   list it, and a connect is not available. A connect makes the file.
+    #[cfg(unix)]
+    struct FakeRex {
+        dir: tempfile::TempDir,
+        cli: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeRex {
+        fn new() -> FakeRex {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path().display().to_string();
+            let cli = dir.path().join("rex");
+            let script = format!(
+                r#"#!/bin/sh
+d='{d}'
+{{ printf rex; for a in "$@"; do printf ' [%s]' "$a"; done; echo; }} >> "$d/calls"
+env > "$d/env"
+[ "$1" = --autostart=false ] || {{ echo "Error: it would start a server here" >&2; exit 2; }}
+shift
+server=here
+[ "$1" = -S ] && {{ server="$2"; shift 2; }}
+client=
+[ "$1" = -C ] && {{ client="$2"; shift 2; }}
+if [ "$1" = do ] && [ -e "$d/rc-off" ]; then
+  echo "Error: Rex.app is not accepting actions. Turn on Remote Control in its Settings under General." >&2
+  exit 1
+fi
+case "$server $1 $2" in
+"here client ls") cat "$d/here.json";;
+"here hosts list") cat "$d/hosts.json";;
+"here do client.host.add") [ "$client" = '{HERE}' ] || exit 3;;
+"here do client.host.connect")
+  [ "$client" = '{HERE}' ] || exit 3
+  if [ -e "$d/connected" ]; then
+    echo 'Error: "Connect Host…" is not available here right now.' >&2
+    exit 1
+  fi
+  touch "$d/connected";;
+"instabox-dev-1 client ls")
+  if [ -e "$d/connected" ]; then cat "$d/there.json"; else echo '{{"clients":[]}}'; fi;;
+"instabox-dev-1 session ls") cat "$d/sessions.json";;
+"instabox-dev-1 new dev-1") echo '{{"session_id":"{MADE}","initial_windows":[]}}';;
+"instabox-dev-1 do session.select")
+  [ "$client" = '{THERE}' ] || {{ echo "Error: Client $client is not connected." >&2; exit 1; }};;
+*) echo "Error: unknown command" >&2; exit 2;;
+esac
+"#
+            );
+            std::fs::write(&cli, script).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake = FakeRex { dir, cli };
+            // The app, and a client of the server here that is no app.
+            fake.write(
+                "here.json",
+                serde_json::json!({"clients": [
+                    client_row(HERE, "app", "Mac", "2026-12-02T20:29:05-05:00"),
+                    {"client_id": "client:01a23984-fede-7daf-8e7f-97f8f76aa816",
+                     "connected_at": "2026-12-02T20:29:07-05:00", "connection_state": "connected"},
+                ]}),
+            );
+            fake.write("hosts.json", hosts_at(ADDRESS));
+            // Rex on another Mac connected later than this one.
+            fake.write(
+                "there.json",
+                serde_json::json!({"clients": [
+                    client_row(THERE, "app", "Mac", "2026-12-03T01:29:05Z"),
+                    client_row(OTHER_MAC, "app", "Other Mac", "2026-12-03T02:00:00Z"),
+                ]}),
+            );
+            fake.write(
+                "sessions.json",
+                serde_json::json!({"sessions": [
+                    {"session_id": "session:01a23992-209d-7e63-adc0-40e62a224008", "label": "dev-2"},
+                    {"session_id": SESSION, "label": "dev-1"},
+                ]}),
+            );
+            fake
+        }
+
+        fn write(&self, name: &str, v: serde_json::Value) {
+            std::fs::write(self.dir.path().join(name), v.to_string()).unwrap();
+        }
+
+        fn mark(&self, name: &str) {
+            std::fs::write(self.dir.path().join(name), "").unwrap();
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn show(&self) -> SessionShown {
+            show_session_with(&self.cli, ADDRESS, "dev-1", QUICK)
+        }
+    }
+
+    /// The calls up to the connect, which every run past the host list makes.
+    #[cfg(unix)]
+    fn to_connect() -> Vec<String> {
+        vec![
+            "rex [--autostart=false] [client] [ls] [--json]".to_string(),
+            "rex [--autostart=false] [hosts] [list] [--json]".to_string(),
+            format!(
+                "rex [--autostart=false] [-C] [{HERE}] [do] [client.host.connect] [host=instabox-dev-1]"
+            ),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sandbox_session_is_shown_through_the_sandbox_server() {
+        let fake = FakeRex::new();
+        assert_eq!(fake.show(), SessionShown::Shown { created: false });
+        let mut want = to_connect();
+        want.extend([
+            "rex [--autostart=false] [-S] [instabox-dev-1] [client] [ls] [--json]".to_string(),
+            "rex [--autostart=false] [-S] [instabox-dev-1] [session] [ls] [--json]".to_string(),
+            // The app here by its label, not Rex on the other Mac, which connected later.
+            format!(
+                "rex [--autostart=false] [-S] [instabox-dev-1] [-C] [{THERE}] [do] \
+                 [session.select] [session_id={SESSION}]"
+            ),
+        ]);
+        assert_eq!(fake.calls(), want);
+        // Only HOME and the PATH of `bare` reach the CLI, besides what sh sets itself.
+        let env = std::fs::read_to_string(fake.dir.path().join("env")).unwrap();
+        assert!(
+            env.contains("\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n")
+                || env.starts_with("PATH=/usr/bin:/bin:/usr/sbin:/sbin\n"),
+            "{env}"
+        );
+        assert!(!env.contains("CARGO"), "{env}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_session_is_made_in_the_sandbox_home() {
+        let fake = FakeRex::new();
+        fake.write(
+            "sessions.json",
+            serde_json::json!({"sessions": [{"session_id": SESSION, "label": "dev-10"}]}),
+        );
+        assert_eq!(fake.show(), SessionShown::Shown { created: true });
+        let calls = fake.calls();
+        assert_eq!(
+            calls[calls.len() - 2..],
+            [
+                "rex [--autostart=false] [-S] [instabox-dev-1] [new] [dev-1] [-c] [/data/home] [--json]"
+                    .to_string(),
+                format!(
+                    "rex [--autostart=false] [-S] [instabox-dev-1] [-C] [{THERE}] [do] \
+                     [session.select] [session_id={MADE}]"
+                ),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_that_is_connected_already_goes_on() {
+        let fake = FakeRex::new();
+        fake.mark("connected");
+        assert_eq!(fake.show(), SessionShown::Shown { created: false });
+        assert_eq!(fake.calls()[..3], to_connect());
+        assert_eq!(fake.calls().len(), 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_rex_does_not_list_opens_its_add_form() {
+        let fake = FakeRex::new();
+        fake.write("hosts.json", hosts_at("ssh://instabox-dev-2"));
+        assert_eq!(fake.show(), SessionShown::AddHost);
+        assert_eq!(
+            fake.calls(),
+            [
+                "rex [--autostart=false] [client] [ls] [--json]".to_string(),
+                "rex [--autostart=false] [hosts] [list] [--json]".to_string(),
+                format!("rex [--autostart=false] [-C] [{HERE}] [do] [client.host.add]"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_remote_control_off_it_stops_at_the_first_action() {
+        let fake = FakeRex::new();
+        fake.mark("rc-off");
+        assert_eq!(fake.show(), SessionShown::NotAllowed);
+        assert_eq!(fake.calls(), to_connect());
+
+        let fake = FakeRex::new();
+        fake.mark("rc-off");
+        fake.write("hosts.json", hosts_at("ssh://instabox-dev-2"));
+        assert_eq!(fake.show(), SessionShown::NotAllowed);
+        assert_eq!(fake.calls().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rex_that_never_reaches_the_sandbox_shows_nothing() {
+        let fake = FakeRex::new();
+        // The sandbox's server lists only Rex on the other Mac.
+        fake.write(
+            "there.json",
+            serde_json::json!({"clients": [
+                client_row(OTHER_MAC, "app", "Other Mac", "2026-12-03T02:00:00Z"),
+            ]}),
+        );
+        assert_eq!(
+            fake.show(),
+            SessionShown::Failed("Rex did not connect to the sandbox".into())
+        );
+        let calls = fake.calls();
+        assert!(calls.len() > 4, "it asks again: {calls:?}");
+        assert!(
+            calls
+                .iter()
+                .skip(3)
+                .all(|c| c.ends_with("[client] [ls] [--json]")),
+            "{calls:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_list_in_an_unknown_form_makes_no_session() {
+        let fake = FakeRex::new();
+        fake.write(
+            "sessions.json",
+            serde_json::json!([{"session_id": SESSION, "label": "dev-1"}]),
+        );
+        assert_eq!(
+            fake.show(),
+            SessionShown::Failed("Rex listed the sessions in a form InstaADE does not know".into())
+        );
+        assert!(!fake.calls().iter().any(|c| c.contains("[new]")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_select_says_why() {
+        let fake = FakeRex::new();
+        let stale = "client:01a23992-0000-7000-8000-000000000000";
+        fake.write(
+            "there.json",
+            serde_json::json!({"clients": [client_row(stale, "app", "Mac", "2026-12-03T01:29:05Z")]}),
+        );
+        assert_eq!(
+            fake.show(),
+            SessionShown::Failed(format!("Client {stale} is not connected"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn it_does_not_try_without_the_app_its_cli_or_a_plain_name() {
+        let fake = FakeRex::new();
+        fake.write("here.json", serde_json::json!({"clients": []}));
+        assert_eq!(
+            fake.show(),
+            SessionShown::NotTried("the Rex app does not answer")
+        );
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|c| c.ends_with("[client] [ls] [--json]"))
+        );
+
+        let fake = FakeRex::new();
+        assert_eq!(
+            show_session_with(&fake.cli, ADDRESS, "-dev", QUICK),
+            SessionShown::NotTried("the sandbox has no plain name")
+        );
+        assert_eq!(
+            show_session_with(&fake.dir.path().join("none"), ADDRESS, "dev-1", QUICK),
+            SessionShown::NotTried("the Rex app has no CLI")
+        );
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn an_action_counts_only_without_an_error() {
+        let ran = |code: i32, err: &str| act(Ok((Some(code), Vec::new(), err.as_bytes().to_vec())));
+        assert_eq!(ran(0, ""), Acted::Done);
+        assert_eq!(
+            ran(
+                0,
+                "Error: \"Connect Host…\" is not available here right now.\n"
+            ),
+            Acted::Failed("\"Connect Host…\" is not available here right now".into())
+        );
+        assert_eq!(
+            ran(
+                1,
+                "Error: Rex.app is not accepting actions. Turn on Remote Control in its Settings under General.\n"
+            ),
+            Acted::NotAllowed
+        );
+        assert_eq!(
+            act(Err(RunError::TimedOut)),
+            Acted::Failed("Rex did not act in time".into())
+        );
     }
 }

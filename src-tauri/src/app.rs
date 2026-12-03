@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::ade::{
     self, Ade, HostAdded, HostSeen, HostSession, MachineAdded, MachineLogin, MachineShown, Open,
-    Project, ProjectAsk, SshLogin,
+    Project, ProjectAsk, SessionShown, SshLogin,
 };
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
@@ -80,6 +80,9 @@ pub type Verifier = Arc<dyn Fn(Ade, &Path) -> bool + Send + Sync>;
 pub type AppRunning = Arc<dyn Fn(Ade) -> bool + Send + Sync>;
 /// Asks an ADE's app at a path about the host with an alias (`ade::SshHost::watch`).
 pub type HostSeer = Arc<dyn Fn(Ade, &Path, &str) -> HostSeen + Send + Sync>;
+/// Has an SSH host ADE's app at a path show the sandbox's session, on the host at an address,
+/// by the sandbox's name (`ade::SshHost::session`).
+pub type SessionShower = Arc<dyn Fn(Ade, &Path, &str, &str) -> SessionShown + Send + Sync>;
 /// Has an ADE's app at a path add the sandbox as a host over an SSH login (`ade::Host::add`).
 pub type HostAdder = Arc<dyn Fn(Ade, &Path, &SshLogin<'_>, &dyn Fn()) -> HostAdded + Send + Sync>;
 /// Has an ADE's app at a path find or make the sandbox's session on the host with an id, by
@@ -122,6 +125,17 @@ fn host_seen(ade: Ade, app: &Path, alias: &str) -> HostSeen {
             watch: Some(seen), ..
         }) => seen(app, alias),
         _ => HostSeen::CannotSay,
+    }
+}
+
+/// Has the ADE's own app show the sandbox's session, for an SSH host ADE whose CLI can (Rex).
+fn ssh_host_session(ade: Ade, app: &Path, address: &str, name: &str) -> SessionShown {
+    match ade.open() {
+        Open::SshHost(ade::SshHost {
+            session: Some(show),
+            ..
+        }) => show(app, address, name),
+        _ => SessionShown::NotTried("its app shows no session"),
     }
 }
 
@@ -375,6 +389,13 @@ pub enum StepKind {
     AddRepo,
     /// Herdr Desktop has no herdr-core yet: install it there, then Open again.
     InstallCore,
+    /// The SSH host ADE's app takes no requests from InstaADE (`SessionShown::NotAllowed`,
+    /// Rex's Remote Control): the step says how to allow them, so Open shows the sandbox's
+    /// session.
+    AllowControl,
+    /// The SSH host ADE's app shows its form to add a host (`SessionShown::AddHost`): the step
+    /// says to paste the copied address there.
+    AddHostShown,
 }
 
 impl NextStepView {
@@ -1298,6 +1319,12 @@ pub struct Core {
     /// Opens the sandbox's session in a host ADE's app (`open_session`); a test puts its own in
     /// place.
     sessions: HostSessions,
+    /// Shows the sandbox's session in an SSH host ADE's app after an Open (`show_session`); a
+    /// test puts its own in place.
+    shower: SessionShower,
+    /// The sandboxes and ADEs whose session `show_session` asks the app for now, so a second
+    /// Open meanwhile asks nothing and never makes a second session.
+    showing: Mutex<HashSet<(String, Ade)>>,
     /// Finds or adds a repo as a project in a host ADE's app (`open_repo`); a test puts its own
     /// in place.
     projects: HostProjects,
@@ -1629,6 +1656,8 @@ impl Core {
             watch_grace: WATCH_GRACE,
             adder: Arc::new(add_host),
             sessions: Arc::new(host_session),
+            shower: Arc::new(ssh_host_session),
+            showing: Mutex::new(HashSet::new()),
             projects: Arc::new(host_project),
             projects_ready: Arc::new(host_projects_ready),
             app_locate: Arc::new(terminal_app_here),
@@ -1687,6 +1716,7 @@ impl Core {
         self.seer = Arc::new(|_, _, _| HostSeen::CannotSay);
         self.adder = Arc::new(|_, _, _, _| HostAdded::NotTried("a test app has no CLI"));
         self.sessions = Arc::new(|_, _, _, _| HostSession::NotTried("a test app has no CLI"));
+        self.shower = Arc::new(|_, _, _, _| SessionShown::NotTried("a test app has no CLI"));
         self.projects = Arc::new(|_, _, _, _, _, _| Project::NotTried("a test app has no CLI"));
         self.projects_ready = Arc::new(|_, _| Err("a test app has no CLI"));
         // A test computer has no Herdr Desktop, so Herdr opens in the terminal.
@@ -1726,6 +1756,14 @@ impl Core {
     #[cfg(test)]
     fn with_sessions(mut self, sessions: HostSessions) -> Core {
         self.sessions = sessions;
+        self
+    }
+
+    /// Test only: shows the sandbox's session in an SSH host ADE's app with `shower`, instead
+    /// of its CLI.
+    #[cfg(test)]
+    fn with_shower(mut self, shower: SessionShower) -> Core {
+        self.shower = shower;
         self
     }
 
@@ -3366,7 +3404,7 @@ impl Core {
                 };
                 let shown = connect || !done;
                 if shown {
-                    self.show_next_step(account, step, connect)?;
+                    self.show_next_step(account, step.clone(), connect)?;
                 }
                 let opened = self.open_with(account, &app.to_string_lossy(), None);
                 if opened.is_err() && shown {
@@ -3376,6 +3414,9 @@ impl Core {
                 // Asked only now, so Open never waits for the app's answer.
                 if opened.is_ok() && shown {
                     self.watch_host(account, id, ade);
+                }
+                if opened.is_ok() && h.session.is_some() {
+                    self.show_session(account, step, app.clone(), title);
                 }
                 opened
             }
@@ -4596,6 +4637,107 @@ impl Core {
                     i.data.step_watches.remove(&key);
                 }
             });
+        });
+    }
+
+    /// Has an SSH host ADE's app show the sandbox's own session once an Open started it
+    /// (`ade::SshHost::session`, Rex), on the host at the address of the Open's step `step`, by
+    /// the sandbox's name `name`. Open never waits for it, and one runs at a time for a sandbox
+    /// and ADE. What the app did shows in the sandbox's step:
+    /// - it shows the session: the app has the host, so a step that shows is done, as after
+    ///   Done;
+    /// - it takes no requests (`SessionShown::NotAllowed`): a step that shows says how to allow
+    ///   them (`StepKind::AllowControl`);
+    /// - it does not list the host (`SessionShown::AddHost`): it shows its form to add one, and
+    ///   the step shows, also after a Done, and says to paste the copied address there
+    ///   (`StepKind::AddHostShown`).
+    ///
+    /// Anything else goes to the log only.
+    fn show_session(
+        self: &Arc<Self>,
+        account: u64,
+        step: NextStepView,
+        app: PathBuf,
+        name: String,
+    ) {
+        let Some(address) = step.address.clone() else {
+            return;
+        };
+        let (id, ade) = (step.sandbox_id.clone(), step.ade);
+        let key = (id.clone(), ade);
+        let mut showing = self.showing.lock().unwrap_or_else(PoisonError::into_inner);
+        if !showing.insert(key.clone()) {
+            return;
+        }
+        drop(showing);
+        let core = self.clone();
+        tokio::spawn(async move {
+            let shower = core.shower.clone();
+            let shown = tokio::task::spawn_blocking(move || shower(ade, &app, &address, &name))
+                .await
+                .unwrap_or_else(|_| SessionShown::Failed("The CLI run stopped".into()));
+            let what = ade.name();
+            match shown {
+                SessionShown::Shown { created } => {
+                    let made = if created { ", made just now" } else { "" };
+                    core.log(format!("{what}: showed the session of sandbox {id}{made}"));
+                    let done = core.update_in(account, |i| {
+                        let had = i.state.next_steps.iter().any(|s| s.is(&id, ade));
+                        if had {
+                            i.state.next_steps.retain(|s| !s.is(&id, ade));
+                            i.data.steps_holding.remove(&key);
+                            i.data.steps_done.insert(key.clone());
+                        }
+                        had
+                    });
+                    if done == Some(true)
+                        && let Err(e) = core.save_step_done(account, &id, ade).await
+                    {
+                        core.log(e.message);
+                    }
+                }
+                SessionShown::NotAllowed => {
+                    core.log(format!(
+                        "{what}: takes no requests, so it did not show the session of sandbox {id}"
+                    ));
+                    core.update_in(account, |i| {
+                        let step = i.state.next_steps.iter_mut().find(|s| s.is(&id, ade));
+                        if let Some(s) = step {
+                            s.kind = Some(StepKind::AllowControl);
+                        }
+                    });
+                }
+                SessionShown::AddHost => {
+                    core.log(format!(
+                        "{what}: does not list sandbox {id}, so it shows Add Host"
+                    ));
+                    let step = NextStepView {
+                        kind: Some(StepKind::AddHostShown),
+                        ..step
+                    };
+                    // Not for a sandbox deleted meanwhile.
+                    let listed = core.read_in(account, |i| {
+                        i.data.machines.iter().any(|m| m.id == id) && !i.data.deleted.contains(&id)
+                    });
+                    // Any saved Done goes, as the step shows again.
+                    if listed == Some(true)
+                        && core.show_next_step(account, step, false).is_ok()
+                        && let Err(e) = core.save_step_done(account, &id, ade).await
+                    {
+                        core.log(e.message);
+                    }
+                }
+                SessionShown::NotTried(why) => core.log(format!(
+                    "{what}: did not ask for the session of sandbox {id}: {why}"
+                )),
+                SessionShown::Failed(why) => core.log(format!(
+                    "{what}: could not show the session of sandbox {id}: {why}"
+                )),
+            }
+            core.showing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
         });
     }
 
@@ -15861,6 +16003,213 @@ mod tests {
             host_seen(Ade::Paseo, Path::new("/nowhere"), "instabox-dev-1"),
             HostSeen::CannotSay
         );
+    }
+
+    // ---- Rex: an SSH host the user adds by its address, whose app shows the session ----
+
+    /// A signed-in core with a Rex.app here, Rex 1.0.0 found earlier, a clipboard that records,
+    /// and `shower` in place of Rex's CLI.
+    struct RexCore {
+        core: Arc<Core>,
+        opened: Arc<Mutex<Vec<String>>>,
+        app: PathBuf,
+        _home: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+    }
+
+    fn rex_core(base: &Url, shower: SessionShower) -> RexCore {
+        let dir = tempfile::tempdir().unwrap();
+        let app = ade::rex::test_bundle(dir.path(), ade::rex::BUNDLE_ID, "1.0.0");
+        let home = tempfile::tempdir().unwrap();
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            home.path().to_path_buf(),
+        );
+        let found = app.clone();
+        let board: Arc<dyn crate::clipboard::Clipboard> =
+            Arc::new(RecordingClipboard(Arc::new(Mutex::new(Vec::new()))));
+        let core = Arc::new(
+            core.with_apps(
+                Arc::new(move |ade| (ade == Ade::Rex).then(|| found.clone())),
+                Arc::new(|ade, path| ade == Ade::Rex && ade::rex::verify_with(path, |_| true)),
+            )
+            .with_clipboard(SecretClipboard::new(
+                board,
+                Arc::new(|_| Box::pin(std::future::pending())),
+            ))
+            .with_shower(shower),
+        );
+        sign_in_as(&core, base, 7);
+        core.update(|i| i.state.set_desktop(Ade::Rex, Some("1.0.0".into())));
+        RexCore {
+            core,
+            opened,
+            app,
+            _home: home,
+            _dir: dir,
+        }
+    }
+
+    /// The address and name each session was asked for with.
+    type SessionsAsked = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A stand-in for Rex's CLI: it records the address and name it was asked for, waits
+    /// `wait`, and answers `answer`.
+    fn rex_shower(answer: SessionShown, wait: Duration) -> (SessionShower, SessionsAsked) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let sink = asked.clone();
+        let shower: SessionShower = Arc::new(move |ade, _, address, name| {
+            assert_eq!(ade, Ade::Rex);
+            sink.lock()
+                .unwrap()
+                .push((address.to_string(), name.to_string()));
+            std::thread::sleep(wait);
+            answer.clone()
+        });
+        (shower, asked)
+    }
+
+    fn rex_mark() -> serde_json::Value {
+        serde_json::json!({"instabox-bridge": "rex", "instabox-ades": "rex"})
+    }
+
+    /// The next step a Rex connect or open leaves on sandbox `id`, of `kind`.
+    fn rex_step(id: &str, kind: Option<StepKind>) -> NextStepView {
+        NextStepView {
+            kind,
+            ..host_step(id, Ade::Rex, Some("ssh://instabox-dev-1"))
+        }
+    }
+
+    /// Waits until `core` asks no app for a session (`Core::showing`).
+    async fn sessions_settled(core: &Arc<Core>) {
+        for _ in 0..500 {
+            if core.showing.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("a session is still asked for");
+    }
+
+    fn logged(core: &Arc<Core>, line: &str) -> bool {
+        core.logs.lock().unwrap().iter().any(|l| l == line)
+    }
+
+    #[tokio::test]
+    async fn open_in_rex_shows_the_sandbox_session_and_ends_its_step() {
+        let (_server, base) = cmux_server(rex_mark()).await;
+        let (shower, asked) = rex_shower(
+            SessionShown::Shown { created: true },
+            Duration::from_millis(100),
+        );
+        let r = rex_core(&base, shower);
+        r.core.refresh(false).await;
+        r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
+        // Open does not wait for Rex: the step shows first.
+        assert_eq!(r.core.state().next_steps, [rex_step("m1", None)]);
+        assert_eq!(*r.opened.lock().unwrap(), [r.app.display().to_string()]);
+        sessions_settled(&r.core).await;
+        // Rex has the host, so the step is done, as after Done.
+        assert!(r.core.state().next_steps.is_empty());
+        let key = ("m1".to_string(), Ade::Rex);
+        assert!(r.core.lock().data.steps_done.contains(&key));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [("ssh://instabox-dev-1".to_string(), "dev 1".to_string())]
+        );
+        assert!(logged(
+            &r.core,
+            "Rex: showed the session of sandbox m1, made just now"
+        ));
+        // The next Open shows no step and asks again.
+        r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
+        assert!(r.core.state().next_steps.is_empty());
+        sessions_settled(&r.core).await;
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert_eq!(r.core.state().error, None);
+    }
+
+    #[tokio::test]
+    async fn with_remote_control_off_the_rex_step_says_how_to_allow_it() {
+        let (_server, base) = cmux_server(rex_mark()).await;
+        let (shower, asked) = rex_shower(SessionShown::NotAllowed, Duration::ZERO);
+        let r = rex_core(&base, shower);
+        r.core.refresh(false).await;
+        r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
+        sessions_settled(&r.core).await;
+        assert_eq!(
+            r.core.state().next_steps,
+            [rex_step("m1", Some(StepKind::AllowControl))]
+        );
+        // After Done, an Open only starts Rex, as before.
+        r.core.done_next_step("m1", Ade::Rex).await.unwrap();
+        r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
+        sessions_settled(&r.core).await;
+        assert!(r.core.state().next_steps.is_empty());
+        assert_eq!(r.opened.lock().unwrap().len(), 2);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert_eq!(r.core.state().error, None);
+    }
+
+    #[tokio::test]
+    async fn a_host_rex_does_not_list_brings_its_step_back_to_paste_the_address() {
+        let (_server, base) = cmux_server(rex_mark()).await;
+        let (shower, _) = rex_shower(SessionShown::AddHost, Duration::ZERO);
+        let r = rex_core(&base, shower);
+        r.core.refresh(false).await;
+        // The user clicked Done once, and removed the host in Rex since.
+        let key = ("m1".to_string(), Ade::Rex);
+        r.core.update(|i| {
+            i.data.steps_done.insert(key.clone());
+        });
+        r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
+        sessions_settled(&r.core).await;
+        assert_eq!(
+            r.core.state().next_steps,
+            [rex_step("m1", Some(StepKind::AddHostShown))]
+        );
+        assert!(!r.core.lock().data.steps_done.contains(&key));
+        // It came with a plain Open, which holds the popover itself.
+        assert!(!r.core.lock().data.steps_holding.contains(&key));
+    }
+
+    #[tokio::test]
+    async fn a_second_open_while_rex_is_asked_asks_nothing_and_a_failure_is_only_logged() {
+        let (_server, base) = cmux_server(rex_mark()).await;
+        let (shower, asked) = rex_shower(
+            SessionShown::Failed("Rex did not connect to the sandbox".into()),
+            Duration::from_millis(300),
+        );
+        let r = rex_core(&base, shower);
+        r.core.refresh(false).await;
+        r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
+        r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
+        sessions_settled(&r.core).await;
+        assert_eq!(asked.lock().unwrap().len(), 1, "one session at a time");
+        assert_eq!(r.opened.lock().unwrap().len(), 2, "Rex opens each time");
+        assert_eq!(r.core.state().next_steps, [rex_step("m1", None)]);
+        assert_eq!(r.core.state().error, None);
+        assert!(logged(
+            &r.core,
+            "Rex: could not show the session of sandbox m1: Rex did not connect to the sandbox"
+        ));
+        r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
+        sessions_settled(&r.core).await;
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_an_ssh_host_ade_with_sessions_is_asked_for_one() {
+        for ade in [Ade::Paseo, Ade::Orca] {
+            assert_eq!(
+                ssh_host_session(ade, Path::new("/nowhere"), "ssh://instabox-dev-1", "dev 1"),
+                SessionShown::NotTried("its app shows no session")
+            );
+        }
+        assert!(matches!(Ade::Rex.open(), Open::SshHost(h) if h.session.is_some()));
     }
 
     /// Counts how often a next step showed the hidden popover on `core`.

@@ -78,6 +78,20 @@ test("next steps: Rex's says where to add the host in Rex 1.0, by the address it
   expect(stepText({ ...rex, seen: "connected" })!.done).toBeNull();
 });
 
+test("next steps: Rex's says how to turn on Remote Control, or to paste the address in the form Rex opened", () => {
+  const rex: NextStepView = { ...paseo, ade: "rex" };
+  const off = stepText({ ...rex, kind: "allowControl" })!;
+  expect(off.steps).toEqual(stepText(rex)!.steps);
+  expect(off.note).toBe("Turn on Remote Control in Rex's Settings → General, and Open in Rex goes straight to this sandbox's session.");
+  expect(stepText({ ...rex, kind: "addHostShown" })).toEqual({
+    title: "Add instabox-dev-1 in Rex",
+    steps: ["Paste ssh://instabox-dev-1 as the URL in Add Remote Host…", "Click Add"],
+    note: null,
+    copy: { label: "Copy address", text: "ssh://instabox-dev-1" },
+    done: null,
+  });
+});
+
 test("next steps: Paradev's names the button on this screen and copies nothing, since the address holds a token", () => {
   expect(stepText(paradev, "Connect")).toEqual({
     title: "Set up the host in Paradev",

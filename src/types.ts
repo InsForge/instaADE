@@ -145,8 +145,10 @@ export interface NextStepView {
   seen: "notListed" | "listed" | "connected" | "ready" | null;
   /** Paradev's addRepo once its host runs: sign GitHub in on the sandbox, which also gives git
    * there a name and email, then bring a repo. Herdr's installCore when Herdr Desktop has no
-   * herdr-core yet. null: the ADE's first step. */
-  kind: "addRepo" | "installCore" | null;
+   * herdr-core yet. Rex's allowControl when its Remote Control is off, so Open cannot show the
+   * sandbox's session there, and addHostShown when Rex opened Add Remote Host… because it does
+   * not list the sandbox. null: the ADE's first step. */
+  kind: "addRepo" | "installCore" | "allowControl" | "addHostShown" | null;
   /** addRepo: the repo the user chose in InstaADE and how its clone goes. null: none chosen
    * yet, or the user cancelled. */
   repo: RepoStepView | null;

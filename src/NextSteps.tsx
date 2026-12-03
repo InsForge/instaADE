@@ -73,11 +73,16 @@ const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string) => StepT
     copy: address ? { label: "Copy address", text: address } : null,
     done: null,
   }),
-  // Rex 1.0 keeps its own list of remote hosts, so the user adds the sandbox there once.
-  rex: ({ alias, address }) => ({
+  // Rex 1.0 keeps its own list of remote hosts, so the user adds the sandbox there once. With
+  // Remote Control on, Open shows the sandbox's session in Rex, or opens Add Remote Host… when
+  // Rex does not list the sandbox yet.
+  rex: ({ alias, address, kind }) => ({
     title: `Add ${alias} in Rex`,
-    steps: ["Open Settings → Remote Hosts → Add Remote Host…", `Enter ${address} as the URL and click Add`],
-    note: null,
+    steps:
+      kind === "addHostShown"
+        ? [`Paste ${address} as the URL in Add Remote Host…`, "Click Add"]
+        : ["Open Settings → Remote Hosts → Add Remote Host…", `Enter ${address} as the URL and click Add`],
+    note: kind === "allowControl" ? "Turn on Remote Control in Rex's Settings → General, and Open in Rex goes straight to this sandbox's session." : null,
     copy: address ? { label: "Copy address", text: address } : null,
     done: null,
   }),
