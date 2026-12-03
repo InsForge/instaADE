@@ -1474,11 +1474,11 @@ test("a new sandbox in cmux mode sets cmux up", async () => {
 
 /** The next step the back end puts on sandbox `sandboxId` named `name` in `ade`, while the
  * switcher picks `cameIn` (null: No ADE), at first its own ADE. */
-const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "paradev", cameIn: AdeId | null = ade): NextStepView => ({
+const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "paradev" | "rex", cameIn: AdeId | null = ade): NextStepView => ({
   sandboxId,
   ade,
   alias: ade === "paradev" ? null : `instabox-${name}`,
-  address: ade === "paseo" ? `ssh://instabox-${name}` : null,
+  address: ade === "paseo" || ade === "rex" ? `ssh://instabox-${name}` : null,
   seen: null,
   kind: null,
   repo: null,
@@ -1492,7 +1492,7 @@ const leaves =
 /** Answers a create of dev-2 the way the back end does: the new sandbox is listed, with its
  * next step. */
 const createsDev2 =
-  (ade: "orca" | "paseo" | "paradev"): Answer =>
+  (ade: "orca" | "paseo" | "paradev" | "rex"): Answer =>
   () =>
     act(() =>
       emit({
@@ -2198,6 +2198,91 @@ test("Amp on a PC without OpenSSH asks for the OpenSSH client, not for Amp", asy
   } finally {
     ua.mockRestore();
   }
+});
+
+// ---- Rex ----
+
+const rexAde: AdeView = {
+  id: "rex",
+  name: "Rex",
+  shortName: "Rex",
+  version: "1.0.0",
+  downloadUrl: "https://superlogical.com/rex",
+  app: null,
+};
+
+test("Rex in the switcher: its own entry, look and saved pick", async () => {
+  show({ ades: [t3Ade, paseoAde, rexAde] }, [{}, { id: "b", name: "web", ades: ["rex"], connected: false }]);
+  await screen.findByText("dev-1");
+  await userEvent.click(switcher());
+  const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
+  expect(items.map((b) => b.textContent)).toEqual([
+    "No ADE" + "Sandboxes only, with SSH",
+    "T3 Code" + "0.1.10 on this Mac · on 1 sandbox",
+    "Paseo" + "0.17.4 on this Mac",
+    "Rex" + "1.0.0 on this Mac · on 1 sandbox",
+  ]);
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /Rex/ }));
+  expect(localStorage.getItem(modeKey("alex"))).toBe("rex");
+  expect(popover().dataset.mode).toBe("rex");
+  expect(theme()).toBe("rex");
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: Rex. Switch ADE");
+});
+
+test("Rex rows: Connect sets it up and its sandbox says where to add the host, Open too", async () => {
+  picked("rex");
+  show(
+    { ades: [t3Ade, rexAde] },
+    [
+      { id: "a", name: "dev-1", ades: ["t3"] },
+      // Rex pairs nothing from here, so a sandbox with it is not "connected".
+      { id: "b", name: "web", ades: ["rex"], connected: false },
+    ],
+    {
+      connect_sandbox: leaves(stepOf("a", "dev-1", "rex")),
+      open_in_t3: leaves(stepOf("a", "dev-1", "rex"), stepOf("b", "web", "rex")),
+    },
+  );
+  await screen.findByText("dev-1");
+  const connect = within(rowOf("dev-1")).getByRole("button", { name: "Connect" });
+  expect(connect.title).toBe("Connect to Rex");
+  const web = within(rowOf("web"));
+  expect(web.getByRole("img", { name: "Rex" })).toBeTruthy();
+  expect(web.getByText("connected")).toBeTruthy();
+  expect(web.queryByRole("button", { name: "Connect" })).toBeNull();
+  await userEvent.click(connect);
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "rex" });
+  const step = await within(rowOf("dev-1")).findByRole("region", { name: "Add instabox-dev-1 in Rex" });
+  expect(within(step).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+    "Open Settings → Remote Hosts → Add Remote Host…",
+    "Enter ssh://instabox-dev-1 as the URL and click Add",
+  ]);
+  expect(within(step).getByRole("button", { name: "Copy address" }).title).toBe("ssh://instabox-dev-1");
+
+  // Details open it in Rex and say where to add it. Reconnect runs the setup again.
+  await userEvent.click(screen.getByText("web"));
+  expect(stepBlock("Add instabox-web in Rex")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Open in Rex" }));
+  expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "rex" });
+  expect(await screen.findByRole("region", { name: "Add instabox-web in Rex" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "rex" });
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await openMenu("dev-1");
+  expect(menuItems()[0]).toBe("Install Rex");
+});
+
+test("a new sandbox in Rex mode says InstaADE installs the server and Rex adds the host", async () => {
+  picked("rex");
+  show({ ades: [t3Ade, rexAde], tier: "pro" }, [{}], { create_sandbox: createsDev2("rex") });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  expect(screen.getByText("Installs the Rex server on the sandbox and opens Rex, where you add the sandbox once.")).toBeTruthy();
+  await userEvent.type(screen.getByLabelText("Name"), "dev-2");
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "rex" }));
+  expect(await within(rowOf("dev-2")).findByRole("region", { name: "Add instabox-dev-2 in Rex" })).toBeTruthy();
+  expect(within(rowOf("dev-1")).queryByRole("region")).toBeNull();
 });
 
 // ---- first run and the default mode ----

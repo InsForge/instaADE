@@ -114,6 +114,14 @@
     linear-gradient(#2c3a2a 0%, #13261c 38%, #071c17 68%, #061615 100%);
 }
 
+/* Rex's app icon: violet on the left, orange on the right, over a dark surface. */
+.hero-atmosphere[data-theme='rex'] {
+  background:
+    radial-gradient(ellipse 55% 85% at 15% -20%, #a35cff4d 0%, transparent 75%),
+    radial-gradient(ellipse 55% 85% at 85% -20%, #ff8a3d40 0%, transparent 75%),
+    linear-gradient(#17121c 0%, #0e0b12 65%, #000 100%);
+}
+
 .paradev-pixels {
   position: relative;
   width: 100%;

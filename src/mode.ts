@@ -8,7 +8,7 @@ export const modeKey = (login: string) => `instabox.ade.${login}`;
 /** Where it is kept that a user saw the tip under the ADE switcher, per instabox login. */
 export const tipKey = (login: string) => `instabox.adeTip.${login}`;
 
-const MODES: Mode[] = ["instabox", "t3", "cmux", "orca", "paradev", "paseo", "herdr", "amp"];
+const MODES: Mode[] = ["instabox", "t3", "cmux", "orca", "paradev", "paseo", "herdr", "amp", "rex"];
 
 function read(key: string): string | null {
   try {

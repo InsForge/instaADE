@@ -227,7 +227,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     void run(() => openRepo(id, repo));
   };
   /** Sets the ADE up on the sandbox, then opens it. The ADE asks to confirm in its own window.
-   * When opening it does not finish the job (Orca, Paseo, Paradev's first set-up), the back
+   * When opening it does not finish the job (Orca, Paseo, Rex, Paradev's first set-up), the back
    * end puts what to do next on the sandbox (state.nextSteps). */
   const connect = (id: string, ade: AdeId) => {
     void run(() => connectSandbox(id, ade));

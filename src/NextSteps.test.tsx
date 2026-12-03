@@ -65,6 +65,19 @@ test("next steps: Paseo's says where to add the host, by the address it copies",
   });
 });
 
+test("next steps: Rex's says where to add the host in Rex 1.0, by the address it copies", () => {
+  const rex: NextStepView = { ...paseo, ade: "rex" };
+  expect(stepText(rex)).toEqual({
+    title: "Add instabox-dev-1 in Rex",
+    steps: ["Open Settings → Remote Hosts → Add Remote Host…", "Enter ssh://instabox-dev-1 as the URL and click Add"],
+    note: null,
+    copy: { label: "Copy address", text: "ssh://instabox-dev-1" },
+    done: null,
+  });
+  // Rex cannot be asked about the host.
+  expect(stepText({ ...rex, seen: "connected" })!.done).toBeNull();
+});
+
 test("next steps: Paradev's names the button on this screen and copies nothing, since the address holds a token", () => {
   expect(stepText(paradev, "Connect")).toEqual({
     title: "Set up the host in Paradev",

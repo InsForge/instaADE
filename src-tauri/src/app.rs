@@ -44,8 +44,9 @@ use crate::t3proxy;
 use crate::updater::UpdateView;
 
 const DEFAULT_API: &str = "https://api.instabox.sh";
-/// A sandbox with an InstaADE SSH host (Orca, Paseo, Herdr Desktop) gets a new background token
-/// once the stored one has fewer days left than this, so the host keeps working without a click.
+/// A sandbox with an InstaADE SSH host (Orca, Paseo, Herdr Desktop, Rex) gets a new background
+/// token once the stored one has fewer days left than this, so the host keeps working without a
+/// click.
 const HOST_TOKEN_RENEW_DAYS: i64 = 7;
 const VISIBLE_REFRESH: Duration = Duration::from_secs(5);
 const HIDDEN_REFRESH: Duration = Duration::from_secs(30);
@@ -318,9 +319,10 @@ pub struct T3SwitchView {
 pub struct NextStepView {
     pub sandbox_id: String,
     pub ade: Ade,
-    /// The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop). None for Paradev.
+    /// The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex). None for Paradev.
     pub alias: Option<String>,
-    /// What the user adds the host by in the app (Paseo's `ssh://<alias>`). It holds no token.
+    /// What the user adds the host by in the app (`ssh://<alias>` in Paseo and Rex). It holds no
+    /// token.
     pub address: Option<String>,
     /// What the ADE's app last said about the host while InstaADE follows the step
     /// (`watch_host`): `NotListed`, `Listed`, `Connected` or `Ready`, never `CannotSay` or `NotRunning`,
@@ -7094,7 +7096,7 @@ mod tests {
     fn ades_hold_the_desktop_versions_and_t3_mirrors_its_own() {
         let core = core_with(Arc::new(MemoryConnectedStore::default()));
         let s = core.state();
-        // Listed from the start; nothing is found before the first look. cmux and Paradev are
+        // Listed from the start; nothing is found before the first look. cmux, Paradev and Rex are
         // macOS only.
         if cfg!(target_os = "macos") {
             assert_eq!(
@@ -7106,7 +7108,8 @@ mod tests {
                     AdeView::new(Ade::Paradev, None),
                     AdeView::new(Ade::Paseo, None),
                     AdeView::new(Ade::Herdr, None),
-                    AdeView::new(Ade::Amp, None)
+                    AdeView::new(Ade::Amp, None),
+                    AdeView::new(Ade::Rex, None)
                 ]
             );
         }

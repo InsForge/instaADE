@@ -11,7 +11,7 @@ export type ViewState =
   | "deleting";
 
 /** An ADE's id. */
-export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp";
+export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp" | "rex";
 
 export type ErrorKind =
   | "freeLimit"
@@ -45,7 +45,7 @@ export interface SandboxView {
   name: string;
   state: ViewState;
   size: string;
-  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr and Amp never set it. */
+  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr, Amp and Rex never set it. */
   connected: boolean;
   /** The ADEs set up on the sandbox (its mark), in the order they were added. */
   ades: AdeId[];
@@ -136,9 +136,9 @@ export interface T3SwitchView {
 export interface NextStepView {
   sandboxId: string;
   ade: AdeId;
-  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop). null for Paradev. */
+  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex). null for Paradev. */
   alias: string | null;
-  /** What the user adds the host by in the app (Paseo's ssh://<alias>). It holds no token. */
+  /** What the user adds the host by in the app (ssh://<alias> in Paseo and Rex). It holds no token. */
   address: string | null;
   /** What the ADE's app last said about the host while InstaADE follows the step (Orca). ready: a
    * project is ready on it, so every step is done. null: not followed. */
