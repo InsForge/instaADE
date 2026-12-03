@@ -366,7 +366,7 @@ InstaADE never updates or restarts a Rex the sandbox already has: its server may
 
 Rex reads the host, which holds an SSH token, so InstaADE starts only the real Rex app: Rex in `/Applications` or `~/Applications`. Its bundle identifier must be `com.superlogical.rex`, and `codesign` must find it signed with Superlogical's Developer ID (team `AG92C3PT77`). InstaADE checks this when it looks for Rex, again before it wakes, creates or marks a sandbox for Rex, and again after the wake, right before it makes or loads the token. Rex's app is for macOS 15 and later on Apple silicon, so InstaADE does not list Rex on Windows.
 
-Rex has no idle probe.
+Rex has no idle probe. Its agents run in terminals of the Rex server on the sandbox, so the sandbox sleeps by its terminals and CPU, as with Herdr. A Rex that stays connected, with idle sessions, does not keep the sandbox awake.
 
 ## Several ADEs on one sandbox
 

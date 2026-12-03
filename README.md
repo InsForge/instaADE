@@ -45,7 +45,7 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 
 - Create a sandbox or connect one you already have
 - **Install** or **Open in** your ADE on each sandbox, and use several ADEs on one sandbox
-- Sandboxes sleep when idle, also with cmux, Orca or Paseo open, and stay awake while an agent works
+- Sandboxes sleep when idle, also with cmux, Orca, Paseo or Rex open, and stay awake while an agent works
 - Pause, resume, resize and set auto sleep
 - Copy the SSH command or open it in a terminal
 - Sign in to Claude Code or Codex on the sandbox
