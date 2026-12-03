@@ -5,7 +5,7 @@
 
   <h1>InstaADE</h1>
 
-  <p>Run your ADE (agentic development environment) on an instabox sandbox, from your menu bar or system tray.<br>Works with T3 Code, cmux, Orca, Paradev, Paseo, Herdr and Amp.</p>
+  <p>Run your ADE (agentic development environment) on an instabox sandbox, from your menu bar or system tray.<br>Works with T3 Code, cmux, Orca, Paradev, Paseo, Herdr, Amp and Rex.</p>
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
@@ -39,13 +39,13 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 4. Sign in with GitHub or Google.
 5. Pick where you code: your ADE, or **No ADE** for sandboxes only. Change it anytime in the menu at the top.
 6. Click **New sandbox**, pick a size, then click **Create sandbox**.
-7. Confirm the sandbox in your ADE if it asks. Orca and Paseo need one more step the first time, below, and so does Paradev when its CLI is not signed in. InstaADE shows it on the sandbox while that ADE is picked, until you click **Done**. Paradev's goes by itself once its host runs.
+7. Confirm the sandbox in your ADE if it asks. Orca, Paseo and Rex need one more step the first time, below, and so does Paradev when its CLI is not signed in. InstaADE shows it on the sandbox while that ADE is picked, until you click **Done**. Paradev's goes by itself once its host runs.
 
 ## Features
 
 - Create a sandbox or connect one you already have
 - **Install** or **Open in** your ADE on each sandbox, and use several ADEs on one sandbox
-- Sandboxes sleep when idle, also with cmux, Orca or Paseo open, and stay awake while an agent works
+- Sandboxes sleep when idle, also with cmux, Orca, Paseo or Rex open, and stay awake while an agent works
 - Pause, resume, resize and set auto sleep
 - Copy the SSH command or open it in a terminal
 - Sign in to Claude Code or Codex on the sandbox
@@ -79,6 +79,10 @@ Every **Open in** wakes the sandbox first.
   - Installs Amp on the sandbox and opens it in your terminal over SSH.
   - First time: press `y` when Amp asks to log in, open the link it shows on your computer, sign in and check the code.
   - Closing the terminal ends Amp on the sandbox. Its threads stay at ampcode.com.
+- **[Rex](docs/ades.md#rex-macos)** · macOS 15 or later, Apple silicon
+  - Installs Rex's server on the sandbox, adds it as an SSH host, copies its address and starts Rex.
+  - First time: in Rex, open **Settings** → **Remote Hosts** → **Add Remote Host…**, paste the address as the URL and click **Add**.
+  - With **Remote Control** on in Rex (**Settings** → **General**), Open in Rex goes straight to the sandbox's session.
 
 > [!NOTE]
 > If a sandbox stays awake while cmux, Orca, Paseo or T3 Code is open, update InstaADE to 0.1.14 or later, then open the sandbox from InstaADE again.

@@ -9,6 +9,7 @@ pub mod herdr_desktop;
 pub mod orca;
 pub mod paradev;
 pub mod paseo;
+pub mod rex;
 pub mod t3;
 
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ pub const ALL: &[Ade] = &[
     Ade::Paseo,
     Ade::Herdr,
     Ade::Amp,
+    Ade::Rex,
 ];
 
 /// Exit code of every ADE's setup script when the ADE is busy and its update waits.
@@ -37,7 +39,7 @@ pub const SETUP_EXIT_BUSY: i32 = 3;
 /// Where an ADE's setup puts its idle probe. instabox-guest-agent runs every file here.
 pub const ACTIVITY_DIR: &str = "/usr/local/lib/instabox/activity.d";
 
-/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`) is its JSON form and an entry of a connected sandbox's mark.
+/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`) is its JSON form and an entry of a connected sandbox's mark.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Ade {
@@ -49,6 +51,7 @@ pub enum Ade {
     Paseo,
     Herdr,
     Amp,
+    Rex,
 }
 
 /// A platform the desktop side of an ADE runs on.
@@ -121,6 +124,32 @@ pub struct SshHost {
     /// what InstaADE adds next to the part the desktop app brings (Orca's activity probe), given
     /// the desktop version. It runs at Install, before the mark. None: nothing to set up.
     pub setup: Option<fn(&str) -> String>,
+    /// Has the desktop app show the sandbox's own session on the host, when its CLI can (Rex).
+    /// Open asks it once the app started, and never waits for it. None: the app shows the host
+    /// as it likes (Orca, Paseo).
+    pub session: Option<ShowSession>,
+}
+
+/// Has the CLI in the desktop app at the path show the sandbox's session in the app, on the
+/// host the app keeps for the address, found by the sandbox's name or made (`SshHost::session`).
+/// The last: the token in the sandbox's SSH login, only to keep it out of what it says. It
+/// blocks for up to 90 seconds.
+pub type ShowSession = fn(&Path, &str, &str, &str) -> SessionShown;
+
+/// What an SSH host ADE's app did when asked to show the sandbox's session (`SshHost::session`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionShown {
+    /// It did not try, for the reason given (for the log): no CLI, or the app does not answer.
+    NotTried(&'static str),
+    /// The app takes no requests from its CLI until the user allows them (Rex's Remote
+    /// Control).
+    NotAllowed,
+    /// The app does not list the host: it shows its own form to add one.
+    AddHost,
+    /// The app shows the session. `created`: the CLI made it just now.
+    Shown { created: bool },
+    /// A step failed. Why, in a form that holds no secret.
+    Failed(String),
 }
 
 /// What an ADE's desktop app says about a host InstaADE wrote (`SshHost::watch`).
@@ -416,6 +445,7 @@ impl Ade {
             Ade::Paseo => paseo::ID,
             Ade::Herdr => herdr::ID,
             Ade::Amp => amp::ID,
+            Ade::Rex => rex::ID,
         }
     }
 
@@ -429,6 +459,7 @@ impl Ade {
             Ade::Paseo => paseo::NAME,
             Ade::Herdr => herdr::NAME,
             Ade::Amp => amp::NAME,
+            Ade::Rex => rex::NAME,
         }
     }
 
@@ -442,6 +473,7 @@ impl Ade {
             Ade::Paseo => paseo::SHORT_NAME,
             Ade::Herdr => herdr::SHORT_NAME,
             Ade::Amp => amp::SHORT_NAME,
+            Ade::Rex => rex::SHORT_NAME,
         }
     }
 
@@ -454,12 +486,15 @@ impl Ade {
             Ade::Paseo => paseo::PLATFORMS,
             Ade::Herdr => herdr::PLATFORMS,
             Ade::Amp => amp::PLATFORMS,
+            Ade::Rex => rex::PLATFORMS,
         }
     }
 
-    /// True when the desktop app runs on this computer's platform.
+    /// True when the desktop app runs on this computer: on its platform and, for Rex, on this
+    /// Mac's chip and macOS version.
     pub fn runs_here(self) -> bool {
         Platform::current().is_some_and(|p| self.platforms().contains(&p))
+            && (self != Ade::Rex || rex::this_mac_runs_rex())
     }
 
     /// Where to get the desktop app.
@@ -472,6 +507,7 @@ impl Ade {
             Ade::Paseo => paseo::DOWNLOAD_URL,
             Ade::Herdr => herdr::DOWNLOAD_URL,
             Ade::Amp => amp::DOWNLOAD_URL,
+            Ade::Rex => rex::DOWNLOAD_URL,
         }
     }
 
@@ -485,13 +521,14 @@ impl Ade {
             Ade::Paseo => paseo::URL_SCHEME,
             Ade::Herdr => herdr::URL_SCHEME,
             Ade::Amp => amp::URL_SCHEME,
+            Ade::Rex => rex::URL_SCHEME,
         }
     }
 
     // ---- this computer ----
 
-    /// Where the desktop app is, if it is installed: T3's CLI, or the app of cmux, Orca, Paradev
-    /// or Paseo; for Herdr and Amp, the OpenSSH client.
+    /// Where the desktop app is, if it is installed: T3's CLI, or the app of cmux, Orca, Paradev,
+    /// Paseo or Rex; for Herdr and Amp, the OpenSSH client.
     pub fn locate(self) -> Option<PathBuf> {
         match self {
             Ade::T3 => t3::locate(),
@@ -501,6 +538,7 @@ impl Ade {
             Ade::Paseo => paseo::locate(),
             Ade::Herdr => herdr::locate(),
             Ade::Amp => amp::locate(),
+            Ade::Rex => rex::locate(),
         }
     }
 
@@ -515,6 +553,7 @@ impl Ade {
             Ade::Paseo => paseo::version(path),
             Ade::Herdr => herdr::version(path),
             Ade::Amp => amp::version(path),
+            Ade::Rex => rex::version(path),
         }
     }
 
@@ -522,8 +561,8 @@ impl Ade {
     /// it a secret. cmux: its bundle identifier and signature (an SSH token goes into its
     /// link). T3: the app gets no token from a link, so the path `locate` found stands. Orca:
     /// on macOS its identifier and signature, as the app InstaADE starts. Paradev: its
-    /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo: as
-    /// Orca (it reads the sandbox's host with its token). Herdr and Amp: no app gets the
+    /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo and
+    /// Rex: as Orca (they read the sandbox's host with its token). Herdr and Amp: no app gets the
     /// token, only the OpenSSH client in the user's terminal, as with Open in Terminal. Herdr
     /// Desktop is checked on its own (`TerminalApp::verify`), and herdr-core, which reads the
     /// host, by its signature at the start of each step of its CLI (`herdr_desktop`).
@@ -537,6 +576,7 @@ impl Ade {
             Ade::Paseo => paseo::verify(path),
             Ade::Herdr => true,
             Ade::Amp => true,
+            Ade::Rex => rex::verify(path),
         }
     }
 
@@ -568,6 +608,7 @@ impl Ade {
             Ade::Paseo => None,
             Ade::Herdr => herdr::parse_version(out),
             Ade::Amp => amp::parse_version(out),
+            Ade::Rex => None,
         }
     }
 
@@ -582,6 +623,7 @@ impl Ade {
             Ade::Paseo => false,
             Ade::Herdr => false,
             Ade::Amp => false,
+            Ade::Rex => false,
         }
     }
 
@@ -600,6 +642,7 @@ impl Ade {
             Ade::Paseo => None,
             Ade::Herdr => Some(herdr::VERSION_SCRIPT),
             Ade::Amp => Some(amp::VERSION_SCRIPT),
+            Ade::Rex => None,
         }
     }
 
@@ -607,9 +650,10 @@ impl Ade {
     /// exits `SETUP_EXIT_BUSY` when the ADE is busy and the update waits. cmux runs its prep
     /// command, and `version` does not apply. Paradev's app sets its host up itself: this only
     /// reads whether the host runs. Paseo installs its CLI at `version` when the sandbox has
-    /// none, runs its daemon as a service and installs its probe (`SshHost::setup`). Herdr and
-    /// Amp are installed when the sandbox lacks them, at their latest release, and their version
-    /// printed.
+    /// none, runs its daemon as a service and installs its probe (`SshHost::setup`). Rex is
+    /// installed when the sandbox lacks it, at the newest release of its channel, and its server
+    /// set up to start at boot (`SshHost::setup`). Herdr and Amp are installed when the sandbox
+    /// lacks them, at their latest release, and their version printed.
     pub fn setup_script(self, version: &str) -> String {
         match self {
             Ade::T3 => t3::setup_script(version),
@@ -619,6 +663,7 @@ impl Ade {
             Ade::Paseo => paseo::setup_script(version),
             Ade::Herdr => herdr::SETUP_SCRIPT.to_string(),
             Ade::Amp => amp::SETUP_SCRIPT.to_string(),
+            Ade::Rex => rex::setup_script(version),
         }
     }
 
@@ -635,6 +680,7 @@ impl Ade {
             Ade::Paseo => None,
             Ade::Herdr => None,
             Ade::Amp => None,
+            Ade::Rex => None,
         }
     }
 
@@ -649,6 +695,7 @@ impl Ade {
             Ade::Paseo => true,
             Ade::Herdr => true,
             Ade::Amp => true,
+            Ade::Rex => true,
         }
     }
 
@@ -663,6 +710,7 @@ impl Ade {
             Ade::Paseo => false,
             Ade::Herdr => false,
             Ade::Amp => false,
+            Ade::Rex => false,
         }
     }
 
@@ -676,6 +724,7 @@ impl Ade {
             Ade::Paseo => None,
             Ade::Herdr => None,
             Ade::Amp => None,
+            Ade::Rex => None,
         }
     }
 
@@ -690,6 +739,7 @@ impl Ade {
             Ade::Paseo => Some(paseo::PROBE),
             Ade::Herdr => None,
             Ade::Amp => None,
+            Ade::Rex => None,
         }
     }
 
@@ -705,6 +755,7 @@ impl Ade {
             Ade::Paseo => Some(paseo::OPEN_PROBE),
             Ade::Herdr => None,
             Ade::Amp => None,
+            Ade::Rex => None,
         }
     }
 
@@ -720,6 +771,7 @@ impl Ade {
             Ade::Paseo => false,
             Ade::Herdr => true,
             Ade::Amp => false,
+            Ade::Rex => true,
         }
     }
 
@@ -738,11 +790,12 @@ impl Ade {
             Ade::Paseo => Open::SshHost(paseo::SSH_HOST),
             Ade::Herdr => Open::Terminal(herdr::TERMINAL),
             Ade::Amp => Open::Terminal(amp::TERMINAL),
+            Ade::Rex => Open::SshHost(rex::SSH_HOST),
         }
     }
 
     /// Which SSH token of the sandbox the ADE gets. Background for an app that stays connected
-    /// on its own and sends heartbeats (cmux, Orca, Paseo), so an idle app does not keep the
+    /// on its own and sends heartbeats (cmux, Orca, Paseo, Rex), so an idle app does not keep the
     /// sandbox awake. Ordinary for a login the user starts in a terminal (Herdr, Amp) and for
     /// Paradev, whose host reaches Paradev through its relay and uses the SSH address only to
     /// be set up. None: the ADE pairs and gets no token (T3). A terminal ADE's own app (Herdr
@@ -756,6 +809,7 @@ impl Ade {
             Ade::Paseo => Some(Kind::Background),
             Ade::Herdr => Some(Kind::Ordinary),
             Ade::Amp => Some(Kind::Ordinary),
+            Ade::Rex => Some(Kind::Background),
         }
     }
 
@@ -868,7 +922,8 @@ mod tests {
                 Ade::Paradev,
                 Ade::Paseo,
                 Ade::Herdr,
-                Ade::Amp
+                Ade::Amp,
+                Ade::Rex
             ]
         );
         assert_eq!(Ade::default(), Ade::T3);
@@ -879,6 +934,7 @@ mod tests {
         assert_eq!(Ade::from_id("paseo"), Some(Ade::Paseo));
         assert_eq!(Ade::from_id("herdr"), Some(Ade::Herdr));
         assert_eq!(Ade::from_id("amp"), Some(Ade::Amp));
+        assert_eq!(Ade::from_id("rex"), Some(Ade::Rex));
         assert_eq!(Ade::from_id("superset"), None, "one entry, by its new name");
         assert_eq!(Ade::from_id("other"), None);
         assert_eq!(Ade::from_id(""), None);
@@ -1098,6 +1154,54 @@ mod tests {
     }
 
     #[test]
+    fn rex_parts() {
+        let r = Ade::Rex;
+        assert_eq!((r.id(), r.name(), r.short_name()), ("rex", "Rex", "Rex"));
+        assert_eq!(r.download_url(), "https://superlogical.com/rex");
+        assert_eq!(
+            r.url_scheme(),
+            "",
+            "Rex's links open its settings, not hosts"
+        );
+        // Like Paseo: InstaADE sets up Rex's server, but keeps no version in step, so there is
+        // nothing to reinstall.
+        assert!(!r.pins_local_version());
+        assert!(!r.reinstalls());
+        assert_eq!(
+            r.port(),
+            None,
+            "the server is reached over SSH, never published"
+        );
+        assert_eq!(r.version_script(), None);
+        assert_eq!(r.stop_script(), None);
+        // Agents run in Rex's terminals on the sandbox, which keep it awake, as Herdr's do.
+        assert_eq!(r.probe(), None);
+        assert_eq!(r.probe_on_open(), None);
+        assert!(r.agents_in_terminal());
+        assert_eq!(r.parse_version("rex 1.0.0-preview.1"), None);
+        assert_eq!(r.refresh_script(), None);
+        assert!(r.setup_current(""));
+        assert!(!r.pairing_needs_setup("1.0.0", Some("1.0.0")));
+        assert_eq!(r.setup_script("1.0.0"), rex::SETUP_SCRIPT);
+        let Open::SshHost(h) = r.open() else {
+            panic!("Rex opens through an SSH host")
+        };
+        assert!(h.watch.is_none(), "Rex's CLI does not see the app's hosts");
+        assert_eq!(
+            h.address.map(|a| a("instabox-x")).as_deref(),
+            Some("ssh://instabox-x")
+        );
+        assert_eq!(h.setup.map(|s| s("1.0.0")), Some(r.setup_script("1.0.0")));
+        assert_eq!(r.ssh_token(), Some(Kind::Background));
+        assert_eq!(r.platforms(), &[Platform::MacOs]);
+        assert_eq!(
+            r.runs_here(),
+            cfg!(target_os = "macos") && rex::this_mac_runs_rex()
+        );
+        assert_eq!(r.missing(), "Rex is not installed. Install it first.");
+    }
+
+    #[test]
     fn herdr_parts() {
         let h = Ade::Herdr;
         assert_eq!(
@@ -1184,25 +1288,27 @@ mod tests {
         assert_eq!(Ade::Paradev.platforms(), &[Platform::MacOs]);
         if cfg!(target_os = "macos") {
             assert!(Ade::T3.runs_here() && Ade::Cmux.runs_here() && Ade::Paradev.runs_here());
-            assert_eq!(
-                local(),
-                vec![
-                    Ade::T3,
-                    Ade::Cmux,
-                    Ade::Orca,
-                    Ade::Paradev,
-                    Ade::Paseo,
-                    Ade::Herdr,
-                    Ade::Amp
-                ]
-            );
+            let mut all = vec![
+                Ade::T3,
+                Ade::Cmux,
+                Ade::Orca,
+                Ade::Paradev,
+                Ade::Paseo,
+                Ade::Herdr,
+                Ade::Amp,
+            ];
+            // Rex only on Apple silicon with macOS 15 or later.
+            if rex::this_mac_runs_rex() {
+                all.push(Ade::Rex);
+            }
+            assert_eq!(local(), all);
         }
         if cfg!(windows) {
             assert!(Ade::T3.runs_here() && !Ade::Cmux.runs_here() && !Ade::Paradev.runs_here());
             assert_eq!(
                 local(),
                 vec![Ade::T3, Ade::Orca, Ade::Paseo, Ade::Herdr, Ade::Amp],
-                "no cmux or Paradev on Windows"
+                "no cmux, Paradev or Rex on Windows"
             );
         }
     }
@@ -1362,7 +1468,10 @@ mod tests {
             .copied()
             .filter(|a| a.agents_in_terminal())
             .collect();
-        assert_eq!(terminal, [Ade::Cmux, Ade::Orca, Ade::Paradev, Ade::Herdr]);
+        assert_eq!(
+            terminal,
+            [Ade::Cmux, Ade::Orca, Ade::Paradev, Ade::Herdr, Ade::Rex]
+        );
     }
 
     #[test]
@@ -1375,7 +1484,7 @@ mod tests {
         };
         assert_eq!(
             of(Some(Kind::Background)),
-            [Ade::Cmux, Ade::Orca, Ade::Paseo]
+            [Ade::Cmux, Ade::Orca, Ade::Paseo, Ade::Rex]
         );
         assert_eq!(
             of(Some(Kind::Ordinary)),

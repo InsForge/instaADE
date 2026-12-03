@@ -11,7 +11,7 @@ export type ViewState =
   | "deleting";
 
 /** An ADE's id. */
-export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp";
+export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp" | "rex";
 
 export type ErrorKind =
   | "freeLimit"
@@ -45,7 +45,7 @@ export interface SandboxView {
   name: string;
   state: ViewState;
   size: string;
-  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr and Amp never set it. */
+  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr, Amp and Rex never set it. */
   connected: boolean;
   /** The ADEs set up on the sandbox (its mark), in the order they were added. */
   ades: AdeId[];
@@ -136,17 +136,19 @@ export interface T3SwitchView {
 export interface NextStepView {
   sandboxId: string;
   ade: AdeId;
-  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop). null for Paradev. */
+  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex). null for Paradev. */
   alias: string | null;
-  /** What the user adds the host by in the app (Paseo's ssh://<alias>). It holds no token. */
+  /** What the user adds the host by in the app (ssh://<alias> in Paseo and Rex). It holds no token. */
   address: string | null;
   /** What the ADE's app last said about the host while InstaADE follows the step (Orca). ready: a
    * project is ready on it, so every step is done. null: not followed. */
   seen: "notListed" | "listed" | "connected" | "ready" | null;
   /** Paradev's addRepo once its host runs: sign GitHub in on the sandbox, which also gives git
    * there a name and email, then bring a repo. Herdr's installCore when Herdr Desktop has no
-   * herdr-core yet. null: the ADE's first step. */
-  kind: "addRepo" | "installCore" | null;
+   * herdr-core yet. Rex's allowControl when its Remote Control is off, so Open cannot show the
+   * sandbox's session there, and addHostShown when Rex opened Add Remote Host… because it does
+   * not list the sandbox. null: the ADE's first step. */
+  kind: "addRepo" | "installCore" | "allowControl" | "addHostShown" | null;
   /** addRepo: the repo the user chose in InstaADE and how its clone goes. null: none chosen
    * yet, or the user cancelled. */
   repo: RepoStepView | null;

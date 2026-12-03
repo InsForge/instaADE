@@ -66,7 +66,7 @@ test("preview update and connect actions preserve other connected ADEs", async (
   expect(design.getByRole("img", { name: "T3 Code" })).toBeTruthy();
 });
 
-test("preview shows every ADE: all seven in the switcher, Orca, Paradev, Paseo, Herdr and Amp on sample sandboxes", async () => {
+test("preview shows every ADE: all eight in the switcher, Orca, Paradev, Paseo, Herdr, Amp and Rex on sample sandboxes", async () => {
   render(<App />);
   await screen.findByText("mobile-app");
   const mobile = within(screen.getByText("mobile-app").closest("li")!);
@@ -77,9 +77,10 @@ test("preview shows every ADE: all seven in the switcher, Orca, Paradev, Paseo, 
   expect(design.getByRole("img", { name: "Herdr" })).toBeTruthy();
   const staging = within(screen.getByText("staging").closest("li")!);
   expect(staging.getByRole("img", { name: "Amp" })).toBeTruthy();
+  expect(staging.getByRole("img", { name: "Rex" })).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
   const names = screen.getAllByRole("menuitemradio").map((item) => item.querySelector(".strong")?.textContent);
-  expect(names).toEqual(["No ADE", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr", "Amp"]);
+  expect(names).toEqual(["No ADE", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr", "Amp", "Rex"]);
 });
 
 test("preview: Connect in Orca mode marks the sandbox, and its row says how to connect it until Done", async () => {
@@ -106,6 +107,18 @@ test("preview: Connect in Paseo mode marks the sandbox, and its row says where t
   const block = await row.findByRole("region", { name: "Add instabox-experiment in Paseo" });
   expect(within(block).getByRole("button", { name: "Copy address" })).toBeTruthy();
   expect(row.getByRole("img", { name: "Paseo" })).toBeTruthy();
+});
+
+test("preview: Connect in Rex mode marks the sandbox, and its row says where to add it in Rex", async () => {
+  render(<App />);
+  await screen.findByText("experiment");
+  await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /Rex/ }));
+  const row = within(screen.getByText("experiment").closest("li")!);
+  await userEvent.click(row.getByRole("button", { name: "Connect" }));
+  const block = await row.findByRole("region", { name: "Add instabox-experiment in Rex" });
+  expect(within(block).getByRole("button", { name: "Copy address" })).toBeTruthy();
+  expect(row.getByRole("img", { name: "Rex" })).toBeTruthy();
 });
 
 test("preview Install Paradev hands the setup over and leaves the sandbox's mark as it was", async () => {

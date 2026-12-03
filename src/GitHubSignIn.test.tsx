@@ -222,7 +222,7 @@ test("github: signed in, the green block names the account and the commit identi
 });
 
 test("github: the steps show in every mode, after the ADE's next step", async () => {
-  for (const mode of ["instabox", "t3", "cmux", "orca", "paradev", "paseo", "herdr", "amp"]) {
+  for (const mode of ["instabox", "t3", "cmux", "orca", "paradev", "paseo", "herdr", "amp", "rex"]) {
     localStorage.setItem(modeKey("alex"), mode);
     const state = show([signedOut]);
     await screen.findByText("dev-1");
