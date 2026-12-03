@@ -21,8 +21,12 @@ use crate::repos::PARENT_DIR;
 pub const ID: &str = "rex";
 pub const NAME: &str = "Rex";
 pub const SHORT_NAME: &str = "Rex";
-/// Rex's app is for macOS 15 and later, on Apple silicon. It also ships for iOS.
+/// Rex's app is for macOS 15 and later, on Apple silicon (`this_mac_runs_rex`). It also ships
+/// for iOS.
 pub const PLATFORMS: &[Platform] = &[Platform::MacOs];
+/// The oldest macOS Rex's app runs on: its `LSMinimumSystemVersion` is 15.0, and it is built for
+/// arm64 only.
+pub const MIN_MACOS: u32 = 15;
 pub const DOWNLOAD_URL: &str = "https://superlogical.com/rex";
 /// Rex's `rex://` links open its settings, not hosts, so the app opens none.
 pub const URL_SCHEME: &str = "";
@@ -43,6 +47,54 @@ pub fn address(alias: &str) -> String {
 }
 
 // ---- this computer ----
+
+/// True when this Mac can run Rex's app: Apple silicon, also while InstaADE itself runs under
+/// Rosetta, and macOS `MIN_MACOS` or later. Read once per run. Elsewhere InstaADE does not list
+/// Rex.
+pub fn this_mac_runs_rex() -> bool {
+    static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RUNS.get_or_init(|| runs_on(apple_silicon(), macos_major()))
+}
+
+/// True for a Mac with Apple silicon and macOS `MIN_MACOS` or later.
+pub fn runs_on(apple_silicon: bool, macos_major: Option<u32>) -> bool {
+    apple_silicon && macos_major.is_some_and(|m| m >= MIN_MACOS)
+}
+
+/// The major version of macOS, from the system's own `SystemVersion.plist`.
+fn macos_major() -> Option<u32> {
+    let v = plist::Value::from_file("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+    major_of(v.as_dictionary()?.get("ProductVersion")?.as_string()?)
+}
+
+/// The major version of a macOS version, such as 15 of `15.1.1`.
+fn major_of(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+/// True on Apple silicon. `hw.optional.arm64` is 1 there, also for an Intel build of InstaADE
+/// under Rosetta. Intel Macs do not have it.
+#[cfg(target_os = "macos")]
+fn apple_silicon() -> bool {
+    let mut on: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name ends in NUL, and `on` and `size` are valid and match for the call.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.optional.arm64".as_ptr(),
+            (&mut on as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && on == 1
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apple_silicon() -> bool {
+    false
+}
 
 const BUNDLE: &str = "Rex.app";
 const VERSION_KEY: &str = "CFBundleShortVersionString";
@@ -456,7 +508,10 @@ fn bare(cmd: &mut std::process::Command) {
 /// listens from boot, with no login. Running it again is safe, and a server with sessions
 /// keeps running, so Reconnect never ends an agent. A Rex the sandbox already has stays as it
 /// is. The download stops after 60 s, the install script after 5 minutes and the server setup
-/// after 60 s. A failure prints the last lines of what failed and one short line.
+/// after 60 s. Then the server has 30 s in all to answer: each try stops after 5 s, or sooner
+/// when the 30 s end, and `rex version` stops after 5 s. A command that ignores the stop is
+/// killed 10 s later (2 s for the server's tries and `rex version`). A failure prints the last
+/// lines of what failed and one short line.
 pub const SETUP_SCRIPT: &str = r#"set -eu
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -468,7 +523,7 @@ if ! command -v rex >/dev/null 2>&1; then
     exit 1
   fi
   rc=0
-  timeout 300 sh "$tmp/install.sh" --user </dev/null >"$tmp/log" 2>&1 || rc=$?
+  timeout -k 10 300 sh "$tmp/install.sh" --user </dev/null >"$tmp/log" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     tail -n 3 "$tmp/log" >&2
     if [ "$rc" -eq 124 ]; then
@@ -480,15 +535,23 @@ if ! command -v rex >/dev/null 2>&1; then
   fi
 fi
 rc=0
-timeout 60 rex server install </dev/null >"$tmp/log" 2>&1 || rc=$?
+timeout -k 10 60 rex server install </dev/null >"$tmp/log" 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
   tail -n 3 "$tmp/log" >&2
   echo "Rex could not set up its server." >&2
   exit 1
 fi
-for _ in $(seq 30); do
-  if timeout 10 rex --autostart=false session ls >/dev/null 2>&1; then
-    rex version | head -n 1
+end=$(( $(date +%s) + 30 ))
+while :; do
+  left=$(( end - $(date +%s) ))
+  if [ "$left" -le 0 ]; then
+    break
+  fi
+  if [ "$left" -gt 5 ]; then
+    left=5
+  fi
+  if timeout -k 2 "$left" rex --autostart=false session ls >/dev/null 2>&1; then
+    timeout -k 2 5 rex version | head -n 1
     exit 0
   fi
   sleep 1
@@ -613,13 +676,50 @@ mod tests {
     }
 
     #[test]
+    fn rex_runs_only_on_apple_silicon_with_macos_15_or_later() {
+        assert!(runs_on(true, Some(15)));
+        assert!(runs_on(true, Some(26)));
+        assert!(!runs_on(true, Some(14)), "macOS 14");
+        assert!(!runs_on(false, Some(26)), "an Intel Mac");
+        assert!(
+            !runs_on(true, None),
+            "a macOS version InstaADE could not read"
+        );
+        assert_eq!(major_of("15.1.1"), Some(15));
+        assert_eq!(major_of("26.0\n"), Some(26));
+        assert_eq!(major_of("14"), Some(14));
+        assert_eq!(major_of(""), None);
+        assert_eq!(major_of("x.1"), None);
+        if !cfg!(target_os = "macos") {
+            assert!(!this_mac_runs_rex());
+        }
+    }
+
+    /// On a Mac, the check reads this Mac: the chip from `sysctl` and the version from `sw_vers`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn this_mac_is_read_as_the_system_tools_see_it() {
+        let read = |cmd: &str, args: &[&str]| {
+            let out = std::process::Command::new(cmd).args(args).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        // `-i`: an Intel Mac has no such name, and prints nothing.
+        let arm = read("/usr/sbin/sysctl", &["-in", "hw.optional.arm64"]) == "1";
+        let major = major_of(&read("/usr/bin/sw_vers", &["-productVersion"]));
+        assert_eq!(apple_silicon(), arm);
+        assert_eq!(macos_major(), major);
+        assert_eq!(this_mac_runs_rex(), runs_on(arm, major));
+    }
+
+    #[test]
     fn the_setup_installs_for_the_user_and_sets_up_the_server() {
         let s = setup_script("1.0.0");
         for want in [
             "https://pkgs.superlogical.com/rex/install.sh",
-            "timeout 300 sh \"$tmp/install.sh\" --user </dev/null",
-            "timeout 60 rex server install </dev/null",
-            "rex --autostart=false session ls",
+            "timeout -k 10 300 sh \"$tmp/install.sh\" --user </dev/null",
+            "timeout -k 10 60 rex server install </dev/null",
+            "timeout -k 2 \"$left\" rex --autostart=false session ls",
+            "timeout -k 2 5 rex version",
             "export XDG_RUNTIME_DIR=",
         ] {
             assert!(s.contains(want), "missing {want}");
@@ -644,21 +744,38 @@ mod tests {
         assert!(st.success());
     }
 
-    /// What `run_setup` saw: its exit code, stdout, stderr and the calls the stand-ins logged.
+    /// What `run_setup` saw: its exit code, stdout, stderr, the calls the stand-ins logged and
+    /// the seconds that passed on the stand-in clock.
     #[cfg(unix)]
     struct SetupRun {
         code: i32,
         out: String,
         err: String,
         log: String,
+        took: u64,
     }
 
-    /// Runs the setup with `sh`, on stand-ins for `curl`, `rex` and `timeout` that log their
-    /// arguments. `rex` is on the PATH when `installed`; else the install script, which `curl`
-    /// fetches, adds it to `~/.local/bin`. `download` and `install` say whether those succeed,
-    /// and the server answers once `answers` says so.
+    /// How the stand-in Rex server answers `rex --autostart=false session ls`.
     #[cfg(unix)]
-    fn run_setup(installed: bool, download: bool, install: bool, answers: bool) -> SetupRun {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Server {
+        Answers,
+        /// Fails at once.
+        Refuses,
+        /// Never answers, and ignores the stop until it is killed.
+        Hangs,
+        /// Answers, but `rex version` never ends.
+        VersionHangs,
+    }
+
+    /// Runs the setup with `sh`, on stand-ins for `curl`, `rex`, `timeout`, `sleep` and `date`
+    /// that log their arguments. `rex` is on the PATH when `installed`; else the install script,
+    /// which `curl` fetches, adds it to `~/.local/bin`. `download` and `install` say whether
+    /// those succeed, and `server` how the server answers. Time is a stand-in clock: `sleep N`
+    /// adds N seconds, and a command that hangs adds its whole limit and kill-after under
+    /// `timeout`. Every other command takes no time.
+    #[cfg(unix)]
+    fn run_setup(installed: bool, download: bool, install: bool, server: Server) -> SetupRun {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
@@ -669,11 +786,24 @@ mod tests {
             std::fs::write(p, body).unwrap();
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
+        let clock = home.path().join("clock");
+        std::fs::write(&clock, "1000\n").unwrap();
+        // A stand-in that hangs exits 124 at once, and `timeout` charges the time it would take.
+        let session = match server {
+            Server::Answers | Server::VersionHangs => "exit 0",
+            Server::Refuses => "exit 1",
+            Server::Hangs => "exit 124",
+        };
+        let version = if server == Server::VersionHangs {
+            "exit 124"
+        } else {
+            "echo 'rex 1.0.0-preview.1'; echo 'commit: abc'"
+        };
         let rex = format!(
             "#!/bin/sh\necho \"rex $*\" >> '{log}'\n\
              case \"$1 $2\" in\n\
-               'version ') echo 'rex 1.0.0-preview.1'; echo 'commit: abc';;\n\
-               '--autostart=false session') [ {answers} = true ] || exit 1;;\n\
+               'version ') {version};;\n\
+               '--autostart=false session') {session};;\n\
              esac\nexit 0\n",
             log = log.display()
         );
@@ -704,13 +834,31 @@ mod tests {
                 src = script_file.display()
             ),
         );
-        // `timeout N cmd...` runs cmd at once; `sleep` returns at once so a server that never
-        // answers ends the wait loop quickly.
+        // `timeout [-k K] N cmd...` runs cmd. When cmd hangs (124), N + K seconds pass, as for a
+        // command that ignores the stop until it is killed.
         exe(
             &bin.path().join("timeout"),
-            "#!/bin/sh\nshift\nexec \"$@\"\n",
+            &format!(
+                "#!/bin/sh\necho \"timeout $*\" >> '{log}'\nk=0\n\
+                 if [ \"$1\" = -k ]; then k=$2; shift 2; fi\n\
+                 n=$1; shift\nrc=0\n\"$@\" || rc=$?\n\
+                 if [ \"$rc\" -eq 124 ]; then echo $(( $(cat '{c}') + n + k )) > '{c}'; fi\n\
+                 exit $rc\n",
+                log = log.display(),
+                c = clock.display()
+            ),
         );
-        exe(&bin.path().join("sleep"), "#!/bin/sh\nexit 0\n");
+        exe(
+            &bin.path().join("sleep"),
+            &format!(
+                "#!/bin/sh\necho $(( $(cat '{c}') + $1 )) > '{c}'\n",
+                c = clock.display()
+            ),
+        );
+        exe(
+            &bin.path().join("date"),
+            &format!("#!/bin/sh\ncat '{c}'\n", c = clock.display()),
+        );
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(SETUP_SCRIPT.replace(
@@ -724,18 +872,34 @@ mod tests {
             .env_remove("XDG_RUNTIME_DIR")
             .output()
             .unwrap();
+        let now: u64 = std::fs::read_to_string(&clock)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         SetupRun {
             code: out.status.code().unwrap_or(-1),
             out: String::from_utf8_lossy(&out.stdout).into(),
             err: String::from_utf8_lossy(&out.stderr).into(),
             log: std::fs::read_to_string(&log).unwrap_or_default(),
+            took: now - 1000,
         }
+    }
+
+    /// The limits, in seconds, that `timeout` got for the server's tries.
+    #[cfg(unix)]
+    fn try_limits(log: &str) -> Vec<u64> {
+        log.lines()
+            .filter_map(|l| l.strip_prefix("timeout -k 2 "))
+            .filter_map(|l| l.strip_suffix(" rex --autostart=false session ls"))
+            .map(|n| n.parse().unwrap())
+            .collect()
     }
 
     #[cfg(unix)]
     #[test]
     fn the_setup_installs_rex_only_when_missing_and_always_sets_up_the_server() {
-        let r = run_setup(false, true, true, true);
+        let r = run_setup(false, true, true, Server::Answers);
         assert_eq!(r.code, 0, "{} {}", r.err, r.log);
         assert!(r.log.contains("install.sh --user\n"), "{}", r.log);
         assert!(r.log.contains("rex server install\n"), "{}", r.log);
@@ -745,7 +909,7 @@ mod tests {
         assert!(at("rex server install") < at("rex --autostart=false session ls"));
 
         // A Rex already there stays: nothing is downloaded, and the server is set up again.
-        let r = run_setup(true, true, true, true);
+        let r = run_setup(true, true, true, Server::Answers);
         assert_eq!(r.code, 0, "{} {}", r.err, r.log);
         assert!(!r.log.contains("curl"), "{}", r.log);
         assert!(!r.log.contains("install.sh"), "{}", r.log);
@@ -755,7 +919,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_download_install_or_server_says_which() {
-        let r = run_setup(false, false, true, true);
+        let r = run_setup(false, false, true, Server::Answers);
         assert_ne!(r.code, 0);
         assert!(
             r.err
@@ -765,7 +929,7 @@ mod tests {
         );
         assert!(!r.log.contains("rex "), "{}", r.log);
 
-        let r = run_setup(false, true, false, true);
+        let r = run_setup(false, true, false, Server::Answers);
         assert_ne!(r.code, 0);
         assert!(r.err.contains("error: no glibc\n"), "{}", r.err);
         assert!(
@@ -774,7 +938,7 @@ mod tests {
             r.err
         );
 
-        let r = run_setup(true, true, true, false);
+        let r = run_setup(true, true, true, Server::Refuses);
         assert_ne!(r.code, 0);
         assert!(
             r.err.ends_with("The Rex server did not start.\n"),
@@ -782,6 +946,40 @@ mod tests {
             r.err
         );
         assert_eq!(r.out, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_server_gets_30_s_in_all_however_its_tries_end() {
+        // A server that hangs: each try stops at 5 s, or at the end of the 30 s, and is killed
+        // 2 s later. The wait ends a few seconds after the 30 s, not after 30 tries of 10 s.
+        let r = run_setup(true, true, true, Server::Hangs);
+        assert!((30..=33).contains(&r.took), "took {} s: {}", r.took, r.log);
+        assert_ne!(r.code, 0);
+        assert!(
+            r.err.ends_with("The Rex server did not start.\n"),
+            "{}",
+            r.err
+        );
+        let limits = try_limits(&r.log);
+        assert!(!limits.is_empty() && limits.iter().all(|&n| (1..=5).contains(&n)));
+        assert!(!r.log.contains("rex version"), "{}", r.log);
+
+        // A server that fails at once is tried every second until the 30 s are up.
+        let r = run_setup(true, true, true, Server::Refuses);
+        assert_ne!(r.code, 0);
+        assert_eq!(r.took, 30, "{}", r.log);
+        assert_eq!(try_limits(&r.log).len(), 30, "{}", r.log);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_that_never_ends_holds_the_setup_5_s() {
+        let r = run_setup(true, true, true, Server::VersionHangs);
+        assert_eq!(r.code, 0, "{} {}", r.err, r.log);
+        assert_eq!(r.out, "");
+        assert_eq!(r.took, 7, "5 s and 2 s to kill it: {}", r.log);
+        assert!(r.log.contains("timeout -k 2 5 rex version\n"), "{}", r.log);
     }
 
     // ---- the sandbox's session ----

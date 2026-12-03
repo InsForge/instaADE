@@ -489,9 +489,11 @@ impl Ade {
         }
     }
 
-    /// True when the desktop app runs on this computer's platform.
+    /// True when the desktop app runs on this computer: on its platform and, for Rex, on this
+    /// Mac's chip and macOS version.
     pub fn runs_here(self) -> bool {
         Platform::current().is_some_and(|p| self.platforms().contains(&p))
+            && (self != Ade::Rex || rex::this_mac_runs_rex())
     }
 
     /// Where to get the desktop app.
@@ -1191,7 +1193,10 @@ mod tests {
         assert_eq!(h.setup.map(|s| s("1.0.0")), Some(r.setup_script("1.0.0")));
         assert_eq!(r.ssh_token(), Some(Kind::Background));
         assert_eq!(r.platforms(), &[Platform::MacOs]);
-        assert_eq!(r.runs_here(), cfg!(target_os = "macos"));
+        assert_eq!(
+            r.runs_here(),
+            cfg!(target_os = "macos") && rex::this_mac_runs_rex()
+        );
         assert_eq!(r.missing(), "Rex is not installed. Install it first.");
     }
 
@@ -1282,19 +1287,20 @@ mod tests {
         assert_eq!(Ade::Paradev.platforms(), &[Platform::MacOs]);
         if cfg!(target_os = "macos") {
             assert!(Ade::T3.runs_here() && Ade::Cmux.runs_here() && Ade::Paradev.runs_here());
-            assert_eq!(
-                local(),
-                vec![
-                    Ade::T3,
-                    Ade::Cmux,
-                    Ade::Orca,
-                    Ade::Paradev,
-                    Ade::Paseo,
-                    Ade::Herdr,
-                    Ade::Amp,
-                    Ade::Rex
-                ]
-            );
+            let mut all = vec![
+                Ade::T3,
+                Ade::Cmux,
+                Ade::Orca,
+                Ade::Paradev,
+                Ade::Paseo,
+                Ade::Herdr,
+                Ade::Amp,
+            ];
+            // Rex only on Apple silicon with macOS 15 or later.
+            if rex::this_mac_runs_rex() {
+                all.push(Ade::Rex);
+            }
+            assert_eq!(local(), all);
         }
         if cfg!(windows) {
             assert!(Ade::T3.runs_here() && !Ade::Cmux.runs_here() && !Ade::Paradev.runs_here());
