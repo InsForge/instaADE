@@ -4651,7 +4651,8 @@ impl Core {
     ///   them (`StepKind::AllowControl`);
     /// - it does not list the host (`SessionShown::AddHost`): it shows its form to add one, and
     ///   the step shows, also after a Done, and says to paste the copied address there
-    ///   (`StepKind::AddHostShown`).
+    ///   (`StepKind::AddHostShown`). A step that held the popover, as one of an Install or a
+    ///   Reconnect does, still holds it.
     ///
     /// Anything else goes to the log only.
     fn show_session(
@@ -4718,13 +4719,17 @@ impl Core {
                         kind: Some(StepKind::AddHostShown),
                         ..step
                     };
-                    // Not for a sandbox deleted meanwhile.
-                    let listed = core.read_in(account, |i| {
-                        i.data.machines.iter().any(|m| m.id == id) && !i.data.deleted.contains(&id)
+                    // Not for a sandbox deleted meanwhile. A step that holds the popover, as
+                    // one of an Install or a Reconnect does, keeps the hold: Rex's form takes
+                    // the focus now. A plain Open's step gets none, as the Open holds it.
+                    let now = core.read_in(account, |i| {
+                        let listed = i.data.machines.iter().any(|m| m.id == id)
+                            && !i.data.deleted.contains(&id);
+                        (listed, i.data.steps_holding.contains(&key))
                     });
                     // Any saved Done goes, as the step shows again.
-                    if listed == Some(true)
-                        && core.show_next_step(account, step, false).is_ok()
+                    if let Some((true, held)) = now
+                        && core.show_next_step(account, step, held).is_ok()
                         && let Err(e) = core.save_step_done(account, &id, ade).await
                     {
                         core.log(e.message);
@@ -16182,6 +16187,31 @@ mod tests {
         assert!(!r.core.lock().data.steps_done.contains(&key));
         // It came with a plain Open, which holds the popover itself.
         assert!(!r.core.lock().data.steps_holding.contains(&key));
+    }
+
+    #[tokio::test]
+    async fn the_step_of_a_reconnect_keeps_its_hold_when_rex_shows_add_host() {
+        let (_server, base) = cmux_server(rex_mark()).await;
+        let (shower, asked) = rex_shower(SessionShown::AddHost, Duration::from_millis(200));
+        let r = rex_core(&base, shower);
+        let count = count_shows(&r.core);
+        r.core.refresh(false).await;
+        let key = ("m1".to_string(), Ade::Rex);
+        r.core.connect_sandbox("m1", Some(Ade::Rex)).await.unwrap();
+        assert!(r.core.lock().data.steps_holding.contains(&key));
+        sessions_settled(&r.core).await;
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(
+            r.core.state().next_steps,
+            [rex_step("m1", Some(StepKind::AddHostShown))]
+        );
+        // Rex's form has the focus now: the popover stays on top of it with the step.
+        assert!(r.core.lock().data.steps_holding.contains(&key));
+        assert!(r.core.holds_popover());
+        assert!(shows(&count) >= 1);
+        // Escape still ends the hold.
+        r.core.release_popover();
+        assert!(!r.core.holds_popover());
     }
 
     #[tokio::test]
