@@ -17,9 +17,17 @@ InstaADE does this in one click. It needs no change to instabox or to Amp.
 3. InstaADE makes the provider sandbox and installs the provider on it. A terminal then opens on the provider.
 4. In the terminal, open the link Amp shows, sign in, and check the code. The terminal adds instabox to Amp as your default orb provider. You copy no token.
 5. Wait for the orb image. The first build takes about 5 minutes. The page ticks each step as it finishes.
-6. In Amp, pick **instabox** as the orb provider of a thread.
+6. Start a thread on an orb. instabox is already your default orb provider.
+   - On ampcode.com: in the new thread box, click **Orb** and pick `instabox` under **Self-Hosted**.
+   - From the CLI: `amp -ox "your first message" --orb-provider instabox`. Add `--project <owner/repo>` to work in a repository.
+   - To pick a size, add orb types first: see [Orb sizes](#orb-sizes).
 
 The page checks the provider every 10 seconds until it is connected and its image is built. **Repair** runs the install again, for example after an error. **Check again** reads the status now.
+
+<p>
+  <img src="images/amp-orbs-setup.png" alt="The Amp orbs setup page: Paid plan ticked, then Provider sandbox, Sign in to Amp, Add instabox to Amp, Build the orb image and Connect to Amp" width="240">
+  <img src="images/amp-orbs-connected.png" alt="The Amp orbs page once connected: the provider running at 2 vCPU / 4 GB, 1 orb running and 1 paused, the orb image updated today, the key renewing itself, and Open Amp, Rebuild image and Remove Amp orbs" width="240">
+</p>
 
 ## What runs where
 
@@ -50,6 +58,10 @@ Each orb sandbox carries `instabox-role=amp-orb` and `amp-orb-id=<orb ID>` in it
 - Orbs have no ADE, power or delete in InstaADE. Amp manages them. **Look inside** opens a terminal on one.
 - The tray menu leaves out the provider and the orbs.
 
+<p>
+  <img src="images/amp-orbs-list.png" alt="The sandbox list in Amp mode: amp-orb-provider labeled Amp orbs provider, always on, with Status; and two orbs, one working on a thread and one paused by Amp, each with Open thread" width="240">
+</p>
+
 ## Orb sizes
 
 A thread can pick an orb type in Amp. The name of the type gives the size of its orb sandbox. To offer sizes:
@@ -71,6 +83,12 @@ A thread can pick an orb type in Amp. The name of the type gives the size of its
 - A type with another name does not start an orb. The thread's setup log lists the names above.
 - An orb starts at the size of its snapshot. When its type asks for another size, instabox restarts it at that size before Amp starts in it. The files stay. A new orb that cannot get its size is deleted.
 - Amp does not let you rename a type once you save it. Deleting a type stops every thread on it.
+
+An orb's details in InstaADE show the size it got:
+
+<p>
+  <img src="images/amp-orbs-orb.png" alt="An orb's details: Amp manages this sandbox, Open thread in Amp, status Paused, auto sleep Amp decides, size 8 vCPU / 16 GB, and a terminal to look inside" width="240">
+</p>
 
 ## Costs
 
