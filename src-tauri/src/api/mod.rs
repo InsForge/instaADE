@@ -419,6 +419,15 @@ impl Client {
         self.call(r).await
     }
 
+    /// The keys of org `org` that are not revoked, expired ones too. Needs a sign-in session
+    /// of someone who manages the org.
+    pub async fn org_api_keys(&self, org: &str) -> Result<Vec<OrgKeyInfo>> {
+        let list: OrgKeyList = self
+            .call(Req::new(Method::GET, &["v1", "orgs", org, "keys"]))
+            .await?;
+        Ok(list.keys)
+    }
+
     /// Revokes key `key_id` of org `org`. A key that is already gone counts as revoked.
     pub async fn revoke_org_api_key(&self, org: &str, key_id: &str) -> Result<()> {
         match self
@@ -837,6 +846,33 @@ mod tests {
             k.api_key.expires_at.as_deref(),
             Some("2027-12-03T00:00:00Z")
         );
+    }
+
+    #[tokio::test]
+    async fn lists_the_keys_of_the_org() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs/o1/keys"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": [
+                    {"id": "wkey_1", "name": "Amp orbs", "prefix": "abcd1234", "scopes": [],
+                        "createdAt": "2026-12-03T00:00:00Z", "lastUsedAt": null,
+                        "expiresAt": "2027-12-03T00:00:00Z", "orgId": "o1"},
+                    {"id": "wkey_2", "name": "ci", "prefix": "efgh5678", "scopes": [],
+                        "createdAt": "2026-12-03T00:00:00Z", "lastUsedAt": null, "expiresAt": null}
+                ]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (c, _) = client(&server);
+        let keys = c.org_api_keys("o1").await.unwrap();
+        let names: Vec<_> = keys
+            .iter()
+            .map(|k| (k.id.as_str(), k.name.as_str()))
+            .collect();
+        assert_eq!(names, vec![("wkey_1", "Amp orbs"), ("wkey_2", "ci")]);
+        assert_eq!(keys[1].expires_at, None);
     }
 
     #[tokio::test]

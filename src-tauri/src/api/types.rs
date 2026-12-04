@@ -266,7 +266,15 @@ pub struct CreatedOrgKey {
 pub struct OrgKeyInfo {
     pub id: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub expires_at: Option<String>,
+}
+
+/// Answer to `GET /v1/orgs/{id}/keys`: the org's keys that are not revoked.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OrgKeyList {
+    pub keys: Vec<OrgKeyInfo>,
 }
 
 /// Sign-in session tokens. Stored in the keychain as JSON.

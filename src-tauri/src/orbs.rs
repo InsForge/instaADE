@@ -315,13 +315,52 @@ pub fn orbs_of<'a>(machines: &'a [Machine], org: &'a str) -> impl Iterator<Item 
     })
 }
 
-fn key_error(e: api::Error) -> SandboxError {
+/// `doing`: "set up" or "remove". Both manage a workspace key, which only managers may.
+fn key_error(e: api::Error, doing: &str) -> SandboxError {
     if e.status == 403 {
-        return fail(
-            "Only an owner or admin of this workspace can set up Amp orbs: it needs a workspace API key.",
-        );
+        return fail(format!(
+            "Only an owner or admin of this workspace can {doing} Amp orbs: it manages a workspace API key."
+        ));
     }
     e.into()
+}
+
+/// The ids of the keys of Amp orbs in `org` that are not revoked. The API lists them by
+/// name, so no key is lost when the provider cannot say its own.
+async fn our_keys(client: &Client, org: &str, doing: &str) -> Result<Vec<String>, SandboxError> {
+    let keys = client
+        .org_api_keys(org)
+        .await
+        .map_err(|e| key_error(e, doing))?;
+    Ok(keys
+        .into_iter()
+        .filter(|k| k.name == KEY_NAME)
+        .map(|k| k.id)
+        .collect())
+}
+
+/// Revokes every key in `ids`, and fails when one stays.
+async fn revoke_all(client: &Client, org: &str, ids: &[String]) -> Result<(), SandboxError> {
+    let mut left = Vec::new();
+    for id in ids {
+        if let Err(e) = client.revoke_org_api_key(org, id).await {
+            left.push(format!("{id} ({})", e.message));
+        }
+    }
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(fail(format!("Cannot revoke key {}", left.join(", "))))
+    }
+}
+
+/// Runs `amp-orbs <cmd>` on the provider, when it has `amp-orbs`.
+fn program(cmd: &str, timeout_seconds: u32) -> ExecRequest {
+    ExecRequest {
+        cmd: format!("if [ -x /usr/local/bin/amp-orbs ]; then /usr/local/bin/amp-orbs {cmd}; fi"),
+        timeout_seconds: Some(timeout_seconds),
+        ..Default::default()
+    }
 }
 
 async fn create_provider(
@@ -369,7 +408,8 @@ pub struct SetUp {
 
 /// Sets Amp orbs up in `org`, or repairs them: mints a workspace key, creates the provider
 /// (or wakes the one there is) and installs `amp-orbs` on it with the key. A failed setup
-/// revokes the new key; a finished one revokes the key the provider had before.
+/// revokes the new key. A finished one revokes every other key of Amp orbs, and fails when one
+/// stays, so Repair tries again.
 pub async fn set_up(
     client: &Client,
     org: &str,
@@ -382,28 +422,24 @@ pub async fn set_up(
     let spec =
         provider_spec(allowed).ok_or_else(|| fail("This workspace allows no sandbox size"))?;
     let orb = orb_spec(allowed).unwrap_or_else(|| spec.clone());
-    // The key first: nothing is created for someone who may not make one.
+    // The keys first: nothing is created for someone who may not manage them.
+    let old_keys = our_keys(client, org, "set up").await?;
     let key = client
         .create_org_api_key(org, KEY_NAME, &KEY_SCOPES, KEY_DAYS)
         .await
-        .map_err(key_error)?;
+        .map_err(|e| key_error(e, "set up"))?;
     let installed = async {
-        let (id, old_key) = match existing {
+        let id = match existing {
             Some(m) => {
                 if m.state != "running" {
                     progress(OrbsStep::Creating);
                 }
                 ensure_running(client, &m.id).await?;
-                let old = status(client, &m.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.key_id);
-                (m.id, old)
+                m.id
             }
             None => {
                 progress(OrbsStep::Creating);
-                (create_provider(client, org, &spec).await?, None)
+                create_provider(client, org, &spec).await?
             }
         };
         progress(OrbsStep::Installing);
@@ -421,33 +457,36 @@ pub async fn set_up(
             no_history: true,
         };
         let r = exec(client, &id, &req).await?;
-        Ok::<_, SandboxError>((id, old_key, parse_status(&r.stdout)))
+        Ok::<_, SandboxError>((id, parse_status(&r.stdout)))
     }
     .await;
-    match installed {
+    let (provider_id, status) = match installed {
         Err(e) => {
             let _ = client.revoke_org_api_key(org, &key.api_key.id).await;
-            Err(e)
+            return Err(e);
         }
-        Ok((provider_id, old_key, status)) => {
-            if let Some(old) = old_key.filter(|k| *k != key.api_key.id) {
-                let _ = client.revoke_org_api_key(org, &old).await;
-            }
-            Ok(SetUp {
-                provider_id,
-                status,
-            })
-        }
-    }
+        Ok(done) => done,
+    };
+    let old_keys: Vec<String> = old_keys
+        .into_iter()
+        .filter(|k| *k != key.api_key.id)
+        .collect();
+    revoke_all(client, org, &old_keys)
+        .await
+        .map_err(|e| {
+            fail(format!(
+                "Amp orbs run with a new key, but an old one is still valid. Click Repair to try again. {e}"
+            ))
+        })?;
+    Ok(SetUp {
+        provider_id,
+        status,
+    })
 }
 
 /// The provider's status. None when it has no `amp-orbs` that answers.
 pub async fn status(client: &Client, id: &str) -> Result<Option<ProviderStatus>, SandboxError> {
-    let req = ExecRequest {
-        cmd: "if [ -x /usr/local/bin/amp-orbs ]; then /usr/local/bin/amp-orbs status; fi".into(),
-        timeout_seconds: Some(STATUS_TIMEOUT_SECS),
-        ..Default::default()
-    };
+    let req = program("status", STATUS_TIMEOUT_SECS);
     Ok(parse_status(&exec(client, id, &req).await?.stdout))
 }
 
@@ -461,39 +500,48 @@ pub async fn rebuild_image(client: &Client, id: &str) -> Result<(), SandboxError
     exec(client, id, &req).await.map(|_| ())
 }
 
-/// Removes Amp orbs from `org`: deletes the orb snapshots, revokes the key and deletes the
-/// provider. Refuses while orb sandboxes are left: Amp still has their threads.
-pub async fn remove(
-    client: &Client,
-    org: &str,
-    provider: &Machine,
-    orbs_left: usize,
-) -> Result<(), SandboxError> {
-    if orbs_left > 0 {
-        let what = if orbs_left == 1 {
-            "1 orb sandbox is"
-        } else {
-            "orb sandboxes are"
-        };
-        return Err(fail(format!(
-            "{what} left. Delete their threads in Amp first, so Amp deletes their sandboxes too."
-        )));
-    }
-    ensure_running(client, &provider.id).await?;
-    let key_id = status(client, &provider.id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.key_id);
-    let purge = ExecRequest {
-        cmd: "if [ -x /usr/local/bin/amp-orbs ]; then /usr/local/bin/amp-orbs purge; fi".into(),
-        timeout_seconds: Some(PURGE_TIMEOUT_SECS),
-        ..Default::default()
+fn orbs_left(n: usize) -> SandboxError {
+    let what = if n == 1 {
+        "1 orb sandbox is"
+    } else {
+        "orb sandboxes are"
     };
-    exec(client, &provider.id, &purge).await?;
-    if let Some(k) = key_id {
-        client.revoke_org_api_key(org, &k).await?;
+    fail(format!(
+        "{what} left. Delete their threads in Amp first, so Amp deletes their sandboxes too."
+    ))
+}
+
+/// Removes Amp orbs from `org`. Each step must succeed before the next one starts:
+/// 1. Stops dispatch, so Amp can start no orb, then reads the sandboxes from the API. With an
+///    orb left it starts dispatch again and refuses: Amp still has its thread.
+/// 2. Deletes the orb snapshots and the import builder.
+/// 3. Revokes every key of Amp orbs.
+/// 4. Deletes the provider.
+///
+/// The provider alone knows what to clean up, so it stays until the rest is gone, and a second
+/// removal can try again.
+pub async fn remove(client: &Client, org: &str, provider: &Machine) -> Result<(), SandboxError> {
+    let n = orbs_of(&client.machines().await?, org).count();
+    if n > 0 {
+        return Err(orbs_left(n));
     }
+    let keys = our_keys(client, org, "remove").await?;
+    ensure_running(client, &provider.id).await?;
+    exec(client, &provider.id, &program("stop", STATUS_TIMEOUT_SECS)).await?;
+    // An orb that Amp started before the stop is listed by now.
+    let n = match client.machines().await {
+        Ok(machines) => orbs_of(&machines, org).count(),
+        Err(e) => {
+            let _ = exec(client, &provider.id, &program("start", STATUS_TIMEOUT_SECS)).await;
+            return Err(e.into());
+        }
+    };
+    if n > 0 {
+        let _ = exec(client, &provider.id, &program("start", STATUS_TIMEOUT_SECS)).await;
+        return Err(orbs_left(n));
+    }
+    exec(client, &provider.id, &program("purge", PURGE_TIMEOUT_SECS)).await?;
+    revoke_all(client, org, &keys).await?;
     crate::sandbox::lifecycle::delete(client, &provider.id).await
 }
 
@@ -595,6 +643,21 @@ mod tests {
             .await;
     }
 
+    /// GET of the org's keys: (id, name) pairs.
+    async fn keys(server: &MockServer, keys: &[(&str, &str)]) {
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(id, name)| serde_json::json!({"id": id, "name": name, "expiresAt": null}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs/o1/keys"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": keys})),
+            )
+            .mount(server)
+            .await;
+    }
+
     async fn revoke(server: &MockServer, id: &str, expect: u64) {
         Mock::given(method("DELETE"))
             .and(path(format!("/v1/orgs/o1/keys/{id}")))
@@ -608,6 +671,7 @@ mod tests {
     async fn set_up_creates_the_provider_always_on() {
         let server = MockServer::start().await;
         list(&server, vec![]).await;
+        keys(&server, &[]).await;
         key(&server, 1).await;
         Mock::given(method("POST"))
             .and(path("/v1/machines"))
@@ -661,17 +725,27 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
+        // The old keys come from the API, not from the provider, which may not answer.
+        keys(
+            &server,
+            &[
+                ("wkey_old", KEY_NAME),
+                ("wkey_older", KEY_NAME),
+                ("wkey_ci", "ci"),
+            ],
+        )
+        .await;
         Mock::given(method("POST"))
             .and(path("/v1/machines/p1/exec"))
             .and(body_string_contains("amp-orbs status; fi"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "stdout": STATUS_LINE.replace("wkey_1", "wkey_old"), "stderr": "", "exitCode": 0
-            })))
-            .expect(1)
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
             .mount(&server)
             .await;
         install(&server, 0, "").await;
         revoke(&server, "wkey_old", 1).await;
+        revoke(&server, "wkey_older", 1).await;
+        revoke(&server, "wkey_ci", 0).await;
         revoke(&server, "wkey_1", 0).await;
         let done = set_up(
             &client(&server),
@@ -709,6 +783,7 @@ mod tests {
     async fn a_failed_install_revokes_the_key() {
         let server = MockServer::start().await;
         list(&server, vec![]).await;
+        keys(&server, &[("wkey_old", KEY_NAME)]).await;
         key(&server, 1).await;
         Mock::given(method("POST"))
             .and(path("/v1/machines"))
@@ -720,6 +795,8 @@ mod tests {
             .await;
         install(&server, 1, "npm ERR! boom").await;
         revoke(&server, "wkey_1", 1).await;
+        // The old key still serves the provider.
+        revoke(&server, "wkey_old", 0).await;
         let e = set_up(&client(&server), "o1", "", &pro(), |_| {})
             .await
             .unwrap_err();
@@ -731,12 +808,13 @@ mod tests {
     async fn a_member_who_may_not_make_keys_gets_told_why() {
         let server = MockServer::start().await;
         list(&server, vec![]).await;
-        Mock::given(method("POST"))
+        Mock::given(method("GET"))
             .and(path("/v1/orgs/o1/keys"))
             .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!(
                 {"error": {"code": "permission_denied", "message": "no", "retryable": false}})))
             .mount(&server)
             .await;
+        key(&server, 0).await;
         Mock::given(method("POST"))
             .and(path("/v1/machines"))
             .respond_with(ResponseTemplate::new(500))
@@ -753,6 +831,7 @@ mod tests {
     async fn key_never_appears_in_exec_text() {
         let server = MockServer::start().await;
         list(&server, vec![]).await;
+        keys(&server, &[]).await;
         key(&server, 1).await;
         Mock::given(method("POST"))
             .and(path("/v1/machines"))
@@ -779,56 +858,233 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_refuses_while_orbs_exist() {
+    async fn an_old_key_that_stays_fails_the_repair() {
         let server = MockServer::start().await;
-        let provider: Machine = serde_json::from_value(provider_json("running")).unwrap();
-        let e = remove(&client(&server), "o1", &provider, 2)
-            .await
-            .unwrap_err();
-        assert!(
-            e.to_string().contains("Delete their threads in Amp first"),
-            "{e}"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn remove_purges_revokes_and_deletes() {
-        let server = MockServer::start().await;
+        list(&server, vec![provider_json("running")]).await;
         Mock::given(method("GET"))
             .and(path("/v1/machines/p1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(provider_json("running")))
             .mount(&server)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/v1/machines/p1/exec"))
-            .and(body_string_contains("amp-orbs status; fi"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "stdout": STATUS_LINE, "stderr": "", "exitCode": 0
-            })))
+        keys(&server, &[("wkey_old", KEY_NAME)]).await;
+        key(&server, 1).await;
+        install(&server, 0, "").await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/orgs/o1/keys/wkey_old"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!(
+                {"error": {"code": "internal", "message": "boom", "retryable": false}})))
             .mount(&server)
             .await;
+        let e = set_up(&client(&server), "o1", "", &pro(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("Click Repair"), "{e}");
+        assert!(e.to_string().contains("wkey_old"), "{e}");
+    }
+
+    fn orb_json(id: &str) -> serde_json::Value {
+        machine(
+            id,
+            &format!("amp-t-{id}"),
+            "running",
+            serde_json::json!({ROLE_KEY: ROLE_ORB, "amp-orb-id": format!("amp-T-{id}")}),
+        )
+    }
+
+    /// The provider answers each `amp-orbs <cmd>` with `exit`, `expect` times.
+    async fn program_call(server: &MockServer, cmd: &str, exit: i32, expect: u64) {
         Mock::given(method("POST"))
             .and(path("/v1/machines/p1/exec"))
-            .and(body_string_contains("amp-orbs purge; fi"))
+            .and(body_string_contains(format!("amp-orbs {cmd}; fi")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "stdout": "", "stderr": "", "exitCode": 0
+                "stdout": "", "stderr": if exit == 0 { "" } else { "amp-orbs: 1 of the orb snapshots and builder are left." },
+                "exitCode": exit
             })))
-            .expect(1)
-            .mount(&server)
+            .expect(expect)
+            .mount(server)
             .await;
-        revoke(&server, "wkey_1", 1).await;
+    }
+
+    async fn provider_get(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/p1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(provider_json("running")))
+            .mount(server)
+            .await;
+    }
+
+    async fn provider_delete(server: &MockServer, expect: u64) {
         Mock::given(method("DELETE"))
             .and(path("/v1/machines/p1"))
             .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
                 "id": "op2", "machineId": "p1", "type": "delete", "state": "succeeded",
                 "machine": provider_json("deleted")
             })))
-            .expect(1)
+            .expect(expect)
+            .mount(server)
+            .await;
+    }
+
+    fn the_provider() -> Machine {
+        serde_json::from_value(provider_json("running")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_while_orbs_exist() {
+        let server = MockServer::start().await;
+        list(
+            &server,
+            vec![provider_json("running"), orb_json("a"), orb_json("b")],
+        )
+        .await;
+        program_call(&server, "stop", 0, 0).await;
+        provider_delete(&server, 0).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("Delete their threads in Amp first"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_orb_that_amp_starts_during_removal_stops_it() {
+        let server = MockServer::start().await;
+        // No orb at first; Amp starts one before dispatch stops.
+        Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"machines": [provider_json("running")]})),
+            )
+            .up_to_n_times(1)
             .mount(&server)
             .await;
-        let provider: Machine = serde_json::from_value(provider_json("running")).unwrap();
-        remove(&client(&server), "o1", &provider, 0).await.unwrap();
+        list(&server, vec![provider_json("running"), orb_json("a")]).await;
+        keys(&server, &[("wkey_1", KEY_NAME)]).await;
+        provider_get(&server).await;
+        program_call(&server, "stop", 0, 1).await;
+        program_call(&server, "start", 0, 1).await;
+        program_call(&server, "purge", 0, 0).await;
+        revoke(&server, "wkey_1", 0).await;
+        provider_delete(&server, 0).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("1 orb sandbox is left"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn remove_stops_purges_revokes_and_deletes() {
+        let server = MockServer::start().await;
+        list(&server, vec![provider_json("running")]).await;
+        keys(
+            &server,
+            &[
+                ("wkey_1", KEY_NAME),
+                ("wkey_0", KEY_NAME),
+                ("wkey_ci", "ci"),
+            ],
+        )
+        .await;
+        provider_get(&server).await;
+        program_call(&server, "stop", 0, 1).await;
+        program_call(&server, "start", 0, 0).await;
+        program_call(&server, "purge", 0, 1).await;
+        // Both keys go, also one the provider no longer knows.
+        revoke(&server, "wkey_1", 1).await;
+        revoke(&server, "wkey_0", 1).await;
+        revoke(&server, "wkey_ci", 0).await;
+        provider_delete(&server, 1).await;
+        remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap();
+        let order: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .map(|r| {
+                let body = String::from_utf8_lossy(&r.body);
+                let what = ["stop", "purge"]
+                    .into_iter()
+                    .find(|c| body.contains(&format!("amp-orbs {c}; fi")))
+                    .unwrap_or("");
+                format!("{} {} {what}", r.method, r.url.path())
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            order[..3],
+            [
+                "POST /v1/machines/p1/exec stop",
+                "POST /v1/machines/p1/exec purge",
+                "DELETE /v1/orgs/o1/keys/wkey_1",
+            ]
+        );
+        assert_eq!(order.last().unwrap(), "DELETE /v1/machines/p1");
+    }
+
+    #[tokio::test]
+    async fn a_failed_purge_keeps_the_keys_and_the_provider() {
+        let server = MockServer::start().await;
+        list(&server, vec![provider_json("running")]).await;
+        keys(&server, &[("wkey_1", KEY_NAME)]).await;
+        provider_get(&server).await;
+        program_call(&server, "stop", 0, 1).await;
+        program_call(&server, "purge", 1, 1).await;
+        revoke(&server, "wkey_1", 0).await;
+        provider_delete(&server, 0).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("are left"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_key_that_stays_keeps_the_provider() {
+        let server = MockServer::start().await;
+        list(&server, vec![provider_json("running")]).await;
+        keys(&server, &[("wkey_1", KEY_NAME)]).await;
+        provider_get(&server).await;
+        program_call(&server, "stop", 0, 1).await;
+        program_call(&server, "purge", 0, 1).await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/orgs/o1/keys/wkey_1"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!(
+                {"error": {"code": "internal", "message": "boom", "retryable": false}})))
+            .mount(&server)
+            .await;
+        provider_delete(&server, 0).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("Cannot revoke key wkey_1"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_member_who_may_not_manage_keys_cannot_remove() {
+        let server = MockServer::start().await;
+        list(&server, vec![provider_json("running")]).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs/o1/keys"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!(
+                {"error": {"code": "permission_denied", "message": "no", "retryable": false}})))
+            .mount(&server)
+            .await;
+        program_call(&server, "stop", 0, 0).await;
+        provider_delete(&server, 0).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("owner or admin of this workspace can remove"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -966,7 +1222,7 @@ case "$1" in
     cat "$FAKE/boxes/$name.json" ;;
   resume|start) set_state "$2" running ;;
   suspend) set_state "$2" suspended ;;
-  rm) f=$(box_by_id "$3") || exit 4; rm -f "$f" ;;
+  rm) f="$FAKE/boxes/$3.json"; [ -f "$f" ] || f=$(box_by_id "$3") || exit 4; rm -f "$f" ;;
   exec) exit "${FAKE_EXEC_EXIT:-0}" ;;
   snapshot)
     case "$2" in
@@ -975,7 +1231,9 @@ case "$1" in
         f=$(box_by_id "$3") || exit 4
         if [ "$(jq -r .state "$f")" != running ]; then echo "conflict (409): the sandbox is paused" >&2; exit 1; fi
         snaps --arg n "$5" '. + [{id: ("sn-" + $n), name: $n, status: "ready", createdAt: "2026-12-04T00:00:00Z", sizeLocked: true}]' ;;
-      rm) snaps --arg i "$4" 'map(select(.id != $i))' ;;
+      rm)
+        if [ "$4" = "${FAKE_SNAP_RM_FAIL:-}" ]; then echo "snapshot $4 is busy" >&2; exit 1; fi
+        snaps --arg i "$4" 'map(select(.id != $i))' ;;
     esac ;;
 esac
 "#;
@@ -987,7 +1245,15 @@ case "$1 $2" in
 esac
 "#;
 
-    const FAKE_SYSTEMCTL: &str = "#!/bin/bash\necho inactive\nexit 3\n";
+    const FAKE_SYSTEMCTL: &str = r#"#!/bin/bash
+case "$1" in
+  is-active) echo inactive; exit 3 ;;
+esac
+printf 'systemctl %s\n' "$*" >> "$FAKE/log"
+exit "${FAKE_SYSTEMCTL_EXIT:-0}"
+"#;
+
+    const FAKE_SUDO: &str = "#!/bin/bash\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n";
 
     struct Fake {
         dir: tempfile::TempDir,
@@ -1004,6 +1270,7 @@ esac
                 ("instabox", FAKE_INSTABOX),
                 ("amp", FAKE_AMP),
                 ("systemctl", FAKE_SYSTEMCTL),
+                ("sudo", FAKE_SUDO),
                 ("amp-orbs", PROGRAM),
             ] {
                 let p = bin.join(name);
@@ -1368,5 +1635,100 @@ esac
         let s = super::parse_status(&String::from_utf8_lossy(&out.stdout)).unwrap();
         assert!(s.token_saved);
         assert_eq!(s.key_id.as_deref(), Some("wkey_1"));
+    }
+
+    fn purge_fake() -> Fake {
+        let fake = Fake::new(serde_json::json!([
+            snap(
+                "amp-orb-base-1800000000",
+                "ready",
+                "2026-12-01T00:00:00Z",
+                false
+            ),
+            snap(
+                "amp-orb-snap-repo-1800000001",
+                "ready",
+                "2026-12-01T00:00:00Z",
+                true
+            ),
+            snap(
+                "amp-orb-snap-repo-1800000002",
+                "ready",
+                "2026-12-02T00:00:00Z",
+                true
+            ),
+            snap("my-own", "ready", "2026-12-01T00:00:00Z", false),
+        ]));
+        fake.put_box(
+            "amp-orb-builder",
+            "running",
+            serde_json::json!({"instabox-import": "1"}),
+        );
+        fake
+    }
+
+    #[test]
+    fn purge_stops_dispatch_then_deletes_the_builder_and_every_orb_snapshot() {
+        if !has_jq() {
+            return;
+        }
+        let fake = purge_fake();
+        let out = fake.run(&["purge"], &[]);
+        ok(&out);
+        assert_eq!(fake.snapshots(), vec!["my-own"]);
+        assert_eq!(fake.state("amp-orb-builder"), None);
+        let log = fake.log();
+        assert_eq!(
+            log[0],
+            "systemctl disable --now amp-orb-provider amp-orb-image.timer"
+        );
+        assert_eq!(log[1], "systemctl stop amp-orb-image");
+    }
+
+    #[test]
+    fn purge_fails_when_a_snapshot_stays() {
+        if !has_jq() {
+            return;
+        }
+        let fake = purge_fake();
+        let out = fake.run(
+            &["purge"],
+            &[("FAKE_SNAP_RM_FAIL", "sn-amp-orb-base-1800000000")],
+        );
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("snapshot sn-amp-orb-base-1800000000 is busy"),
+            "{err}"
+        );
+        assert!(
+            err.contains("1 of the orb snapshots and builder are left"),
+            "{err}"
+        );
+        // It deletes the rest.
+        assert_eq!(fake.snapshots(), vec!["amp-orb-base-1800000000", "my-own"]);
+    }
+
+    #[test]
+    fn purge_deletes_nothing_when_dispatch_does_not_stop() {
+        if !has_jq() {
+            return;
+        }
+        let fake = purge_fake();
+        let out = fake.run(&["purge"], &[("FAKE_SYSTEMCTL_EXIT", "1")]);
+        assert!(!out.status.success());
+        assert_eq!(fake.snapshots().len(), 4);
+        assert_eq!(fake.state("amp-orb-builder").as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn start_turns_dispatch_back_on() {
+        let fake = Fake::new(serde_json::json!([]));
+        ok(&fake.run(&["stop"], &[]));
+        ok(&fake.run(&["start"], &[]));
+        assert_eq!(
+            fake.log().last().unwrap(),
+            "systemctl enable --now amp-orb-provider amp-orb-image.timer"
+        );
     }
 }

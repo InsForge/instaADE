@@ -5444,13 +5444,7 @@ impl Core {
 
     /// Removes Amp orbs from the selected workspace (`orbs::remove`).
     pub async fn orbs_remove(self: &Arc<Self>) -> Res<()> {
-        let (client, account, (org, orbs)) = self.signed_in_with(|i| {
-            let org = i.state.org_id.clone();
-            let orbs = org
-                .as_deref()
-                .map_or(0, |o| crate::orbs::orbs_of(&i.data.machines, o).count());
-            (org, orbs)
-        })?;
+        let (client, account, org) = self.signed_in_with(|i| i.state.org_id.clone())?;
         let Some(org) = org else {
             return self.settle(Err(ErrorView::other("Pick a workspace first")));
         };
@@ -5469,7 +5463,7 @@ impl Core {
                 "Amp orbs are busy. Try again in a moment.",
             ));
         }
-        let r = crate::orbs::remove(&client, &org, &provider, orbs)
+        let r = crate::orbs::remove(&client, &org, &provider)
             .await
             .map_err(ErrorView::from);
         self.update_in(account, |i| {
@@ -12506,6 +12500,11 @@ mod tests {
                 "org": {"id": "org-me", "tier": tier, "kind": "personal"}
             })))
             .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs/org-me/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": []})))
             .mount(&server)
             .await;
         Mock::given(method("POST"))

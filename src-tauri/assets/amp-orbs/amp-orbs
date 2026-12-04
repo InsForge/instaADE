@@ -6,7 +6,8 @@
 #   amp-orbs connect         signs in to Amp and adds this sandbox as an orb provider
 #   amp-orbs status          prints one JSON line for InstaADE
 #   amp-orbs image build     imports Amp's orb image as the base snapshot of new orbs
-#   amp-orbs purge           deletes the orb snapshots before the provider goes away
+#   amp-orbs stop|start      stops or starts dispatch and the image builds
+#   amp-orbs purge           stops them and deletes the orb snapshots before the provider goes away
 #
 # Every instabox call reads /dev/null: exec refuses piped input, and Amp's pipes are not ours.
 # Bash 3.2 compatible (the tests run on macOS).
@@ -344,22 +345,37 @@ image_build() {
     done
 }
 
+# Stops dispatch, so Amp can start no orb, and the image builds. `start` undoes it.
+stop() {
+  sudo -n systemctl disable --now amp-orb-provider amp-orb-image.timer >/dev/null || die "Cannot stop the provider"
+  sudo -n systemctl stop amp-orb-image >/dev/null || die "Cannot stop the image build"
+}
+
+start() {
+  sudo -n systemctl enable --now amp-orb-provider amp-orb-image.timer >/dev/null || die "Cannot start the provider"
+}
+
+# Deletes the import builder and every orb snapshot. Fails when one of them stays, so the
+# provider, which alone knows them, stays too and a second removal can try again.
 purge() {
-  sudo -n systemctl disable --now amp-orb-provider amp-orb-image.timer >/dev/null 2>&1
-  sudo -n systemctl stop amp-orb-image >/dev/null 2>&1
-  local out
-  if out=$(ib get "$BUILDER" --json); then
-    if [ -n "$(printf '%s' "$out" | jq -r '.metadata["instabox-import"] // ""')" ]; then
-      ib rm --yes "$BUILDER" >/dev/null || log "Cannot delete the builder: $(ib_why)"
-    fi
-  fi
+  stop
+  local out ids id failed=0
+  out=$(ib get "$BUILDER" --json)
+  case $? in
+    0)
+      if [ -n "$(printf '%s' "$out" | jq -r '.metadata["instabox-import"] // ""')" ]; then
+        ib rm --yes "$BUILDER" >/dev/null || { [ $? = 4 ] || { log "Cannot delete the builder: $(ib_why)"; failed=$((failed + 1)); }; }
+      fi ;;
+    4) ;;
+    *) log "Cannot look up the builder: $(ib_why)"; failed=$((failed + 1)) ;;
+  esac
   SNAPSHOTS=$(ib snapshot ls --json) || die "Cannot list snapshots: $(ib_why)"
-  printf '%s' "$SNAPSHOTS" | jq -r --arg b "$BASE_PREFIX" --arg s "$SNAP_PREFIX" '
-    .[] | select((.name | startswith($b)) or (.name | startswith($s))) | .id' |
-    while read -r id; do
-      [ -n "$id" ] || continue
-      ib snapshot rm --yes "$id" >/dev/null || log "Cannot delete snapshot $id: $(ib_why)"
-    done
+  ids=$(printf '%s' "$SNAPSHOTS" | jq -r --arg b "$BASE_PREFIX" --arg s "$SNAP_PREFIX" '
+    .[] | select((.name | startswith($b)) or (.name | startswith($s))) | .id') || die "Cannot read the snapshot list"
+  for id in $ids; do
+    ib snapshot rm --yes "$id" >/dev/null || { [ $? = 4 ] || { log "Cannot delete snapshot $id: $(ib_why)"; failed=$((failed + 1)); }; }
+  done
+  [ "$failed" = 0 ] || die "$failed of the orb snapshots and builder are left. Remove Amp orbs again to try again."
 }
 
 unit_state() { systemctl is-active "$1" 2>/dev/null | head -n 1; }
@@ -394,5 +410,7 @@ case "$1 $2" in
   "status ") status ;;
   "image build") image_build ;;
   "purge ") purge ;;
-  *) echo "usage: amp-orbs serve|connect|status|image build|purge (or ORB_OPERATION=... amp-orbs)" >&2; exit 2 ;;
+  "stop ") stop ;;
+  "start ") start ;;
+  *) echo "usage: amp-orbs serve|connect|status|image build|stop|start|purge (or ORB_OPERATION=... amp-orbs)" >&2; exit 2 ;;
 esac

@@ -8,7 +8,7 @@ InstaADE does this in one click. It needs no change to instabox or to Amp.
 
 - A paid instabox plan. The provider sandbox runs all the time, and the Free plan pauses every sandbox after 30 minutes. See [pricing](https://instabox.sh/pricing).
 - An Amp account.
-- To be an owner or admin of the workspace. Setup makes an instabox key for the provider, and only owners and admins can make keys.
+- To be an owner or admin of the workspace. Setup and removal manage an instabox key of the workspace, and only owners and admins can do that.
 
 ## Set it up
 
@@ -59,7 +59,9 @@ Prices are from [instabox pricing](https://instabox.sh/pricing): $0.004 per vCPU
 
 ## The instabox key
 
-The key renews itself in its last 30 days. InstaADE reads the provider's status when it lists the provider, twice a day while it runs, and on the Amp orbs page. A read in the last 30 days makes a new key, installs it, and revokes the old one. **Repair** also makes a new key and revokes the old one.
+The key renews itself in its last 30 days. InstaADE reads the provider's status when it lists the provider, twice a day while it runs, and on the Amp orbs page. A read in the last 30 days makes a new key, installs it, and revokes the old one. **Repair** also makes a new key.
+
+InstaADE finds the old keys by their name, `Amp orbs`, in the workspace's key list, not on the provider. So it revokes them also when the provider cannot answer. A new key replaces them only once it is installed. When an old key stays valid, InstaADE says so, and **Repair** tries again.
 
 If InstaADE does not run in those 30 days, the key expires and Amp cannot start orbs. Open the Amp orbs page and click **Repair**.
 
@@ -68,7 +70,14 @@ If InstaADE does not run in those 30 days, the key expires and Amp cannot start 
 1. Delete the threads of the orbs in Amp first. Amp then deletes their sandboxes.
 2. On the Amp orbs page, click **Remove Amp orbs**, then **Confirm remove**.
 
-InstaADE refuses while orb sandboxes are left. Removal stops the services, deletes the import builder and every `amp-orb-base-` and `amp-orb-snap-` snapshot, revokes the key, and deletes the provider sandbox. instabox stays in Amp as a provider until you remove it there.
+InstaADE refuses while orb sandboxes are left. Then it does these steps in order:
+
+1. It stops the provider's service, so Amp can start no new orb. Then it reads the sandboxes from the API again. If Amp started an orb meanwhile, InstaADE starts the service again and refuses.
+2. It deletes the import builder and every `amp-orb-base-` and `amp-orb-snap-` snapshot.
+3. It revokes every `Amp orbs` key of the workspace.
+4. It deletes the provider sandbox.
+
+Each step must succeed before the next one starts. If one fails, the provider stays, because only it knows what to clean up. Click **Remove Amp orbs** again to try again. instabox stays in Amp as a provider until you remove it there.
 
 ## Limits
 
@@ -79,7 +88,7 @@ InstaADE refuses while orb sandboxes are left. Removal stops the services, delet
 
 ## Troubleshooting
 
-- **"Only an owner or admin of this workspace can set up Amp orbs"**: ask an owner or admin to set it up.
+- **"Only an owner or admin of this workspace can set up Amp orbs"** (or **remove**): ask an owner or admin to do it.
 - **The image failed**: click **Build again** on the setup step, or **Rebuild image** once connected. The log is `journalctl -u amp-orb-image` on the provider.
 - **Amp does not start orbs**: open the Amp orbs page. If a step is not ticked, click **Repair**. The provider's log is `journalctl -u amp-orb-provider`.
 - **"A sandbox named amp-orb-provider is already in this workspace"**: InstaADE did not make that sandbox, so setup does not take it over. Rename or delete it, then set up again.
