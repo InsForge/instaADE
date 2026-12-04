@@ -1438,18 +1438,28 @@ snaps() { jq -c "$@" "$FAKE/snapshots.json" > "$FAKE/snapshots.new" && mv "$FAKE
 case "$1" in
   get) f="$FAKE/boxes/$2.json"; [ -f "$f" ] || { echo "sandbox not found" >&2; exit 4; }; cat "$f" ;;
   create)
-    shift; name=; snap=; meta='{}'
+    # A new box gets --vcpus/--mem-mib, else its snapshot's size, else 4 vCPU / 8 GB.
+    shift; name=; snap=; meta='{}'; vcpus=; mem=
     while [ $# -gt 0 ]; do
       case "$1" in
         --name) name=$2; shift ;;
         --snapshot) snap=$2; shift ;;
+        --vcpus) vcpus=$2; shift ;;
+        --mem-mib) mem=$2; shift ;;
         --meta) meta=$(jq -c --arg k "${2%%=*}" --arg v "${2#*=}" '.[$k] = $v' <<<"$meta"); shift ;;
       esac
       shift
     done
-    jq -cn --arg n "$name" --arg s "$snap" --argjson m "$meta" \
-      '{id: ("id-" + $n), name: $n, state: "running", metadata: $m, snapshot: $s}' > "$FAKE/boxes/$name.json"
+    spec=$(jq -c --arg s "$snap" '(.[] | select(.id == $s) | .defaultSpec) // {vcpus: 4, memMiB: 8192}' "$FAKE/snapshots.json" | head -n 1)
+    [ -n "$spec" ] || spec='{"vcpus":4,"memMiB":8192}'
+    if [ -n "$vcpus" ]; then spec=$(jq -cn --argjson v "$vcpus" --argjson m "$mem" '{vcpus: $v, memMiB: $m}'); fi
+    jq -cn --arg n "$name" --arg s "$snap" --argjson m "$meta" --argjson z "$spec" \
+      '{id: ("id-" + $n), name: $n, state: "running", metadata: $m, snapshot: $s} + $z' > "$FAKE/boxes/$name.json"
     cat "$FAKE/boxes/$name.json" ;;
+  resize)
+    f=$(box_by_id "$2") || exit 4
+    [ "${FAKE_RESIZE_EXIT:-0}" = 0 ] || { echo "bad request (400): spec_not_allowed: this size is not one of your plan's" >&2; exit 1; }
+    jq -c --argjson v "$4" --argjson m "$6" '.vcpus = $v | .memMiB = $m | .state = "running"' "$f" > "$f.new" && mv "$f.new" "$f" ;;
   resume|start) set_state "$2" running ;;
   suspend) set_state "$2" suspended ;;
   rm) f="$FAKE/boxes/$3.json"; [ -f "$f" ] || f=$(box_by_id "$3") || exit 4; rm -f "$f" ;;
@@ -1466,7 +1476,8 @@ case "$1" in
         fi
         n=$(( $(cat "$FAKE/seq" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/seq"
         snaps --arg n "$5" --arg i "sn-saved-$n" --arg b "$3" --arg t "$(printf '2026-12-04T00:00:%02dZ' "$n")" \
-          '. + [{id: $i, name: $n, status: "ready", createdAt: $t, sizeLocked: true, source: $b}]'
+          --argjson z "$(jq -c '{vcpus: (.vcpus // 4), memMiB: (.memMiB // 8192)}' "$f")" \
+          '. + [{id: $i, name: $n, status: "ready", createdAt: $t, sizeLocked: true, source: $b, defaultSpec: $z}]'
         jq -c --arg i "sn-saved-$n" '.[] | select(.id == $i)' "$FAKE/snapshots.json" ;;
       rm) snaps --arg i "$4" 'map(select(.id != $i))' ;;
     esac ;;
@@ -1545,7 +1556,8 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
         }
 
         fn put_box(&self, name: &str, state: &str, metadata: serde_json::Value) {
-            let b = serde_json::json!({"id": format!("id-{name}"), "name": name, "state": state, "metadata": metadata});
+            let b = serde_json::json!({"id": format!("id-{name}"), "name": name, "state": state,
+                "metadata": metadata, "vcpus": 4, "memMiB": 8192});
             std::fs::write(self.box_file(name), b.to_string()).unwrap();
         }
 
@@ -1714,6 +1726,10 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
             !create.contains("--vcpus"),
             "a size-locked snapshot keeps its size: {create}"
         );
+        assert!(
+            !log.iter().any(|l| l.starts_with("resize ")),
+            "without an orb type, nothing resizes: {log:?}"
+        );
     }
 
     #[test]
@@ -1732,6 +1748,173 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
         );
         assert!(!log.iter().any(|l| l.starts_with("create ")), "{log:?}");
         assert_eq!(fake.state(NAME).as_deref(), Some("running"));
+    }
+
+    fn locked_base() -> serde_json::Value {
+        serde_json::json!([snap(
+            "amp-orb-base-1800000000",
+            "ready",
+            "2026-12-01T00:00:00Z",
+            true
+        )])
+    }
+
+    fn size_of(fake: &Fake, name: &str) -> (u64, u64) {
+        let b: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(fake.box_file(name)).unwrap()).unwrap();
+        (b["vcpus"].as_u64().unwrap(), b["memMiB"].as_u64().unwrap())
+    }
+
+    fn index_of(log: &[String], start: &str) -> usize {
+        log.iter()
+            .position(|l| l.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start:?} in {log:?}"))
+    }
+
+    #[test]
+    fn spawn_gives_a_new_orb_the_size_of_its_orb_type() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(locked_base());
+        ok(&fake.dispatch("spawn", &[("ORB_TYPE", "large")]));
+        let log = fake.log();
+        let create = &log[index_of(&log, "create ")];
+        assert!(
+            !create.contains("--vcpus"),
+            "a size-locked base takes no size: {create}"
+        );
+        assert!(
+            log.contains(&format!(
+                "resize id-{NAME} --vcpus 8 --mem-mib 16384 --restart"
+            )),
+            "{log:?}"
+        );
+        assert!(
+            index_of(&log, "resize ") < index_of(&log, &format!("exec id-{NAME} --background")),
+            "Amp starts after the resize, which restarts the orb: {log:?}"
+        );
+        assert_eq!(size_of(&fake, NAME), (8, 16384));
+    }
+
+    #[test]
+    fn an_unlocked_snapshot_creates_the_orb_at_the_size_of_its_type() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([snap(
+            "amp-orb-base-1800000000",
+            "ready",
+            "2026-12-01T00:00:00Z",
+            false
+        )]));
+        ok(&fake.dispatch("spawn", &[("ORB_TYPE", "a1.small")]));
+        let log = fake.log();
+        let create = &log[index_of(&log, "create ")];
+        assert!(create.contains("--vcpus 2 --mem-mib 4096"), "{create}");
+        assert!(!log.iter().any(|l| l.starts_with("resize ")), "{log:?}");
+    }
+
+    #[test]
+    fn orb_type_names_map_to_instabox_sizes() {
+        if !has_jq() {
+            return;
+        }
+        for (orb_type, size) in [
+            ("small", (2, 4096)),
+            ("A1.Medium", (4, 8192)),
+            ("large", (8, 16384)),
+            ("xlarge", (16, 32768)),
+            ("a1.xxlarge", (16, 32768)),
+            ("32x64", (32, 65536)),
+        ] {
+            let fake = Fake::new(locked_base());
+            ok(&fake.dispatch("spawn", &[("ORB_TYPE", orb_type)]));
+            assert_eq!(size_of(&fake, NAME), size, "{orb_type}");
+        }
+    }
+
+    #[test]
+    fn an_orb_type_instabox_does_not_know_fails_before_any_sandbox() {
+        if !has_jq() {
+            return;
+        }
+        for orb_type in ["gpu", "tiny", "08x16", "4x", "x8", "4x8x2"] {
+            let fake = Fake::new(locked_base());
+            let out = fake.dispatch("spawn", &[("ORB_TYPE", orb_type)]);
+            assert!(!out.status.success(), "{orb_type}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains(&format!("does not know orb type {orb_type}")),
+                "{err}"
+            );
+            assert!(err.contains("32x64"), "the message names the sizes: {err}");
+            assert!(
+                !fake.log().iter().any(|l| l.starts_with("create ")),
+                "{orb_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_orb_that_cannot_take_its_size_is_deleted() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(locked_base());
+        let out = fake.dispatch(
+            "spawn",
+            &[("ORB_TYPE", "xxlarge"), ("FAKE_RESIZE_EXIT", "1")],
+        );
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("orb type xxlarge"), "{err}");
+        assert!(err.contains("spec_not_allowed"), "{err}");
+        assert_eq!(fake.state(NAME), None, "the new orb is deleted");
+        assert!(
+            !fake.log().iter().any(|l| l.contains("--background")),
+            "Amp does not start"
+        );
+    }
+
+    #[test]
+    fn spawn_resizes_a_paused_orb_whose_type_changed() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([]));
+        fake.put_box(NAME, "suspended", orb_meta());
+        ok(&fake.dispatch("spawn", &[("ORB_TYPE", "large")]));
+        let log = fake.log();
+        assert!(
+            index_of(&log, "resume ") < index_of(&log, "resize "),
+            "{log:?}"
+        );
+        assert_eq!(size_of(&fake, NAME), (8, 16384));
+        assert_eq!(fake.state(NAME).as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn an_orb_that_already_has_its_size_is_not_resized() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([]));
+        fake.put_box(NAME, "suspended", orb_meta());
+        ok(&fake.dispatch("spawn", &[("ORB_TYPE", "medium")]));
+        assert!(!fake.log().iter().any(|l| l.starts_with("resize ")));
+    }
+
+    #[test]
+    fn an_existing_orb_that_cannot_take_its_size_is_kept() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([]));
+        fake.put_box(NAME, "suspended", orb_meta());
+        let out = fake.dispatch("spawn", &[("ORB_TYPE", "large"), ("FAKE_RESIZE_EXIT", "1")]);
+        assert!(!out.status.success());
+        assert!(fake.state(NAME).is_some(), "its files stay");
     }
 
     #[test]

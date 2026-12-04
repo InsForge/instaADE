@@ -26,7 +26,7 @@ The page checks the provider every 10 seconds until it is connected and its imag
 | Where | What |
 | --- | --- |
 | Provider sandbox `amp-orb-provider` | The smallest size of your plan, auto sleep off. It runs `amp orb provider` as the systemd service `amp-orb-provider`, with `/usr/local/bin/amp-orbs` as its dispatch program. It runs with the token that Amp made for the instabox provider at sign-in, kept in `/var/lib/amp-orbs/provider-token` (mode 0600). |
-| One orb sandbox per thread `amp-<thread UUID>` | 4 vCPU / 8 GB, or the largest size of your plan below that. An orb from a project's snapshot keeps that snapshot's size. Auto sleep is off: Amp pauses it. Amp runs on it as `user`. |
+| One orb sandbox per thread `amp-<thread UUID>` | The size of the [orb type](#orb-sizes) the thread picked. Without orb types: 4 vCPU / 8 GB, or the largest size of your plan below that, and an orb from a project's snapshot keeps that snapshot's size. Auto sleep is off: Amp pauses it. Amp runs on it as `user`. |
 | Snapshots `amp-orb-base-<time>` | The orb image: Amp's official orb image, imported with `instabox snapshot import`. The `amp-orb-image.timer` imports it again each day. InstaADE keeps the newest one. |
 | Snapshots `amp-orb-snap-<project>-<time>-<tag>` | A project's saved orb, when Amp asks to save it on pause. The random tag gives each pause its own snapshot, also when two orbs of a project pause in the same second. The next orb of that project starts from the newest. A pause deletes only the older ones. |
 | The instabox key `Amp orbs` | A workspace key with read, write and delete on sandboxes and snapshots. It is good for 365 days. Only the provider has it, in `/etc/amp-orbs/key`, which only root reads. systemd hands it to the provider's services. The installers that setup runs never get it. |
@@ -37,11 +37,11 @@ The page checks the provider every 10 seconds until it is connected and its imag
 
 Amp runs `amp-orbs` with `ORB_OPERATION` set to one of:
 
-- **spawn**: finds the orb sandbox of the thread, or creates it from the project's snapshot, else from the newest base snapshot. It resumes or starts a paused or stopped orb. Then it starts `amp orb bootstrap` on the orb.
+- **spawn**: finds the orb sandbox of the thread, or creates it from the project's snapshot, else from the newest base snapshot. It resumes or starts a paused or stopped orb. When the orb does not have the size of its orb type, instabox restarts it at that size. Then it starts `amp orb bootstrap` on the orb.
 - **pause**: saves a snapshot when Amp asks for one, then pauses the orb. instabox cannot save a paused sandbox, so a paused orb wakes first.
 - **delete**: deletes the orb sandbox.
 
-Each orb sandbox carries `instabox-role=amp-orb` and `amp-orb-id=<thread id>` in its metadata. The program never touches a sandbox without both, also when its name matches.
+Each orb sandbox carries `instabox-role=amp-orb` and `amp-orb-id=<orb ID>` in its metadata. The program never touches a sandbox without both, also when its name matches.
 
 ### In InstaADE
 
@@ -50,12 +50,34 @@ Each orb sandbox carries `instabox-role=amp-orb` and `amp-orb-id=<thread id>` in
 - Orbs have no ADE, power or delete in InstaADE. Amp manages them. **Look inside** opens a terminal on one.
 - The tray menu leaves out the provider and the orbs.
 
+## Orb sizes
+
+A thread can pick an orb type in Amp. The name of the type gives the size of its orb sandbox. To offer sizes:
+
+1. In Amp's orb provider settings, open the **Edit** dialog of the `instabox` provider.
+2. Under **Orb types**, add a name for each size from the table below, and select the default.
+3. In a new thread, click **Orb**, pick `instabox` under **Self-Hosted**, then pick a type. From the CLI: `amp -ox "…" --orb-provider instabox --orb-size large`.
+
+| Orb type | Orb sandbox |
+| --- | --- |
+| `small` | 2 vCPU / 4 GB |
+| `medium` | 4 vCPU / 8 GB |
+| `large` | 8 vCPU / 16 GB |
+| `xlarge` or `xxlarge` | 16 vCPU / 32 GB |
+| vCPUs x GB, such as `32x64` | That size |
+
+- The names are those of Amp's own orb sizes. Case does not matter, and an `a1.` in front is fine.
+- Your plan must allow the size. If it does not, the orb does not start, and the thread's setup log in Amp says why.
+- A type with another name does not start an orb. The thread's setup log lists the names above.
+- An orb starts at the size of its snapshot. When its type asks for another size, instabox restarts it at that size before Amp starts in it. The files stay. A new orb that cannot get its size is deleted.
+- Amp does not let you rename a type once you save it. Deleting a type stops every thread on it.
+
 ## Costs
 
 Prices are from [instabox pricing](https://instabox.sh/pricing): $0.004 per vCPU-hour and $0.00225 per GiB-hour.
 
 - The provider, 2 vCPU / 4 GB, runs all the time: about $12 a month.
-- Each orb bills like any sandbox. A 4 vCPU / 8 GB orb costs $0.034 an hour while it runs.
+- Each orb bills like any sandbox. A 4 vCPU / 8 GB orb costs $0.034 an hour while it runs, and an 8 vCPU / 16 GB orb $0.068.
 - Snapshots use storage. InstaADE keeps one base snapshot, and one snapshot of each project.
 
 ## The instabox key
@@ -84,13 +106,15 @@ Each step must succeed before the next one starts. If one fails, click **Remove 
 
 - One provider per workspace. To use another workspace, pick it in the list's footer and set it up there.
 - The orb image is linux/amd64.
-- The dispatch program gives up on spawn and delete after about 5 minutes, and on a pause with a snapshot after about 10 minutes. A slower wake or save fails that operation in Amp.
-- Amp's orb provider API can change. The program follows Amp's dispatch interface: `ORB_OPERATION`, `ORB_ID`, `ORB_TOKEN`, `ORB_SNAPSHOT_ID`, `ORB_IMAGE` and `AMP_URL`.
+- An orb type sets only vCPUs and memory. It gives no GPU and no other image.
+- The dispatch program gives up on spawn and delete after about 5 minutes, and on a pause with a snapshot after about 10 minutes. A slower wake, resize or save fails that operation in Amp.
+- Amp's orb provider API can change. The program follows Amp's dispatch interface: `ORB_OPERATION`, `ORB_ID`, `ORB_TOKEN`, `ORB_SNAPSHOT_ID`, `ORB_IMAGE`, `ORB_TYPE` and `AMP_URL`.
 
 ## Troubleshooting
 
 - **"Only an owner or admin of this workspace can set up Amp orbs"** (or **remove**): ask an owner or admin to do it.
 - **The image failed**: click **Build again** on the setup step, or **Rebuild image** once connected. The log is `journalctl -u amp-orb-image` on the provider.
 - **"Amp saved no new token for instabox"** in the sign-in terminal: Amp already has a provider named `instabox`, made elsewhere. Delete it in Amp's orb settings, then click **Open sign-in terminal** again.
+- **"instabox does not know orb type …"** in the thread's setup log: the provider has an orb type with a name not in [Orb sizes](#orb-sizes). Amp cannot rename it, so add a type with a name from the table, and pick that one.
 - **Amp does not start orbs**: open the Amp orbs page. If a step is not ticked, click **Repair**. The provider's log is `journalctl -u amp-orb-provider`.
 - **"A sandbox named amp-orb-provider is already in this workspace"**: InstaADE did not make that sandbox, so setup does not take it over. Rename or delete it, then set up again.

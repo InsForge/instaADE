@@ -53,13 +53,13 @@ ib_why() { tail -n 3 "$IB_ERR" | tr '\n' ' ' | sed 's/ *$//'; }
 
 orb_name() { printf '%s' "$ORB_ID" | tr 'A-Z' 'a-z'; }
 
-# lookup sets BOX_ID and BOX_STATE. Returns 1 when there is no such sandbox. A sandbox of that
-# name that is not this orb is never touched.
+# lookup sets BOX_ID, BOX_STATE and BOX_SIZE ("vCPUs/MiB"). Returns 1 when there is no such
+# sandbox. A sandbox of that name that is not this orb is never touched.
 lookup() {
   local out rc
   out=$(ib get "$NAME" --json)
   rc=$?
-  if [ "$rc" = 4 ]; then BOX_ID=; BOX_STATE=; return 1; fi
+  if [ "$rc" = 4 ]; then BOX_ID=; BOX_STATE=; BOX_SIZE=; return 1; fi
   [ "$rc" = 0 ] || die "Cannot read sandbox $NAME: $(ib_why)"
   local role id
   role=$(printf '%s' "$out" | jq -r --arg k "$ROLE_KEY" '.metadata[$k] // ""')
@@ -69,7 +69,26 @@ lookup() {
   fi
   BOX_ID=$(printf '%s' "$out" | jq -r '.id')
   BOX_STATE=$(printf '%s' "$out" | jq -r '.state')
+  BOX_SIZE=$(printf '%s' "$out" | jq -r '"\(.vcpus // .spec.vcpus // "")/\(.memMiB // .spec.memMiB // "")"')
   return 0
+}
+
+# type_size prints "vCPUs/MiB" for the orb type $1 that the thread picked in Amp: a name of
+# Amp's own sizes, with or without "a1.", or vCPUs x GB such as 32x64. Nothing for another name.
+type_size() {
+  local t
+  t=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+  t=${t#a1.}
+  case "$t" in
+    small) echo 2/4096 ;;
+    medium) echo 4/8192 ;;
+    large) echo 8/16384 ;;
+    xlarge|xxlarge) echo 16/32768 ;;
+    *)
+      if printf '%s' "$t" | grep -Eq '^[1-9][0-9]{0,2}x[1-9][0-9]{0,3}$'; then
+        echo "${t%x*}/$(( ${t#*x} * 1024 ))"
+      fi ;;
+  esac
 }
 
 past_deadline() { [ "$SECONDS" -ge "$DEADLINE" ]; }
@@ -121,9 +140,11 @@ source_snapshot() {
   SRC_LOCKED=${pick#* }
 }
 
+# create_orb creates the orb from its snapshot, at size $1 ("vCPUs/MiB") or InstaADE's orb size.
+# A size-locked snapshot gives its own size; spawn resizes the orb after.
 create_orb() {
   source_snapshot
-  local size=${AMP_ORBS_SIZE:-4/8192}
+  local size=${1:-${AMP_ORBS_SIZE:-4/8192}}
   set -- create --name "$NAME" --snapshot "$SRC_ID" --user user --auto-suspend 0 \
     --meta "$ROLE_KEY=$ROLE_ORB" --meta "$ID_KEY=$ORB_ID" --no-vault --ready-timeout 240s --json
   if [ "$SRC_LOCKED" != true ]; then set -- "$@" --vcpus "${size%/*}" --mem-mib "${size#*/}"; fi
@@ -143,8 +164,32 @@ record_image() {
   return 0
 }
 
+# resize_orb gives the running orb size $1 ("vCPUs/MiB"): instabox stops it, resizes it and
+# starts it again. Files stay; processes do not, and spawn starts Amp after. An orb this spawn
+# created and could not resize is deleted, so it does not run at a size nobody picked.
+resize_orb() {
+  local want=$1 created=$2
+  log "Resizing $NAME to ${want%/*} vCPU / $(( ${want#*/} / 1024 )) GB for orb type $ORB_TYPE"
+  if ! ib resize "$BOX_ID" --vcpus "${want%/*}" --mem-mib "${want#*/}" --restart >/dev/null; then
+    local why
+    why=$(ib_why)
+    if [ "$created" = 1 ]; then
+      ib rm --yes "$BOX_ID" >/dev/null || log "Cannot delete $NAME: $(ib_why)"
+    fi
+    die "Cannot give $NAME the size of orb type $ORB_TYPE: $why"
+  fi
+  lookup || die "Sandbox $NAME went away while it was resized"
+  settle || die "Sandbox $NAME went away while it was resized"
+  [ "$BOX_STATE" = running ] || die "Sandbox $NAME is $BOX_STATE after its resize"
+}
+
 spawn() {
   [ -n "$ORB_TOKEN" ] || die "ORB_TOKEN is missing"
+  local want=
+  if [ -n "$ORB_TYPE" ]; then
+    want=$(type_size "$ORB_TYPE")
+    [ -n "$want" ] || die "instabox does not know orb type $ORB_TYPE. Name the orb types of this provider in Amp small (2 vCPU, 4 GB), medium (4 vCPU, 8 GB), large (8 vCPU, 16 GB), xxlarge (16 vCPU, 32 GB), or vCPUs x GB, such as 32x64."
+  fi
   record_image
   local created=0
   lookup
@@ -154,7 +199,7 @@ spawn() {
       "")
         [ "$created" = 0 ] || die "Sandbox $NAME went away after it was created"
         created=1
-        create_orb ;;
+        create_orb "$want" ;;
       suspended)
         log "Resuming $NAME"
         ib resume "$BOX_ID" --no-vault >/dev/null || die "Cannot resume $NAME: $(ib_why)" ;;
@@ -173,6 +218,7 @@ spawn() {
     esac
     lookup
   done
+  if [ -n "$want" ] && [ "$BOX_SIZE" != "$want" ]; then resize_orb "$want" "$created"; fi
   ib exec "$BOX_ID" --timeout 60 -- 'test "$(id -un)" = user && sudo -n hostname localhost && sudo -n mkdir -p /home/user && sudo -n chown user /home/user && test -w /home/user' >/dev/null \
     || die "Sandbox $NAME is not ready for Amp: $(ib_why)"
   set -- exec "$BOX_ID" --background --env "ORB_TOKEN=$ORB_TOKEN"
