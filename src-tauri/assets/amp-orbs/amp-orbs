@@ -28,6 +28,9 @@ BASE_PREFIX=amp-orb-base-
 SNAP_PREFIX=amp-orb-snap-
 BUILDER=amp-orb-builder
 TOKEN_PREFIX=orb-provider-token@
+# What follows a prefix in a snapshot name: the time it was saved, and for a project snapshot a
+# random tag, so two orbs of a project that pause in the same second save two snapshots.
+STAMP='^[0-9]{10,13}(-[0-9a-f]{8})?$'
 
 if [ -r "$ENV_FILE" ]; then
   set -a
@@ -84,23 +87,24 @@ settle() {
   done
 }
 
-# snap_prefix prints the name prefix of the snapshots that hold Amp project snapshot $1.
+# snap_prefix prints the name prefix of the snapshots that hold Amp project snapshot $1. With
+# the time and the tag, a name has at most 128 characters, as instabox allows.
 snap_prefix() {
-  local id=$1 clean max=101
+  local id=$1 clean max=95
   clean=$(printf '%s' "$id" | tr -c 'A-Za-z0-9._-' '-')
   if [ "$clean" != "$id" ] || [ "${#clean}" -gt "$max" ]; then
     local sum
     sum=$(printf '%s' "$id" | cksum | awk '{printf "%08x", $1}')
-    clean="${clean:0:92}-$sum"
+    clean="${clean:0:86}-$sum"
   fi
   printf '%s%s-' "$SNAP_PREFIX" "$clean"
 }
 
-# newest prints "id sizeLocked" of the newest ready snapshot named $1 plus 10-13 digits.
+# newest prints "id sizeLocked" of the newest ready snapshot named $1 plus a STAMP.
 newest() {
-  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$1" '
+  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$1" --arg re "$STAMP" '
     [ .[] | select(.status == "ready" and (.name | startswith($p))
-        and (.name[($p | length):] | test("^[0-9]{10,13}$"))) ]
+        and (.name[($p | length):] | test($re))) ]
     | sort_by(.createdAt, .name) | last // empty
     | "\(.id) \(.sizeLocked // false)"'
 }
@@ -178,17 +182,21 @@ spawn() {
     || die "Cannot start Amp in $NAME: $(ib_why)"
 }
 
+rand_tag() { od -An -N4 -tx1 /dev/urandom | tr -d ' \n'; }
+
+# save_snapshot saves the orb as a new snapshot of its project, and follows that snapshot by the
+# id its save gave: never another one, also when a name is taken.
 save_snapshot() {
-  local prefix name status
+  local prefix name out snap status
   prefix=$(snap_prefix "$ORB_SNAPSHOT_ID")
-  name="$prefix$(date +%s)"
+  name="$prefix$(date +%s)-$(rand_tag)"
   log "Saving $name"
-  if ! ib snapshot save "$BOX_ID" --name "$name" --no-wait --json >/dev/null; then
-    grep -Eqi "409|conflict|already exists" "$IB_ERR" || die "Cannot save snapshot $name: $(ib_why)"
-  fi
+  out=$(ib snapshot save "$BOX_ID" --name "$name" --no-wait --json) || die "Cannot save snapshot $name: $(ib_why)"
+  snap=$(printf '%s' "$out" | jq -r '.id // empty' 2>/dev/null)
+  [ -n "$snap" ] || die "The save of snapshot $name gave no snapshot id"
   while :; do
     SNAPSHOTS=$(ib snapshot ls --json) || die "Cannot list snapshots: $(ib_why)"
-    status=$(printf '%s' "$SNAPSHOTS" | jq -r --arg n "$name" '[.[] | select(.name == $n)][0].status // "missing"')
+    status=$(printf '%s' "$SNAPSHOTS" | jq -r --arg i "$snap" '[.[] | select(.id == $i)][0].status // "missing"')
     case "$status" in
       ready) break ;;
       pending|creating|missing) ;;
@@ -197,10 +205,12 @@ save_snapshot() {
     past_deadline && die "Snapshot $name is not ready in time"
     sleep "$POLL"
   done
-  # Keep the newest one of this project.
-  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$prefix" --arg n "$name" '
-    .[] | select((.name | startswith($p)) and .name != $n
-      and (.name[($p | length):] | test("^[0-9]{10,13}$"))
+  # Delete the snapshots of this project older than this one. A newer one, of an orb that paused
+  # meanwhile, stays: the next orb starts from the newest.
+  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$prefix" --arg i "$snap" --arg re "$STAMP" '
+    ([.[] | select(.id == $i)][0].createdAt) as $t
+    | .[] | select((.name | startswith($p)) and .id != $i
+      and (.name[($p | length):] | test($re)) and .createdAt < $t
       and (.status == "ready" or .status == "failed")) | .id' |
     while read -r old; do
       [ -n "$old" ] || continue

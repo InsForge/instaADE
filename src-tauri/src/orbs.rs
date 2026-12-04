@@ -1460,7 +1460,14 @@ case "$1" in
       save)
         f=$(box_by_id "$3") || exit 4
         if [ "$(jq -r .state "$f")" != running ]; then echo "conflict (409): the sandbox is paused" >&2; exit 1; fi
-        snaps --arg n "$5" '. + [{id: ("sn-" + $n), name: $n, status: "ready", createdAt: "2026-12-04T00:00:00Z", sizeLocked: true}]' ;;
+        [ "${#5}" -le 128 ] || { echo "invalid name: more than 128 characters" >&2; exit 1; }
+        if jq -e --arg n "$5" 'any(.[]; .name == $n)' "$FAKE/snapshots.json" >/dev/null; then
+          echo "conflict (409): snapshot $5 already exists" >&2; exit 1
+        fi
+        n=$(( $(cat "$FAKE/seq" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/seq"
+        snaps --arg n "$5" --arg i "sn-saved-$n" --arg b "$3" --arg t "$(printf '2026-12-04T00:00:%02dZ' "$n")" \
+          '. + [{id: $i, name: $n, status: "ready", createdAt: $t, sizeLocked: true, source: $b}]'
+        jq -c --arg i "sn-saved-$n" '.[] | select(.id == $i)' "$FAKE/snapshots.json" ;;
       rm) snaps --arg i "$4" 'map(select(.id != $i))' ;;
     esac ;;
 esac
@@ -1496,6 +1503,11 @@ exit "${FAKE_SYSTEMCTL_EXIT:-0}"
 
     const FAKE_SUDO: &str = "#!/bin/bash\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n";
 
+    /// `date +%s` says FAKE_EPOCH when it is set, so two pauses can fall in one second.
+    const FAKE_DATE: &str = r#"#!/bin/bash
+if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exec /bin/date "$@"; fi
+"#;
+
     struct Fake {
         dir: tempfile::TempDir,
     }
@@ -1512,6 +1524,7 @@ exit "${FAKE_SYSTEMCTL_EXIT:-0}"
                 ("amp", FAKE_AMP),
                 ("systemctl", FAKE_SYSTEMCTL),
                 ("sudo", FAKE_SUDO),
+                ("date", FAKE_DATE),
                 ("amp-orbs", PROGRAM),
             ] {
                 let p = bin.join(name);
@@ -1548,6 +1561,11 @@ exit "${FAKE_SYSTEMCTL_EXIT:-0}"
                 .lines()
                 .map(str::to_string)
                 .collect()
+        }
+
+        fn snapshot_list(&self) -> Vec<serde_json::Value> {
+            let s = std::fs::read_to_string(self.path().join("snapshots.json")).unwrap();
+            serde_json::from_str(&s).unwrap()
         }
 
         fn snapshots(&self) -> Vec<String> {
@@ -1815,6 +1833,76 @@ exit "${FAKE_SYSTEMCTL_EXIT:-0}"
             saved[0].starts_with("amp-orb-snap-proj-with-space-"),
             "an odd project ID gets a clean name with a hash: {saved:?}"
         );
+    }
+
+    #[test]
+    fn two_orbs_of_a_project_that_pause_in_the_same_second_save_two_snapshots() {
+        if !has_jq() {
+            return;
+        }
+        const OTHER_ID: &str = "amp-T-81D07E00-0000-4000-8000-000000000002";
+        let other = OTHER_ID.to_lowercase();
+        let fake = Fake::new(serde_json::json!([]));
+        fake.put_box(NAME, "running", orb_meta());
+        fake.put_box(
+            &other,
+            "running",
+            serde_json::json!({"instabox-role": "amp-orb", "amp-orb-id": OTHER_ID}),
+        );
+        for id in [ORB_ID, OTHER_ID] {
+            ok(&fake.run(
+                &[],
+                &[
+                    ("ORB_OPERATION", "pause"),
+                    ("ORB_ID", id),
+                    ("ORB_TOKEN", "orb_tok"),
+                    ("ORB_SNAPSHOT_ID", "p1"),
+                    ("FAKE_EPOCH", "1800000000"),
+                ],
+            ));
+        }
+        let saves: Vec<String> = fake
+            .log()
+            .into_iter()
+            .filter(|l| l.starts_with("snapshot save"))
+            .collect();
+        assert_eq!(saves.len(), 2, "{saves:?}");
+        let name = |l: &str| l.split_whitespace().nth(4).unwrap().to_string();
+        assert_ne!(
+            name(&saves[0]),
+            name(&saves[1]),
+            "each pause has its own name"
+        );
+        // The second orb's state is in the newest snapshot, which the next orb starts from;
+        // the first one's, now older, went.
+        let p1: Vec<_> = fake
+            .snapshot_list()
+            .into_iter()
+            .filter(|s| {
+                s["name"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("amp-orb-snap-p1-1800000000-")
+            })
+            .collect();
+        assert_eq!(p1.len(), 1, "{p1:?}");
+        assert_eq!(p1[0]["source"], format!("id-{other}"));
+        assert_eq!(fake.state(NAME).as_deref(), Some("suspended"));
+        assert_eq!(fake.state(&other).as_deref(), Some("suspended"));
+    }
+
+    #[test]
+    fn a_long_project_id_still_fits_a_snapshot_name() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([]));
+        fake.put_box(NAME, "running", orb_meta());
+        let long = "p".repeat(300);
+        ok(&fake.dispatch("pause", &[("ORB_SNAPSHOT_ID", &long)]));
+        let saved = fake.snapshots();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].len() <= 128, "{}", saved[0].len());
     }
 
     #[test]
