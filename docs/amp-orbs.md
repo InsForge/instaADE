@@ -29,7 +29,8 @@ The page checks the provider every 10 seconds until it is connected and its imag
 | One orb sandbox per thread `amp-t-<thread id>` | 4 vCPU / 8 GB, or the largest size of your plan below that. An orb from a project's snapshot keeps that snapshot's size. Auto sleep is off: Amp pauses it. Amp runs on it as `user`. |
 | Snapshots `amp-orb-base-<time>` | The orb image: Amp's official orb image, imported with `instabox snapshot import`. The `amp-orb-image.timer` imports it again each day. InstaADE keeps the newest one. |
 | Snapshots `amp-orb-snap-<project>-<time>` | A project's saved orb, when Amp asks to save it on pause. The next orb of that project starts from it. InstaADE keeps the newest one of each project. |
-| The instabox key `Amp orbs` | A workspace key with read, write and delete on sandboxes and snapshots. It is good for 365 days. Only the provider has it, in `/etc/amp-orbs/env` (mode 0600). |
+| The instabox key `Amp orbs` | A workspace key with read, write and delete on sandboxes and snapshots. It is good for 365 days. Only the provider has it, in `/etc/amp-orbs/key`, which only root reads. systemd hands it to the provider's services. The installers that setup runs never get it. |
+| Tools on the provider | The instabox CLI at the version InstaADE pins, installed only when its npm tarball has the hash InstaADE knows. Amp's CLI from npm, which checks it against the registry's hash. Amp's CLI is not pinned: Amp's server and CLI change together. |
 | This computer | Nothing runs here. InstaADE only sets the provider up, shows its status and removes it. |
 
 ### What the dispatch program does

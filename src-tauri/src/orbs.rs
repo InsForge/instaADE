@@ -44,6 +44,13 @@ const ORB_SPEC: (u32, u32) = (4, 8192);
 const INSTALL_TIMEOUT_SECS: u32 = 600;
 const STATUS_TIMEOUT_SECS: u32 = 60;
 
+/// The instabox CLI the provider installs, and the hash of its npm tarball
+/// (`npm view instabox@<version> dist.integrity`). The install refuses a tarball with another hash.
+const INSTABOX_CLI: (&str, &str) = (
+    "0.8.522",
+    "sha512-DcB2w2q7bNQH3/dH6uZY5Y14gUgjRrbSZW7BcIj1eO7wrT+DJCBkfTRK/YB7ds+eANM6zKEBZ2nRG3Qet8FJeQ==",
+);
+
 const PROGRAM: &str = include_str!("../assets/amp-orbs/amp-orbs");
 const PROVIDER_UNIT: &str = include_str!("../assets/amp-orbs/amp-orb-provider.service");
 const IMAGE_UNIT: &str = include_str!("../assets/amp-orbs/amp-orb-image.service");
@@ -193,6 +200,11 @@ fn plain_url(url: &str) -> Option<&str> {
 /// It reads the key from `AMP_ORBS_KEY`, `AMP_ORBS_KEY_ID` and `AMP_ORBS_KEY_EXPIRES`, which
 /// reach it as exec env: the key is never in the command text.
 pub fn install_script(api_url: &str, orb: &MachineSpec) -> String {
+    install_script_with(api_url, orb, INSTABOX_CLI)
+}
+
+/// `install_script` with the instabox CLI `cli`: (version, npm tarball hash).
+fn install_script_with(api_url: &str, orb: &MachineSpec, cli: (&str, &str)) -> String {
     let api_line = plain_url(api_url)
         .map(|u| format!("INSTABOX_API_URL={u}\n"))
         .unwrap_or_default();
@@ -203,15 +215,27 @@ pub fn install_script(api_url: &str, orb: &MachineSpec) -> String {
         .replace("__IMAGE_TIMER__", IMAGE_TIMER.trim_end())
         .replace("__API_LINE__", &api_line)
         .replace("__SIZE__", &format!("{}/{}", orb.vcpus, orb.mem_mib))
+        .replace("__INSTABOX_VERSION__", cli.0)
+        .replace("__INSTABOX_INTEGRITY__", cli.1)
 }
 
+/// Runs in two processes. The first saves the key in `/etc/amp-orbs/key.new`, which only root
+/// reads, then starts the second without the key in its environment: no installer the second
+/// starts can read the key, from its environment or from its parent's in /proc. The second
+/// installs everything and, once all of it worked, puts the new key in place for systemd, which
+/// reads it as root (`EnvironmentFile`).
 const INSTALL_TEMPLATE: &str = r##"set -eu
 : "${AMP_ORBS_KEY:?}" "${AMP_ORBS_KEY_ID:?}"
+sudo -n install -d -m 0755 /etc/amp-orbs
+printf 'INSTABOX_API_KEY=%s\n' "$AMP_ORBS_KEY" | sudo -n sh -c 'umask 077 && cat > /etc/amp-orbs/key.new'
+rest=$(mktemp)
+cat > "$rest" <<'__AMP_ORBS_REST__'
+set -eu
 user=$(id -un)
 group=$(id -gn)
 home=$HOME
 new=$(mktemp -d)
-trap 'rm -rf "$new"' EXIT
+trap 'rm -rf "$new" "$0"' EXIT
 cat > "$new/amp-orbs" <<'__AMP_ORBS_EOF__'
 __PROGRAM__
 __AMP_ORBS_EOF__
@@ -236,8 +260,16 @@ if ! command -v jq >/dev/null 2>&1; then
   sudo -n apt-get update -qq >/dev/null
   sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq >/dev/null
 fi
-command -v npm >/dev/null 2>&1 || { echo "Amp orbs need Node.js and npm on the provider" >&2; exit 1; }
-npm install -g --no-fund --no-audit --silent instabox@latest >/dev/null
+command -v npm >/dev/null 2>&1 && command -v node >/dev/null 2>&1 \
+  || { echo "Amp orbs need Node.js and npm on the provider" >&2; exit 1; }
+# The pinned instabox CLI, installed only when its tarball has the hash InstaADE knows.
+(cd "$new" && npm pack --silent "instabox@__INSTABOX_VERSION__" >/dev/null)
+pkg="$new/instabox-__INSTABOX_VERSION__.tgz"
+sum=$(node -e 'const c = require("crypto"), f = require("fs");
+  process.stdout.write("sha512-" + c.createHash("sha512").update(f.readFileSync(process.argv[1])).digest("base64"))' "$pkg")
+[ "$sum" = "__INSTABOX_INTEGRITY__" ] \
+  || { echo "instabox __INSTABOX_VERSION__ from npm does not have its known hash" >&2; exit 1; }
+npm install -g --no-fund --no-audit --silent "$pkg" >/dev/null
 prefix=$(npm prefix -g)
 ib="$(npm root -g)/instabox/cli/instabox-linux-amd64"
 [ -x "$ib" ] || ib="$prefix/bin/instabox"
@@ -249,27 +281,24 @@ find_amp() {
   return 1
 }
 if ! amp=$(find_amp); then
-  curl -fsSL https://ampcode.com/install.sh | bash </dev/null >/dev/null 2>&1 \
-    || npm install -g --no-fund --no-audit --silent @sourcegraph/amp >/dev/null
+  # From npm, which checks the tarball against the registry's hash, not a script piped to a
+  # shell. Not pinned: Amp's server and its CLI change together, so an old CLI could fail.
+  npm install -g --no-fund --no-audit --silent @sourcegraph/amp >/dev/null
   amp=$(find_amp) || { echo "The Amp CLI did not install" >&2; exit 1; }
 fi
-(umask 077
 cat > "$new/env" <<__AMP_ORBS_EOF__
 HOME=$home
 PATH=/usr/local/bin:/usr/bin:/bin:$prefix/bin
-INSTABOX_API_KEY=$AMP_ORBS_KEY
 __API_LINE__AMP_ORBS_KEY_ID=$AMP_ORBS_KEY_ID
 AMP_ORBS_KEY_EXPIRES=${AMP_ORBS_KEY_EXPIRES:-}
 AMP_ORBS_SIZE=__SIZE__
 __AMP_ORBS_EOF__
-)
 for u in amp-orb-provider.service amp-orb-image.service; do
   sed -e "s|__USER__|$user|" -e "s|__HOME__|$home|" "$new/$u" > "$new/$u.out"
   mv -f "$new/$u.out" "$new/$u"
 done
-sudo -n install -d -m 0755 /etc/amp-orbs
 sudo -n install -d -o "$user" -g "$group" -m 0755 /var/lib/amp-orbs
-sudo -n install -m 0600 -o "$user" -g "$group" "$new/env" /etc/amp-orbs/env
+sudo -n install -m 0644 "$new/env" /etc/amp-orbs/env
 sudo -n install -m 0755 "$new/amp-orbs" /usr/local/bin/amp-orbs
 sudo -n install -m 0755 "$new/amp-orbs-connect" /usr/local/bin/amp-orbs-connect
 sudo -n ln -sfn "$ib" /usr/local/bin/instabox
@@ -277,6 +306,7 @@ sudo -n ln -sfn "$amp" /usr/local/bin/amp
 for u in amp-orb-provider.service amp-orb-image.service amp-orb-image.timer; do
   sudo -n install -m 0644 "$new/$u" "/etc/systemd/system/$u"
 done
+sudo -n mv -f /etc/amp-orbs/key.new /etc/amp-orbs/key
 sudo -n systemctl daemon-reload
 sudo -n systemctl enable -q amp-orb-provider.service amp-orb-image.timer
 sudo -n systemctl reset-failed amp-orb-provider.service 2>/dev/null || true
@@ -288,7 +318,9 @@ case "$status" in
   *) sudo -n systemctl start --no-block amp-orb-image.service
      status=$(/usr/local/bin/amp-orbs status) ;;
 esac
-printf '%s\n' "$status""##;
+printf '%s\n' "$status"
+__AMP_ORBS_REST__
+exec env -u AMP_ORBS_KEY bash "$rest""##;
 
 /// The provider sandbox of `org` in `machines`. Fails when a sandbox has the provider's name
 /// but is not the provider: it belongs to the user, and setup never takes it over.
@@ -1335,10 +1367,18 @@ mod tests {
             "__PROGRAM__",
             "__PROVIDER_UNIT__",
             "__IMAGE_UNIT__",
+            "__IMAGE_TIMER__",
             "__API_LINE__",
             "__SIZE__",
+            "__INSTABOX_VERSION__",
+            "__INSTABOX_INTEGRITY__",
         ] {
             assert!(!s.contains(placeholder), "{placeholder} left in the script");
+        }
+        assert!(s.contains(&format!("instabox@{}", INSTABOX_CLI.0)));
+        assert!(s.contains(INSTABOX_CLI.1));
+        for loose in ["@latest", "curl", "| bash", "| sh"] {
+            assert!(!s.contains(loose), "the script runs {loose}");
         }
         let odd = install_script("https://x.test/$(rm -rf /)", &spec(4, 8192));
         assert!(!odd.contains("INSTABOX_API_URL"), "an odd URL is left out");
@@ -1347,23 +1387,28 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_script_is_valid_bash() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("install.sh");
-        std::fs::write(
-            &f,
-            install_script("https://api.instabox.sh", &spec(4, 8192)),
-        )
-        .unwrap();
-        let out = std::process::Command::new("bash")
-            .arg("-n")
-            .arg(&f)
-            .output()
+        let script = install_script("https://api.instabox.sh", &spec(4, 8192));
+        // The second process's script is a heredoc of the first: check both.
+        let rest = script
+            .split_once("<<'__AMP_ORBS_REST__'\n")
+            .and_then(|(_, r)| r.split_once("\n__AMP_ORBS_REST__\n"))
+            .map(|(r, _)| r.to_string())
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [("install.sh", script), ("rest.sh", rest)] {
+            let f = dir.path().join(name);
+            std::fs::write(&f, body).unwrap();
+            let out = std::process::Command::new("bash")
+                .arg("-n")
+                .arg(&f)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
 
@@ -1933,6 +1978,148 @@ exit "${FAKE_SYSTEMCTL_EXIT:-0}"
         assert_eq!(
             fake.log().last().unwrap(),
             "systemctl enable --now amp-orb-provider amp-orb-image.timer"
+        );
+    }
+}
+
+/// The install script against a fake `sudo` and `npm`: what reaches the key and what installs.
+#[cfg(all(test, unix))]
+mod install_tests {
+    use super::{MachineSpec, install_script_with};
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+
+    /// Logs each call; keeps what `sh` reads as root and the env file it installs.
+    const FAKE_SUDO: &str = r#"#!/bin/bash
+[ "$1" = -n ] && shift
+printf 'sudo %s\n' "$*" >> "$FAKE/log"
+case "$1" in
+  sh) cat > "$FAKE/root-stdin" ;;
+  install) [ "${!#}" = /etc/amp-orbs/env ] && cp "${@: -2:1}" "$FAKE/env-file" ;;
+esac
+exit 0
+"#;
+
+    /// Logs each call with the key it sees, in its environment and in its parent's.
+    const FAKE_NPM: &str = r#"#!/bin/bash
+seen=${AMP_ORBS_KEY-none}
+if [ -r "/proc/$PPID/environ" ] && tr '\0' '\n' < "/proc/$PPID/environ" | grep -q '^AMP_ORBS_KEY='; then
+  seen=in-parent
+fi
+printf 'npm %s key=%s\n' "$*" "$seen" >> "$FAKE/log"
+case "$1" in
+  pack) v=${!#}; printf '%s' "$FAKE_TARBALL" > "instabox-${v#instabox@}.tgz" ;;
+  prefix) echo "$FAKE/npm" ;;
+  root) echo "$FAKE/npm/lib" ;;
+  install)
+    mkdir -p "$FAKE/npm/lib/instabox/cli"
+    printf '#!/bin/sh\n' > "$FAKE/npm/lib/instabox/cli/instabox-linux-amd64"
+    chmod +x "$FAKE/npm/lib/instabox/cli/instabox-linux-amd64" ;;
+esac
+"#;
+
+    fn has_node() -> bool {
+        Command::new("node").arg("--version").output().is_ok()
+    }
+
+    fn hash(data: &[u8]) -> String {
+        let d = ring::digest::digest(&ring::digest::SHA512, data);
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(d.as_ref())
+        )
+    }
+
+    /// Runs the install with a tarball of `tarball` from npm, which InstaADE knows by `known`.
+    fn install(tarball: &str, known: &str) -> (tempfile::TempDir, Output, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path();
+        let bin = fake.join("bin");
+        let amp = fake.join("home/.amp/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&amp).unwrap();
+        for (path, body) in [
+            (bin.join("sudo"), FAKE_SUDO),
+            (bin.join("npm"), FAKE_NPM),
+            (amp.join("amp"), "#!/bin/sh\n"),
+        ] {
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(fake.join("log"), "").unwrap();
+        let orb = MachineSpec {
+            vcpus: 4,
+            mem_mib: 8192,
+        };
+        let script = fake.join("install.sh");
+        let body = install_script_with("https://api.instabox.sh", &orb, ("9.9.9", known));
+        std::fs::write(&script, body).unwrap();
+        let out = Command::new("bash")
+            .arg(&script)
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("HOME", fake.join("home"))
+            .env("TMPDIR", fake)
+            .env("FAKE", fake)
+            .env("FAKE_TARBALL", tarball)
+            .env("AMP_ORBS_KEY", "ibk_secret")
+            .env("AMP_ORBS_KEY_ID", "wkey_1")
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(fake.join("log"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (dir, out, log)
+    }
+
+    #[test]
+    fn the_installers_never_see_the_key() {
+        if !has_node() {
+            return;
+        }
+        let (dir, out, log) = install("tarball", &hash(b"tarball"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let npm: Vec<_> = log.iter().filter(|l| l.starts_with("npm ")).collect();
+        assert!(
+            npm.iter().any(|l| l.starts_with("npm install -g")),
+            "{log:?}\n{stderr}"
+        );
+        for l in &npm {
+            assert!(l.ends_with("key=none"), "npm saw the key: {l}");
+        }
+        // The key went to the file only root reads, and nowhere else.
+        let root = std::fs::read_to_string(dir.path().join("root-stdin")).unwrap();
+        assert_eq!(root, "INSTABOX_API_KEY=ibk_secret\n");
+        let env = std::fs::read_to_string(dir.path().join("env-file")).unwrap();
+        assert!(!env.contains("ibk_secret"), "{env}");
+        assert!(env.contains("AMP_ORBS_KEY_ID=wkey_1"), "{env}");
+        assert!(log.iter().all(|l| !l.contains("ibk_secret")), "{log:?}");
+        assert!(log.contains(&"sudo mv -f /etc/amp-orbs/key.new /etc/amp-orbs/key".to_string()));
+    }
+
+    #[test]
+    fn a_tarball_with_another_hash_is_not_installed() {
+        if !has_node() {
+            return;
+        }
+        let (_dir, out, log) = install("not what InstaADE knows", &hash(b"tarball"));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("instabox 9.9.9 from npm does not have its known hash"),
+            "{stderr}"
+        );
+        assert!(!log.iter().any(|l| l.starts_with("npm install")), "{log:?}");
+        // The new key does not replace the one in use.
+        assert!(
+            !log.iter().any(|l| l.contains("key.new /etc/amp-orbs/key")),
+            "{log:?}"
         );
     }
 }

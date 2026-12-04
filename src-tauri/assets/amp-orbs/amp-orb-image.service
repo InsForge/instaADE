@@ -8,6 +8,8 @@ RequiresMountsFor=/data
 Type=oneshot
 User=__USER__
 EnvironmentFile=/etc/amp-orbs/env
+# The instabox key: only root reads the file, and systemd reads it before it drops to the user.
+EnvironmentFile=/etc/amp-orbs/key
 WorkingDirectory=__HOME__
 ExecStart=/usr/local/bin/amp-orbs image build
 TimeoutStartSec=2h

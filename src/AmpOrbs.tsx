@@ -4,11 +4,22 @@ import type { Mode } from "./ades";
 import { cap, Line, openExternal, StateDot, stateLabel } from "./common";
 import type { Run } from "./common";
 import { Check, Spinner, Terminal } from "./icons";
-import type { AppState, ProviderStatus, SandboxView } from "./types";
+import type { AppState, ProviderStatus, SandboxView, ViewState } from "./types";
 
 export const PROVIDER_NAME = "amp-orb-provider";
 export const AMP_URL = "https://ampcode.com";
 export const PRICING_URL = "https://instabox.sh/pricing";
+
+/** The order in which `orbCounts` names the states of orbs. */
+const ORB_STATES: ViewState[] = ["running", "paused", "creating", "waking", "pausing", "stopped", "error", "deleting"];
+
+/** "2 running · 1 paused · 1 creating": how many orbs are in each state, empty ones left out. */
+export function orbCounts(orbs: SandboxView[]): string {
+  return ORB_STATES.map((st) => [st, orbs.filter((o) => o.state === st).length] as const)
+    .filter(([, n]) => n > 0)
+    .map(([st, n]) => `${n} ${stateLabel(st).toLowerCase()}`)
+    .join(" · ");
+}
 const CARD_DISMISSED = "instaade.ampOrbsCardDismissed";
 
 /** Hourly prices of a running sandbox (instabox pricing). */
@@ -325,8 +336,6 @@ export default function AmpOrbs({ state, run }: { state: AppState; run: Run }) {
   );
 
   if (provider && connected && !step) {
-    const running = orbs.filter((o) => o.state === "running").length;
-    const paused = orbs.length - running;
     return (
       <div className="scroll orbs-view">
         <div className="stack">
@@ -363,7 +372,7 @@ export default function AmpOrbs({ state, run }: { state: AppState; run: Run }) {
             <div className="group">
               <div className="group-row">
                 <span>Sandboxes</span>
-                <span className="small muted">{orbs.length ? `${running} running · ${paused} paused` : "None yet"}</span>
+                <span className="small muted">{orbs.length ? orbCounts(orbs) : "None yet"}</span>
               </div>
               <div className="group-row">
                 <span>Orb image</span>

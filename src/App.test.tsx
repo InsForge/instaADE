@@ -2881,10 +2881,13 @@ test("a connected provider shows its orbs and removes only after a confirm", asy
     PROVIDER,
     ORB,
     { ...ORB, id: "o2", name: "amp-t-81d07e00-0000-4000-8000-000000000002", state: "paused" },
+    { ...ORB, id: "o3", name: "amp-t-0c3e9a00-0000-4000-8000-000000000003", state: "creating" },
+    { ...ORB, id: "o4", name: "amp-t-5d1b7f00-0000-4000-8000-000000000004", state: "error" },
   ]);
   await userEvent.click(await screen.findByRole("button", { name: "Status" }));
   expect(screen.getByText("Connected to Amp")).toBeTruthy();
-  expect(screen.getByText("1 running · 1 paused")).toBeTruthy();
+  // An orb that is not running is not always paused.
+  expect(screen.getByText("1 running · 1 paused · 1 creating · 1 error")).toBeTruthy();
   expect(screen.getByText("Never · about $12 a month")).toBeTruthy();
   expect(screen.getByText("Renews by itself")).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: "Open Amp" }));
