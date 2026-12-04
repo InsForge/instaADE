@@ -25,7 +25,7 @@ The page checks the provider every 10 seconds until it is connected and its imag
 
 | Where | What |
 | --- | --- |
-| Provider sandbox `amp-orb-provider` | The smallest size of your plan, auto sleep off. It runs `amp orb provider` as the systemd service `amp-orb-provider`, with `/usr/local/bin/amp-orbs` as its dispatch program. |
+| Provider sandbox `amp-orb-provider` | The smallest size of your plan, auto sleep off. It runs `amp orb provider` as the systemd service `amp-orb-provider`, with `/usr/local/bin/amp-orbs` as its dispatch program. It runs with the token that Amp made for the instabox provider at sign-in, kept in `/var/lib/amp-orbs/provider-token` (mode 0600). |
 | One orb sandbox per thread `amp-t-<thread id>` | 4 vCPU / 8 GB, or the largest size of your plan below that. An orb from a project's snapshot keeps that snapshot's size. Auto sleep is off: Amp pauses it. Amp runs on it as `user`. |
 | Snapshots `amp-orb-base-<time>` | The orb image: Amp's official orb image, imported with `instabox snapshot import`. The `amp-orb-image.timer` imports it again each day. InstaADE keeps the newest one. |
 | Snapshots `amp-orb-snap-<project>-<time>` | A project's saved orb, when Amp asks to save it on pause. The next orb of that project starts from it. InstaADE keeps the newest one of each project. |
@@ -73,11 +73,11 @@ If InstaADE does not run in those 30 days, the key expires and Amp cannot start 
 InstaADE refuses while orb sandboxes are left. Then it does these steps in order:
 
 1. It stops the provider's service, so Amp can start no new orb. Then it reads the sandboxes from the API again. If Amp started an orb meanwhile, InstaADE starts the service again and refuses.
-2. It deletes the import builder and every `amp-orb-base-` and `amp-orb-snap-` snapshot.
+2. It deletes the import builder and every `amp-orb-base-` and `amp-orb-snap-` snapshot of the workspace, with your sign-in.
 3. It revokes every `Amp orbs` key of the workspace.
 4. It deletes the provider sandbox.
 
-Each step must succeed before the next one starts. If one fails, the provider stays, because only it knows what to clean up. Click **Remove Amp orbs** again to try again. instabox stays in Amp as a provider until you remove it there.
+Each step must succeed before the next one starts. If one fails, click **Remove Amp orbs** again: it finishes what is left, also after the keys are revoked. instabox stays in Amp as a provider until you remove it there.
 
 ## Limits
 
@@ -90,5 +90,6 @@ Each step must succeed before the next one starts. If one fails, the provider st
 
 - **"Only an owner or admin of this workspace can set up Amp orbs"** (or **remove**): ask an owner or admin to do it.
 - **The image failed**: click **Build again** on the setup step, or **Rebuild image** once connected. The log is `journalctl -u amp-orb-image` on the provider.
+- **"Amp saved no new token for instabox"** in the sign-in terminal: Amp already has a provider named `instabox`, made elsewhere. Delete it in Amp's orb settings, then click **Open sign-in terminal** again.
 - **Amp does not start orbs**: open the Amp orbs page. If a step is not ticked, click **Repair**. The provider's log is `journalctl -u amp-orb-provider`.
 - **"A sandbox named amp-orb-provider is already in this workspace"**: InstaADE did not make that sandbox, so setup does not take it over. Rename or delete it, then set up again.

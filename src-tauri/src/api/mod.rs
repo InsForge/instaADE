@@ -260,6 +260,18 @@ impl Client {
         Ok(r.snapshots)
     }
 
+    /// Deletes snapshot `id`. A snapshot that is already gone counts as deleted.
+    pub async fn delete_snapshot(&self, id: &str, key: &str) -> Result<()> {
+        let mut r = Req::new(Method::DELETE, &["v1", "snapshots", id]);
+        r.idempotency_key = Some(key);
+        r.confirm_delete = Some(id);
+        match self.send(r).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.status == 404 => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Lists all machines, following `nextCursor`. Listing does not count as use.
     pub async fn machines(&self) -> Result<Vec<Machine>> {
         #[derive(serde::Deserialize)]
@@ -873,6 +885,29 @@ mod tests {
             .collect();
         assert_eq!(names, vec![("wkey_1", "Amp orbs"), ("wkey_2", "ci")]);
         assert_eq!(keys[1].expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn deletes_a_snapshot_with_its_confirm() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/snapshots/sn_1"))
+            .and(wiremock::matchers::header("X-Confirm-Delete", "sn_1"))
+            .and(wiremock::matchers::header_exists("Idempotency-Key"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/snapshots/sn_gone"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!(
+                {"error": {"code": "not_found", "message": "snapshot not found", "retryable": false}})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (c, _) = client(&server);
+        c.delete_snapshot("sn_1", "k1").await.unwrap();
+        c.delete_snapshot("sn_gone", "k2").await.unwrap();
     }
 
     #[tokio::test]

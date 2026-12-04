@@ -6,8 +6,8 @@
 #   amp-orbs connect         signs in to Amp and adds this sandbox as an orb provider
 #   amp-orbs status          prints one JSON line for InstaADE
 #   amp-orbs image build     imports Amp's orb image as the base snapshot of new orbs
-#   amp-orbs stop|start      stops or starts dispatch and the image builds
-#   amp-orbs purge           stops them and deletes the orb snapshots before the provider goes away
+#   amp-orbs stop|start      stops or starts dispatch and the image builds (InstaADE stops them
+#                            before it deletes the orb snapshots with your sign-in)
 #
 # Every instabox call reads /dev/null: exec refuses piped input, and Amp's pipes are not ours.
 # Bash 3.2 compatible (the tests run on macOS).
@@ -253,12 +253,28 @@ dispatch() {
 
 secrets_file() { printf '%s/.local/share/amp/secrets.json' "$HOME"; }
 
-read_token() {
+# The Amp server: AMP_URL, as Amp's CLI reads it, with one trailing slash.
+amp_endpoint() {
+  local u=${AMP_URL:-https://ampcode.com/}
+  case "$u" in */) ;; *) u="$u/" ;; esac
+  printf '%s' "$u"
+}
+
+# The orb provider token Amp's CLI saved last for this Amp server, whichever provider it is of.
+endpoint_token() {
   local f
   f=$(secrets_file)
   [ -r "$f" ] || return 0
-  jq -r --arg p "$TOKEN_PREFIX" \
-    'to_entries | map(select(.key | startswith($p))) | .[0].value // empty' "$f" 2>/dev/null
+  jq -r --arg k "$TOKEN_PREFIX$(amp_endpoint)" '.[$k] // empty' "$f" 2>/dev/null
+}
+
+# The token of the instabox provider: the one `connect` saw Amp make for it.
+TOKEN_FILE=$STATE_DIR/provider-token
+read_token() { cat "$TOKEN_FILE" 2>/dev/null; }
+
+save_token() {
+  mkdir -p "$STATE_DIR" || return 1
+  (umask 077 && printf '%s\n' "$1" >"$TOKEN_FILE.new") && mv -f "$TOKEN_FILE.new" "$TOKEN_FILE"
 }
 
 signed_in() {
@@ -286,10 +302,16 @@ connect() {
   fi
   if [ -z "$(read_token)" ]; then
     echo "Adding instabox as an orb provider in Amp."
+    local before after
+    before=$(endpoint_token)
     if ! amp orb provider create "$PROVIDER_NAME"; then
       die "Amp did not add the provider. If Amp already has a provider named $PROVIDER_NAME, delete it in Amp's orb settings and run amp-orbs-connect again."
     fi
-    [ -n "$(read_token)" ] || die "Amp added the provider but saved no token on this sandbox"
+    # Only a token that this create saved is the instabox provider's.
+    after=$(endpoint_token)
+    [ -n "$after" ] || die "Amp added the provider but saved no token for $(amp_endpoint) on this sandbox"
+    [ "$after" != "$before" ] || die "Amp saved no new token for $PROVIDER_NAME. Delete $PROVIDER_NAME in Amp's orb settings and run amp-orbs-connect again."
+    save_token "$after" || die "Cannot save the provider token in $STATE_DIR"
   fi
   amp orb provider set-default "$PROVIDER_NAME" || log "Could not make $PROVIDER_NAME your default orb provider. Pick it in Amp."
   sudo -n systemctl restart amp-orb-provider || die "Cannot restart the provider service"
@@ -355,29 +377,6 @@ start() {
   sudo -n systemctl enable --now amp-orb-provider amp-orb-image.timer >/dev/null || die "Cannot start the provider"
 }
 
-# Deletes the import builder and every orb snapshot. Fails when one of them stays, so the
-# provider, which alone knows them, stays too and a second removal can try again.
-purge() {
-  stop
-  local out ids id failed=0
-  out=$(ib get "$BUILDER" --json)
-  case $? in
-    0)
-      if [ -n "$(printf '%s' "$out" | jq -r '.metadata["instabox-import"] // ""')" ]; then
-        ib rm --yes "$BUILDER" >/dev/null || { [ $? = 4 ] || { log "Cannot delete the builder: $(ib_why)"; failed=$((failed + 1)); }; }
-      fi ;;
-    4) ;;
-    *) log "Cannot look up the builder: $(ib_why)"; failed=$((failed + 1)) ;;
-  esac
-  SNAPSHOTS=$(ib snapshot ls --json) || die "Cannot list snapshots: $(ib_why)"
-  ids=$(printf '%s' "$SNAPSHOTS" | jq -r --arg b "$BASE_PREFIX" --arg s "$SNAP_PREFIX" '
-    .[] | select((.name | startswith($b)) or (.name | startswith($s))) | .id') || die "Cannot read the snapshot list"
-  for id in $ids; do
-    ib snapshot rm --yes "$id" >/dev/null || { [ $? = 4 ] || { log "Cannot delete snapshot $id: $(ib_why)"; failed=$((failed + 1)); }; }
-  done
-  [ "$failed" = 0 ] || die "$failed of the orb snapshots and builder are left. Remove Amp orbs again to try again."
-}
-
 unit_state() { systemctl is-active "$1" 2>/dev/null | head -n 1; }
 
 status() {
@@ -409,8 +408,7 @@ case "$1 $2" in
   "connect ") connect ;;
   "status ") status ;;
   "image build") image_build ;;
-  "purge ") purge ;;
   "stop ") stop ;;
   "start ") start ;;
-  *) echo "usage: amp-orbs serve|connect|status|image build|stop|start|purge (or ORB_OPERATION=... amp-orbs)" >&2; exit 2 ;;
+  *) echo "usage: amp-orbs serve|connect|status|image build|stop|start (or ORB_OPERATION=... amp-orbs)" >&2; exit 2 ;;
 esac
