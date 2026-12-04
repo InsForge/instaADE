@@ -2897,6 +2897,18 @@ test("a connected provider shows its orbs and removes only after a confirm", asy
   expect(calls("orbs_remove")).toHaveLength(1);
 });
 
+test("the app reads the provider's status once it lists it, so its key renews", async () => {
+  picked("instabox");
+  show({ ...PRO_ORBS }, [{}]);
+  await screen.findByText("dev-1");
+  expect(calls("orbs_refresh")).toHaveLength(0);
+  cleanup();
+  invoke.mockClear();
+  show({ ...PRO_ORBS }, [{}, PROVIDER]);
+  await screen.findByText("dev-1");
+  await waitFor(() => expect(calls("orbs_refresh")).toHaveLength(1));
+});
+
 test("orb rows open their thread and offer no ADE, power or delete", async () => {
   picked("amp");
   show({ ades: [t3Ade, ampAde], ...PRO_ORBS }, [PROVIDER, ORB]);
