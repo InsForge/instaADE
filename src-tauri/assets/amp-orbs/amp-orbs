@@ -26,7 +26,6 @@ ROLE_ORB=amp-orb
 ID_KEY=amp-orb-id
 BASE_PREFIX=amp-orb-base-
 SNAP_PREFIX=amp-orb-snap-
-BUILDER=amp-orb-builder
 TOKEN_PREFIX=orb-provider-token@
 # What follows a prefix in a snapshot name: the time it was saved, and for a project snapshot a
 # random tag, so two orbs of a project that pause in the same second save two snapshots.
@@ -39,6 +38,9 @@ if [ -r "$ENV_FILE" ]; then
   set +a
 fi
 export INSTABOX_NO_UPDATE_CHECK=1 INSTABOX_QUIET=1 INSTABOX_NO_TELEMETRY=1
+# The sandbox that imports the orb image: InstaADE names it after this provider, so a builder
+# of that name is ours, and no import of the user's ever is.
+BUILDER=${AMP_ORBS_BUILDER:-}
 
 log() { printf 'amp-orbs: %s\n' "$*" >&2; }
 die() { log "$*"; exit 1; }
@@ -390,9 +392,15 @@ image_build() {
   ref=$(cat "$STATE_DIR/orb-image-ref" 2>/dev/null)
   ref=${ref:-${AMP_ORBS_IMAGE:-$IMAGE_DEFAULT}}
   name="$BASE_PREFIX$(date +%s)"
+  if [ -z "$BUILDER" ]; then
+    why="This provider has no builder name yet. Click Repair on the Amp orbs page."
+    write_image_state "$(jq -cn --arg e "$why" --arg f "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      --argjson prev "$(image_state)" '$prev + {status: "failed", error: $e, finishedAt: $f}')"
+    die "$why"
+  fi
   write_image_state "$(jq -cn --arg r "$ref" --arg s "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --argjson prev "$(image_state)" '$prev + {status: "building", ref: $r, startedAt: $s, error: null}')"
-  # A builder left by a stopped import blocks the name: delete it, only if the import made it.
+  # Our builder left by a stopped import blocks its name: delete it, if an import made it.
   if out=$(ib get "$BUILDER" --json); then
     if [ -n "$(printf '%s' "$out" | jq -r '.metadata["instabox-import"] // ""')" ]; then
       ib rm --yes "$BUILDER" >/dev/null || log "Cannot delete the old builder: $(ib_why)"

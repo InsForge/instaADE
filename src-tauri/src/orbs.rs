@@ -32,11 +32,10 @@ pub const KEY_SCOPES: [&str; 6] = [
 pub const KEY_DAYS: u32 = 365;
 /// What the sign-in terminal runs on the provider. Plain, as `ssh::terminal_args` wants.
 pub const CONNECT_COMMAND: &str = "amp-orbs-connect";
-/// What `amp-orbs` names its orb image snapshots, the snapshots of projects and the sandbox
-/// that imports the image, which `instabox snapshot import` marks with `IMPORT_KEY`.
+/// What `amp-orbs` names its orb image snapshots and the snapshots of projects.
 const BASE_PREFIX: &str = "amp-orb-base-";
 const SNAP_PREFIX: &str = "amp-orb-snap-";
-const BUILDER_NAME: &str = "amp-orb-builder";
+/// `instabox snapshot import` marks each sandbox it imports in with this key, the user's too.
 const IMPORT_KEY: &str = "instabox-import";
 /// The size of an orb when the plan allows it: Amp's default orb.
 const ORB_SPEC: (u32, u32) = (4, 8192);
@@ -176,6 +175,20 @@ pub fn renew_due(status: &ProviderStatus, now: chrono::DateTime<chrono::Utc>) ->
         .is_some_and(|t| t.with_timezone(&chrono::Utc) - now < chrono::Duration::days(RENEW_DAYS))
 }
 
+/// The name of the sandbox that imports the orb image for the provider `provider_id`. The
+/// import marks every builder alike (`IMPORT_KEY`), so the name holds the provider's id: the
+/// daily build and removal delete a builder of that name only, never an import of the user's.
+pub fn builder_name(provider_id: &str) -> String {
+    let id: String = provider_id
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut name = format!("amp-orb-builder-{id}");
+    name.truncate(63);
+    name.trim_end_matches('-').to_string()
+}
+
 fn fail(message: impl Into<String>) -> SandboxError {
     SandboxError::Api(api::Error {
         status: 0,
@@ -198,7 +211,8 @@ fn plain_url(url: &str) -> Option<&str> {
 
 /// The script that installs `amp-orbs` and its units on the provider and prints its status.
 /// It reads the key from `AMP_ORBS_KEY`, `AMP_ORBS_KEY_ID` and `AMP_ORBS_KEY_EXPIRES`, which
-/// reach it as exec env: the key is never in the command text.
+/// reach it as exec env: the key is never in the command text. `AMP_ORBS_BUILDER` names the
+/// sandbox that imports the orb image (`builder_name`).
 pub fn install_script(api_url: &str, orb: &MachineSpec) -> String {
     install_script_with(api_url, orb, INSTABOX_CLI)
 }
@@ -225,7 +239,7 @@ fn install_script_with(api_url: &str, orb: &MachineSpec, cli: (&str, &str)) -> S
 /// installs everything and, once all of it worked, puts the new key in place for systemd, which
 /// reads it as root (`EnvironmentFile`).
 const INSTALL_TEMPLATE: &str = r##"set -eu
-: "${AMP_ORBS_KEY:?}" "${AMP_ORBS_KEY_ID:?}"
+: "${AMP_ORBS_KEY:?}" "${AMP_ORBS_KEY_ID:?}" "${AMP_ORBS_BUILDER:?}"
 sudo -n install -d -m 0755 /etc/amp-orbs
 printf 'INSTABOX_API_KEY=%s\n' "$AMP_ORBS_KEY" | sudo -n sh -c 'umask 077 && cat > /etc/amp-orbs/key.new'
 rest=$(mktemp)
@@ -291,6 +305,7 @@ HOME=$home
 PATH=/usr/local/bin:/usr/bin:/bin:$prefix/bin
 __API_LINE__AMP_ORBS_KEY_ID=$AMP_ORBS_KEY_ID
 AMP_ORBS_KEY_EXPIRES=${AMP_ORBS_KEY_EXPIRES:-}
+AMP_ORBS_BUILDER=$AMP_ORBS_BUILDER
 AMP_ORBS_SIZE=__SIZE__
 __AMP_ORBS_EOF__
 for u in amp-orb-provider.service amp-orb-image.service; do
@@ -328,9 +343,8 @@ pub fn find_provider<'a>(
     machines: &'a [Machine],
     org: &str,
 ) -> Result<Option<&'a Machine>, SandboxError> {
-    let mine = machines
-        .iter()
-        .filter(|m| m.org_id == org || m.org_id.is_empty());
+    // Only sandboxes the API says are in `org`: one without an org is in no workspace here.
+    let mine = machines.iter().filter(|m| m.org_id == org);
     if let Some(m) = mine
         .clone()
         .find(|m| role(&m.metadata) == Some(Role::Provider))
@@ -347,9 +361,9 @@ pub fn find_provider<'a>(
 
 /// The orb sandboxes of `org`.
 pub fn orbs_of<'a>(machines: &'a [Machine], org: &'a str) -> impl Iterator<Item = &'a Machine> {
-    machines.iter().filter(move |m| {
-        (m.org_id == org || m.org_id.is_empty()) && role(&m.metadata) == Some(Role::Orb)
-    })
+    machines
+        .iter()
+        .filter(move |m| m.org_id == org && role(&m.metadata) == Some(Role::Orb))
 }
 
 /// `doing`: "set up" or "remove". Both manage a workspace key, which only managers may.
@@ -486,6 +500,7 @@ pub async fn set_up(
             envs: Some(BTreeMap::from([
                 ("AMP_ORBS_KEY".to_string(), key.key.clone()),
                 ("AMP_ORBS_KEY_ID".to_string(), key.api_key.id.clone()),
+                ("AMP_ORBS_BUILDER".to_string(), builder_name(&id)),
                 (
                     "AMP_ORBS_KEY_EXPIRES".to_string(),
                     key.api_key.expires_at.clone().unwrap_or_default(),
@@ -548,15 +563,20 @@ fn orbs_left(n: usize) -> SandboxError {
     ))
 }
 
-/// Deletes the import builder and every orb snapshot of `org`. It uses the user's sign-in,
-/// not the provider's key, so a second removal can do it also once that key is revoked.
-/// Fails when one of them stays.
-async fn purge(client: &Client, org: &str, machines: &[Machine]) -> Result<(), SandboxError> {
-    let in_org = |o: &str| o == org || o.is_empty();
+/// Deletes the import builder `builder` and every orb snapshot of `org`. It uses the user's
+/// sign-in, not the provider's key, so a second removal can do it also once that key is
+/// revoked. Fails when one of them stays.
+async fn purge(
+    client: &Client,
+    org: &str,
+    machines: &[Machine],
+    builder: &str,
+) -> Result<(), SandboxError> {
     let mut left = Vec::new();
-    for m in machines.iter().filter(|m| {
-        in_org(&m.org_id) && m.name == BUILDER_NAME && m.metadata.contains_key(IMPORT_KEY)
-    }) {
+    for m in machines
+        .iter()
+        .filter(|m| m.org_id == org && m.name == builder && m.metadata.contains_key(IMPORT_KEY))
+    {
         if let Err(e) = crate::sandbox::lifecycle::delete(client, &m.id).await {
             left.push(format!("{} ({e})", m.name));
         }
@@ -615,7 +635,7 @@ pub async fn remove(client: &Client, org: &str, provider: &Machine) -> Result<()
         let _ = exec(client, &provider.id, &program("start", STATUS_TIMEOUT_SECS)).await;
         return Err(orbs_left(n));
     }
-    purge(client, org, &machines).await?;
+    purge(client, org, &machines, &builder_name(&provider.id)).await?;
     revoke_all(client, org, &keys).await?;
     crate::sandbox::lifecycle::delete(client, &provider.id).await
 }
@@ -1037,6 +1057,32 @@ mod tests {
         serde_json::from_value(provider_json("running")).unwrap()
     }
 
+    #[test]
+    fn a_sandbox_in_no_workspace_is_neither_the_provider_nor_an_orb() {
+        let no_org = |mut m: serde_json::Value| -> Machine {
+            m["orgId"] = serde_json::json!("");
+            serde_json::from_value(m).unwrap()
+        };
+        let named = machine("u1", PROVIDER_NAME, "running", serde_json::json!({}));
+        let ms = vec![
+            no_org(provider_json("running")),
+            no_org(orb_json("a")),
+            no_org(named),
+        ];
+        assert!(find_provider(&ms, "o1").unwrap().is_none());
+        assert_eq!(orbs_of(&ms, "o1").count(), 0);
+    }
+
+    #[test]
+    fn a_builder_name_holds_the_provider_id() {
+        assert_eq!(builder_name("p1"), "amp-orb-builder-p1");
+        assert_eq!(builder_name("M_Ab.9"), "amp-orb-builder-m-ab-9");
+        let long = builder_name(&"x".repeat(80));
+        assert_eq!(long.len(), 63);
+        assert_eq!(builder_name(&format!("{}_-", "y".repeat(46))).len(), 62);
+        assert!(!builder_name(&format!("{}_-", "y".repeat(46))).ends_with('-'));
+    }
+
     #[tokio::test]
     async fn remove_refuses_while_orbs_exist() {
         let server = MockServer::start().await;
@@ -1097,11 +1143,29 @@ mod tests {
                 provider_json("running"),
                 machine(
                     "b1",
-                    BUILDER_NAME,
+                    &builder_name("p1"),
                     "running",
                     serde_json::json!({IMPORT_KEY: "1"}),
                 ),
                 machine("u1", "dev", "running", serde_json::json!({})),
+                // An import of the user's: the import marks it alike, but its name is not ours.
+                machine(
+                    "u2",
+                    "amp-orb-builder",
+                    "running",
+                    serde_json::json!({IMPORT_KEY: "1"}),
+                ),
+                // Our name, but the API says it is in no workspace.
+                {
+                    let mut m = machine(
+                        "u3",
+                        &builder_name("p1"),
+                        "running",
+                        serde_json::json!({IMPORT_KEY: "1"}),
+                    );
+                    m["orgId"] = serde_json::json!("");
+                    m
+                },
             ],
         )
         .await;
@@ -1133,16 +1197,18 @@ mod tests {
         snapshot_delete(&server, "sn_mine", 0).await;
         Mock::given(method("DELETE"))
             .and(path("/v1/machines/b1"))
-            .respond_with(deleted("b1", BUILDER_NAME))
+            .respond_with(deleted("b1", &builder_name("p1")))
             .expect(1)
             .mount(&server)
             .await;
-        Mock::given(method("DELETE"))
-            .and(path("/v1/machines/u1"))
-            .respond_with(denied())
-            .expect(0)
-            .mount(&server)
-            .await;
+        for id in ["u1", "u2", "u3"] {
+            Mock::given(method("DELETE"))
+                .and(path(format!("/v1/machines/{id}")))
+                .respond_with(denied())
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
         // Both keys go, also one the provider no longer knows.
         revoke(&server, "wkey_1", 1).await;
         revoke(&server, "wkey_0", 1).await;
@@ -1480,6 +1546,19 @@ case "$1" in
           '. + [{id: $i, name: $n, status: "ready", createdAt: $t, sizeLocked: true, source: $b, defaultSpec: $z}]'
         jq -c --arg i "sn-saved-$n" '.[] | select(.id == $i)' "$FAKE/snapshots.json" ;;
       rm) snaps --arg i "$4" 'map(select(.id != $i))' ;;
+      import)
+        # Its builder needs a free name. A finished import leaves no builder.
+        shift 2; name=; builder=
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --name) name=$2; shift ;;
+            --builder-name) builder=$2; shift ;;
+          esac
+          shift
+        done
+        if [ -f "$FAKE/boxes/$builder.json" ]; then echo "conflict (409): sandbox $builder already exists" >&2; exit 1; fi
+        snaps --arg n "$name" '. + [{id: ("sn-" + $n), name: $n, status: "ready", createdAt: "2026-12-04T00:00:00Z", sizeLocked: true}]'
+        echo '{"verified":true,"digest":"sha256:feed"}' ;;
     esac ;;
 esac
 "#;
@@ -2226,6 +2305,95 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
         assert_eq!(saved_token(&fake).as_deref(), Some("aop_staging"));
     }
 
+    fn image_state(fake: &Fake) -> serde_json::Value {
+        let s = std::fs::read_to_string(fake.path().join("state/image.json")).unwrap();
+        serde_json::from_str(&s).unwrap()
+    }
+
+    #[test]
+    fn an_image_build_deletes_only_its_own_builder() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([]));
+        let import = serde_json::json!({"instabox-import": "1"});
+        // Left by a stopped import of ours, and an import of the user's.
+        fake.put_box("amp-orb-builder-p1", "stopped", import.clone());
+        fake.put_box("amp-orb-builder", "running", import);
+        // The name reaches the program as InstaADE installs it: in the env file.
+        let env = fake.path().join("env");
+        std::fs::write(&env, "AMP_ORBS_BUILDER=amp-orb-builder-p1\n").unwrap();
+        ok(&fake.run(
+            &["image", "build"],
+            &[("AMP_ORBS_ENV_FILE", env.to_str().unwrap())],
+        ));
+        assert!(fake.state("amp-orb-builder-p1").is_none());
+        assert_eq!(fake.state("amp-orb-builder").as_deref(), Some("running"));
+        let log = fake.log();
+        assert!(
+            log.contains(&"rm --yes amp-orb-builder-p1".to_string()),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().all(|l| l != "rm --yes amp-orb-builder"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l.starts_with("snapshot import ")
+                && l.ends_with("--builder-name amp-orb-builder-p1 --json")),
+            "{log:?}"
+        );
+        assert_eq!(image_state(&fake)["status"], "ready");
+        assert!(fake.snapshots()[0].starts_with("amp-orb-base-"));
+    }
+
+    #[test]
+    fn an_image_build_keeps_a_sandbox_of_its_builder_name_that_no_import_made() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([]));
+        fake.put_box("amp-orb-builder-p1", "running", serde_json::json!({}));
+        let out = fake.run(
+            &["image", "build"],
+            &[("AMP_ORBS_BUILDER", "amp-orb-builder-p1")],
+        );
+        assert!(!out.status.success());
+        assert_eq!(fake.state("amp-orb-builder-p1").as_deref(), Some("running"));
+        assert!(fake.log().iter().all(|l| !l.starts_with("rm ")));
+        let state = image_state(&fake);
+        assert_eq!(state["status"], "failed");
+        assert!(
+            state["error"].as_str().unwrap().contains("already exists"),
+            "{state}"
+        );
+    }
+
+    #[test]
+    fn an_image_build_without_a_builder_name_asks_for_repair() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([]));
+        fake.put_box(
+            "amp-orb-builder",
+            "running",
+            serde_json::json!({"instabox-import": "1"}),
+        );
+        let out = fake.run(&["image", "build"], &[]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Click Repair"), "{stderr}");
+        assert_eq!(fake.log(), Vec::<String>::new());
+        assert_eq!(fake.state("amp-orb-builder").as_deref(), Some("running"));
+        let state = image_state(&fake);
+        assert_eq!(state["status"], "failed");
+        assert!(
+            state["error"].as_str().unwrap().contains("Repair"),
+            "{state}"
+        );
+    }
+
     #[test]
     fn stop_turns_dispatch_and_image_builds_off() {
         let fake = Fake::new(serde_json::json!([]));
@@ -2339,6 +2507,7 @@ esac
             .env("FAKE_TARBALL", tarball)
             .env("AMP_ORBS_KEY", "ibk_secret")
             .env("AMP_ORBS_KEY_ID", "wkey_1")
+            .env("AMP_ORBS_BUILDER", "amp-orb-builder-p1")
             .output()
             .unwrap();
         let log = std::fs::read_to_string(fake.join("log"))
@@ -2370,6 +2539,10 @@ esac
         let env = std::fs::read_to_string(dir.path().join("env-file")).unwrap();
         assert!(!env.contains("ibk_secret"), "{env}");
         assert!(env.contains("AMP_ORBS_KEY_ID=wkey_1"), "{env}");
+        assert!(
+            env.contains("AMP_ORBS_BUILDER=amp-orb-builder-p1\n"),
+            "{env}"
+        );
         assert!(log.iter().all(|l| !l.contains("ibk_secret")), "{log:?}");
         assert!(log.contains(&"sudo mv -f /etc/amp-orbs/key.new /etc/amp-orbs/key".to_string()));
     }

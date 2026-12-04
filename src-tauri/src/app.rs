@@ -630,6 +630,9 @@ pub struct Data {
     /// that ended meanwhile, such as a setup whose connection the delete cut, shows no error
     /// (`Core::deleted_here`).
     pub deleted: HashSet<String>,
+    /// The Amp orbs setup or removal that runs now: its workspace and its step. One runs at a
+    /// time, in any workspace; the view shows its step only while that workspace is selected.
+    pub orbs_flow: Option<(String, crate::orbs::OrbsStep)>,
 }
 
 impl Data {
@@ -1001,6 +1004,16 @@ impl AppState {
         self.sizes = sizes_for(&orgs, org_id.as_deref(), me);
         self.sleep_choices = view::sleep_choices(me, tier == "free");
         self.orbs.allowed = tier != "free" && self.sleep_choices.iter().any(|c| c.seconds == 0);
+        if self.org_id != org_id {
+            // They were the other workspace's: its refresh reads this one's.
+            self.orbs.provider_id = None;
+            self.orbs.status = None;
+        }
+        self.orbs.step = d
+            .orbs_flow
+            .as_ref()
+            .filter(|(o, _)| Some(o) == org_id.as_ref())
+            .map(|(_, step)| *step);
         self.sandboxes = sandbox_views(d, org_id.as_deref(), now);
         self.snapshots = snapshot_views(&d.snapshots, &d.templates, org_id.as_deref());
         self.tier = tier;
@@ -1091,6 +1104,20 @@ impl StepsShown {
 }
 
 impl Inner {
+    /// Whether `org` is the selected workspace.
+    fn selects(&self, org: &str) -> bool {
+        self.state.org_id.as_deref() == Some(org)
+    }
+
+    /// Sets, or with `None` ends, the step of the Amp orbs flow in workspace `org`. The view
+    /// shows it while `org` is selected (`AppState::apply`).
+    fn orbs_step(&mut self, org: &str, step: Option<crate::orbs::OrbsStep>) {
+        self.data.orbs_flow = step.map(|s| (org.to_string(), s));
+        if self.selects(org) {
+            self.state.orbs.step = step;
+        }
+    }
+
     fn rebuild(&mut self) {
         self.state.apply(&self.data, Utc::now());
         // A step whose sandbox left the list, such as after a workspace switch, holds the
@@ -5321,9 +5348,9 @@ impl Core {
             crate::orbs::OrbsStep::Creating
         };
         let busy = self.update_in(account, |i| {
-            let busy = i.state.orbs.step.is_some();
+            let busy = i.data.orbs_flow.is_some();
             if !busy {
-                i.state.orbs.step = Some(first);
+                i.orbs_step(&org, Some(first));
             }
             busy
         });
@@ -5351,12 +5378,13 @@ impl Core {
         sizes: &[crate::api::MachineSpec],
     ) -> Res<(String, bool)> {
         let progress = |s| {
-            self.update_in(account, |i| i.state.orbs.step = Some(s));
+            self.update_in(account, |i| i.orbs_step(org, Some(s)));
         };
         let r = crate::orbs::set_up(client, org, self.base.as_str(), sizes, progress).await;
         self.update_in(account, |i| {
-            i.state.orbs.step = None;
-            if let Ok(done) = &r {
+            i.orbs_step(org, None);
+            // After a switch to another workspace, its view keeps out of this one's.
+            if let (Ok(done), true) = (&r, i.selects(org)) {
                 i.state.orbs.provider_id = Some(done.provider_id.clone());
                 i.state.orbs.status = done.status.clone();
             }
@@ -5391,16 +5419,26 @@ impl Core {
         let renew = status
             .as_ref()
             .is_some_and(|s| crate::orbs::renew_due(s, Utc::now()));
-        self.update_in(account, |i| {
-            i.state.orbs.provider_id = Some(provider.id.clone());
-            i.state.orbs.status = status;
+        // The user may have picked another workspace while the provider answered: then this
+        // status is not that workspace's, and its key is renewed at a later refresh.
+        let here = self.update_in(account, |i| {
+            let here = i.selects(&org);
+            if here {
+                i.state.orbs.provider_id = Some(provider.id.clone());
+                i.state.orbs.status = status;
+            }
+            here
         });
-        if renew {
-            let (client, account, org, sizes) = self.orbs_context()?;
+        if renew && here == Some(true) {
+            // orbs_context reads the selected workspace and its sizes: renew only in `org`.
+            let (client, account, selected, sizes) = self.orbs_context()?;
+            if selected != org {
+                return Ok(());
+            }
             let free = self.update_in(account, |i| {
-                let free = i.state.orbs.step.is_none();
+                let free = i.data.orbs_flow.is_none() && i.selects(&org);
                 if free {
-                    i.state.orbs.step = Some(crate::orbs::OrbsStep::Installing);
+                    i.orbs_step(&org, Some(crate::orbs::OrbsStep::Installing));
                 }
                 free
             });
@@ -5452,9 +5490,9 @@ impl Core {
             return self.settle(Err(ErrorView::other("Amp orbs are not set up here")));
         };
         let busy = self.update_in(account, |i| {
-            let busy = i.state.orbs.step.is_some();
+            let busy = i.data.orbs_flow.is_some();
             if !busy {
-                i.state.orbs.step = Some(crate::orbs::OrbsStep::Removing);
+                i.orbs_step(&org, Some(crate::orbs::OrbsStep::Removing));
             }
             busy
         });
@@ -5467,8 +5505,8 @@ impl Core {
             .await
             .map_err(ErrorView::from);
         self.update_in(account, |i| {
-            i.state.orbs.step = None;
-            if r.is_ok() {
+            i.orbs_step(&org, None);
+            if r.is_ok() && i.selects(&org) {
                 i.state.orbs.provider_id = None;
                 i.state.orbs.status = None;
             }
@@ -6368,6 +6406,7 @@ mod tests {
             repos: HashMap::new(),
             deleting: HashMap::new(),
             deleted: HashSet::new(),
+            orbs_flow: None,
         }
     }
 
@@ -12613,6 +12652,152 @@ mod tests {
         let status = s.status.unwrap();
         assert_eq!(status.key_id.as_deref(), Some("wkey_1"));
         assert!(!status.connected());
+    }
+
+    /// `orbs_server` for a provider whose key renews now, in workspace org-me of a user who
+    /// also has the paid workspace org-team. The provider answers its status after `delay`.
+    async fn orbs_renew_server(delay: std::time::Duration) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let md = serde_json::json!({"instabox-role": "amp-orb-provider"});
+        let (server, base) = cmux_server(md).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "userId": 7, "login": "alex", "alwaysOnAllowed": true,
+                "idleChoicesSeconds": [300, 1800],
+                "allowedSpecs": [{"vcpus": 2, "memMiB": 4096}, {"vcpus": 4, "memMiB": 8192}],
+                "org": {"id": "org-me", "tier": "pro", "kind": "personal"}
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for org in ["org-me", "org-team"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v1/orgs/{org}/keys")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": []})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(format!("/v1/orgs/{org}/keys")))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "apiKey": {"id": "wkey_2", "expiresAt": "2027-12-03T00:00:00Z"}, "key": "ibk_new"
+                })))
+                .mount(&server)
+                .await;
+        }
+        let soon = (Utc::now() + chrono::Duration::days(5)).to_rfc3339();
+        let due = format!(
+            r#"{{"version":1,"signedIn":true,"tokenSaved":true,"service":"active","image":{{"status":"ready"}},"keyId":"wkey_1","keyExpires":"{soon}"}}"#
+        );
+        for (marker, wait) in [
+            ("amp-orbs status; fi", delay),
+            ("set -eu", std::time::Duration::ZERO),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains(marker))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({
+                            "stdout": format!("{due}\n"), "stderr": "", "exitCode": 0
+                        }))
+                        .set_delay(wait),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        (server, base)
+    }
+
+    /// The user's workspaces: org-me with the provider, and the paid org-team.
+    fn two_workspaces(core: &Arc<Core>) {
+        core.update(|i| {
+            i.data.orgs = ["org-me", "org-team"]
+                .iter()
+                .map(|id| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "name": id, "tier": "pro", "personal": *id == "org-me"
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            i.rebuild();
+        });
+    }
+
+    #[tokio::test]
+    async fn a_due_key_renews_in_its_own_workspace() {
+        let (server, base) = orbs_renew_server(std::time::Duration::ZERO).await;
+        let (core, _) = amp_core(&base, true);
+        core.update(|i| i.data.me = None);
+        core.refresh(false).await;
+        two_workspaces(&core);
+        core.orbs_refresh().await.unwrap();
+        let r = requests(&server).await;
+        assert!(r.iter().any(|x| x == "POST /v1/orgs/org-me/keys"), "{r:?}");
+        assert!(!r.iter().any(|x| x.contains("org-team")), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_ends_in_another_workspace_renews_and_shows_nothing_there() {
+        let (server, base) = orbs_renew_server(std::time::Duration::from_millis(400)).await;
+        let (core, _) = amp_core(&base, true);
+        core.update(|i| i.data.me = None);
+        core.refresh(false).await;
+        two_workspaces(&core);
+        let refresh = tokio::spawn({
+            let core = core.clone();
+            async move { core.orbs_refresh().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        core.switch_org("org-team").unwrap();
+        refresh.await.unwrap().unwrap();
+        let r = requests(&server).await;
+        assert!(
+            !r.iter()
+                .any(|x| x.contains("/keys") && x.starts_with("POST")),
+            "no key is minted: {r:?}"
+        );
+        let installs = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|q| String::from_utf8_lossy(&q.body).contains("set -eu"))
+            .count();
+        assert_eq!(installs, 0, "nothing is installed");
+        let s = core.state();
+        assert_eq!(s.org_id.as_deref(), Some("org-team"));
+        assert_eq!(s.orbs.status, None, "org-me's status stays out of org-team");
+        assert_eq!(s.orbs.provider_id, None);
+        assert_eq!(s.orbs.step, None);
+    }
+
+    #[tokio::test]
+    async fn a_setup_shows_its_steps_only_in_its_workspace() {
+        let (_server, base) = orbs_server(serde_json::json!({}), "pro", ORBS_NOT_SIGNED_IN).await;
+        let (core, _) = amp_core(&base, true);
+        core.update(|i| i.data.me = None);
+        core.refresh(false).await;
+        two_workspaces(&core);
+        core.update(|i| i.orbs_step("org-me", Some(crate::orbs::OrbsStep::Installing)));
+        assert_eq!(
+            core.state().orbs.step,
+            Some(crate::orbs::OrbsStep::Installing)
+        );
+        core.switch_org("org-team").unwrap();
+        assert_eq!(core.state().orbs.step, None);
+        let e = core.orbs_set_up().await.unwrap_err();
+        assert!(e.message.contains("already"), "one flow at a time: {e:?}");
+        core.switch_org("org-me").unwrap();
+        assert_eq!(
+            core.state().orbs.step,
+            Some(crate::orbs::OrbsStep::Installing)
+        );
     }
 
     #[tokio::test]
