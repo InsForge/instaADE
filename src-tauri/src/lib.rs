@@ -12,6 +12,7 @@ pub mod github;
 pub mod login;
 pub mod mcp;
 pub mod old_app;
+pub mod orbs;
 pub mod process;
 pub mod repos;
 pub mod sandbox;

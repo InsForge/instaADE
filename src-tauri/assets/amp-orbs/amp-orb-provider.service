@@ -1,0 +1,17 @@
+[Unit]
+Description=Amp orbs provider for instabox
+After=network-online.target instabox-data-init.service
+Wants=network-online.target
+RequiresMountsFor=/data
+StartLimitIntervalSec=0
+
+[Service]
+User=__USER__
+EnvironmentFile=/etc/amp-orbs/env
+WorkingDirectory=__HOME__
+ExecStart=/usr/local/bin/amp-orbs serve
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

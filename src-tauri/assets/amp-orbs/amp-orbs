@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+# amp-orbs: runs Amp orbs on instabox sandboxes. InstaADE installs it on the provider sandbox.
+#
+#   amp-orbs                 with ORB_OPERATION set: Amp's dispatch (spawn, pause, delete)
+#   amp-orbs serve           runs `amp orb provider` with this program as its dispatch
+#   amp-orbs connect         signs in to Amp and adds this sandbox as an orb provider
+#   amp-orbs status          prints one JSON line for InstaADE
+#   amp-orbs image build     imports Amp's orb image as the base snapshot of new orbs
+#   amp-orbs purge           deletes the orb snapshots before the provider goes away
+#
+# Every instabox call reads /dev/null: exec refuses piped input, and Amp's pipes are not ours.
+# Bash 3.2 compatible (the tests run on macOS).
+
+set -o pipefail
+
+VERSION=1
+ENV_FILE=${AMP_ORBS_ENV_FILE:-/etc/amp-orbs/env}
+STATE_DIR=${AMP_ORBS_STATE_DIR:-/var/lib/amp-orbs}
+POLL=${AMP_ORBS_POLL:-2}
+SELF=${AMP_ORBS_SELF:-/usr/local/bin/amp-orbs}
+IMAGE_DEFAULT=us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest
+PROVIDER_NAME=instabox
+ROLE_KEY=instabox-role
+ROLE_ORB=amp-orb
+ID_KEY=amp-orb-id
+BASE_PREFIX=amp-orb-base-
+SNAP_PREFIX=amp-orb-snap-
+BUILDER=amp-orb-builder
+TOKEN_PREFIX=orb-provider-token@
+
+if [ -r "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+export INSTABOX_NO_UPDATE_CHECK=1 INSTABOX_QUIET=1 INSTABOX_NO_TELEMETRY=1
+
+log() { printf 'amp-orbs: %s\n' "$*" >&2; }
+die() { log "$*"; exit 1; }
+
+# ib runs the instabox CLI. Its stderr goes to $IB_ERR, so a failure can say why.
+IB_ERR=$(mktemp "${TMPDIR:-/tmp}/amp-orbs.XXXXXX") || exit 1
+trap 'rm -f "$IB_ERR"' EXIT
+ib() { instabox "$@" </dev/null 2>"$IB_ERR"; }
+ib_why() { tail -n 3 "$IB_ERR" | tr '\n' ' ' | sed 's/ *$//'; }
+
+# --- the orb's sandbox ---------------------------------------------------------------------
+
+orb_name() { printf '%s' "$ORB_ID" | tr 'A-Z' 'a-z'; }
+
+# lookup sets BOX_ID and BOX_STATE. Returns 1 when there is no such sandbox. A sandbox of that
+# name that is not this orb is never touched.
+lookup() {
+  local out rc
+  out=$(ib get "$NAME" --json)
+  rc=$?
+  if [ "$rc" = 4 ]; then BOX_ID=; BOX_STATE=; return 1; fi
+  [ "$rc" = 0 ] || die "Cannot read sandbox $NAME: $(ib_why)"
+  local role id
+  role=$(printf '%s' "$out" | jq -r --arg k "$ROLE_KEY" '.metadata[$k] // ""')
+  id=$(printf '%s' "$out" | jq -r --arg k "$ID_KEY" '.metadata[$k] // ""')
+  if [ "$role" != "$ROLE_ORB" ] || [ "$id" != "$ORB_ID" ]; then
+    die "Sandbox $NAME exists and is not this orb. Rename or delete it."
+  fi
+  BOX_ID=$(printf '%s' "$out" | jq -r '.id')
+  BOX_STATE=$(printf '%s' "$out" | jq -r '.state')
+  return 0
+}
+
+past_deadline() { [ "$SECONDS" -ge "$DEADLINE" ]; }
+
+# settle waits while the sandbox is changing state. Returns 1 when it is gone.
+settle() {
+  while :; do
+    case "$BOX_STATE" in
+      creating|starting|resuming|suspending|stopping) ;;
+      *) return 0 ;;
+    esac
+    past_deadline && die "Sandbox $NAME is still $BOX_STATE"
+    sleep "$POLL"
+    lookup || return 1
+  done
+}
+
+# snap_prefix prints the name prefix of the snapshots that hold Amp project snapshot $1.
+snap_prefix() {
+  local id=$1 clean max=101
+  clean=$(printf '%s' "$id" | tr -c 'A-Za-z0-9._-' '-')
+  if [ "$clean" != "$id" ] || [ "${#clean}" -gt "$max" ]; then
+    local sum
+    sum=$(printf '%s' "$id" | cksum | awk '{printf "%08x", $1}')
+    clean="${clean:0:92}-$sum"
+  fi
+  printf '%s%s-' "$SNAP_PREFIX" "$clean"
+}
+
+# newest prints "id sizeLocked" of the newest ready snapshot named $1 plus 10-13 digits.
+newest() {
+  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$1" '
+    [ .[] | select(.status == "ready" and (.name | startswith($p))
+        and (.name[($p | length):] | test("^[0-9]{10,13}$"))) ]
+    | sort_by(.createdAt, .name) | last // empty
+    | "\(.id) \(.sizeLocked // false)"'
+}
+
+# source_snapshot sets SRC_ID and SRC_LOCKED: the newest project snapshot of the thread, or the
+# newest base snapshot.
+source_snapshot() {
+  SNAPSHOTS=$(ib snapshot ls --json) || die "Cannot list snapshots: $(ib_why)"
+  local pick=
+  if [ -n "$ORB_SNAPSHOT_ID" ]; then pick=$(newest "$(snap_prefix "$ORB_SNAPSHOT_ID")"); fi
+  [ -n "$pick" ] || pick=$(newest "$BASE_PREFIX")
+  [ -n "$pick" ] || die "No orb image yet. It builds after setup and takes about 5 minutes."
+  SRC_ID=${pick%% *}
+  SRC_LOCKED=${pick#* }
+}
+
+create_orb() {
+  source_snapshot
+  local size=${AMP_ORBS_SIZE:-4/8192}
+  set -- create --name "$NAME" --snapshot "$SRC_ID" --user user --auto-suspend 0 \
+    --meta "$ROLE_KEY=$ROLE_ORB" --meta "$ID_KEY=$ORB_ID" --no-vault --ready-timeout 240s --json
+  if [ "$SRC_LOCKED" != true ]; then set -- "$@" --vcpus "${size%/*}" --mem-mib "${size#*/}"; fi
+  log "Creating $NAME"
+  if ! ib "$@" >/dev/null; then
+    # Another job may have made it first: the lookup decides.
+    local why
+    why=$(ib_why)
+    lookup || die "Cannot create sandbox $NAME: $why"
+  fi
+}
+
+record_image() {
+  # Amp says which image its orbs want; the next image build uses it.
+  [ -n "$ORB_IMAGE" ] || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null && printf '%s\n' "$ORB_IMAGE" >"$STATE_DIR/orb-image-ref" 2>/dev/null
+  return 0
+}
+
+spawn() {
+  [ -n "$ORB_TOKEN" ] || die "ORB_TOKEN is missing"
+  record_image
+  local created=0
+  lookup
+  while [ "$BOX_STATE" != running ]; do
+    past_deadline && die "Sandbox $NAME did not start in time"
+    case "$BOX_STATE" in
+      "")
+        [ "$created" = 0 ] || die "Sandbox $NAME went away after it was created"
+        created=1
+        create_orb ;;
+      suspended)
+        log "Resuming $NAME"
+        ib resume "$BOX_ID" --no-vault >/dev/null || die "Cannot resume $NAME: $(ib_why)" ;;
+      stopped)
+        log "Starting $NAME"
+        ib start "$BOX_ID" --no-vault >/dev/null || die "Cannot start $NAME: $(ib_why)" ;;
+      creating|starting|resuming|suspending|stopping)
+        settle || continue
+        continue ;;
+      error)
+        [ "$created" = 0 ] || die "The new sandbox $NAME failed"
+        log "Deleting failed sandbox $NAME"
+        ib rm --yes "$BOX_ID" >/dev/null || die "Cannot delete failed sandbox $NAME: $(ib_why)" ;;
+      *)
+        die "Sandbox $NAME is $BOX_STATE" ;;
+    esac
+    lookup
+  done
+  ib exec "$BOX_ID" --timeout 60 -- 'test "$(id -un)" = user && sudo -n hostname localhost && sudo -n mkdir -p /home/user && sudo -n chown user /home/user && test -w /home/user' >/dev/null \
+    || die "Sandbox $NAME is not ready for Amp: $(ib_why)"
+  set -- exec "$BOX_ID" --background --env "ORB_TOKEN=$ORB_TOKEN"
+  if [ -n "$AMP_URL" ]; then set -- "$@" --env "AMP_URL=$AMP_URL"; fi
+  log "Starting Amp in $NAME"
+  ib "$@" -- 'cd /home/user && HOME=/home/user exec /usr/local/bin/amp orb bootstrap >>/home/user/.amp-bootstrap.log 2>&1' >/dev/null \
+    || die "Cannot start Amp in $NAME: $(ib_why)"
+}
+
+save_snapshot() {
+  local prefix name status
+  prefix=$(snap_prefix "$ORB_SNAPSHOT_ID")
+  name="$prefix$(date +%s)"
+  log "Saving $name"
+  if ! ib snapshot save "$BOX_ID" --name "$name" --no-wait --json >/dev/null; then
+    grep -Eqi "409|conflict|already exists" "$IB_ERR" || die "Cannot save snapshot $name: $(ib_why)"
+  fi
+  while :; do
+    SNAPSHOTS=$(ib snapshot ls --json) || die "Cannot list snapshots: $(ib_why)"
+    status=$(printf '%s' "$SNAPSHOTS" | jq -r --arg n "$name" '[.[] | select(.name == $n)][0].status // "missing"')
+    case "$status" in
+      ready) break ;;
+      pending|creating|missing) ;;
+      *) die "Snapshot $name is $status" ;;
+    esac
+    past_deadline && die "Snapshot $name is not ready in time"
+    sleep "$POLL"
+  done
+  # Keep the newest one of this project.
+  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$prefix" --arg n "$name" '
+    .[] | select((.name | startswith($p)) and .name != $n
+      and (.name[($p | length):] | test("^[0-9]{10,13}$"))
+      and (.status == "ready" or .status == "failed")) | .id' |
+    while read -r old; do
+      [ -n "$old" ] || continue
+      ib snapshot rm --yes "$old" >/dev/null || log "Cannot delete old snapshot $old: $(ib_why)"
+    done
+}
+
+pause() {
+  lookup || return 0
+  settle || return 0
+  if [ -n "$ORB_SNAPSHOT_ID" ]; then
+    if [ "$BOX_STATE" = suspended ]; then
+      # instabox cannot save a paused sandbox: wake it, save, pause it again.
+      log "Resuming $NAME to save it"
+      ib resume "$BOX_ID" --no-vault >/dev/null || die "Cannot resume $NAME: $(ib_why)"
+      lookup || return 0
+      settle || return 0
+    fi
+    save_snapshot
+  fi
+  if [ "$BOX_STATE" = running ]; then
+    log "Pausing $NAME"
+    ib suspend "$BOX_ID" >/dev/null || die "Cannot pause $NAME: $(ib_why)"
+  fi
+}
+
+delete() {
+  lookup || return 0
+  log "Deleting $NAME"
+  ib rm --yes "$BOX_ID" >/dev/null || die "Cannot delete $NAME: $(ib_why)"
+}
+
+dispatch() {
+  [ -n "$ORB_ID" ] || die "ORB_ID is missing"
+  NAME=$(orb_name)
+  case "$NAME" in
+    amp-[a-z0-9]*) ;;
+    *) die "ORB_ID $ORB_ID is not an orb ID" ;;
+  esac
+  printf '%s' "$NAME" | grep -Eq '^[a-z0-9][a-z0-9-]{0,62}$' || die "ORB_ID $ORB_ID is not an orb ID"
+  case "$ORB_OPERATION" in
+    spawn) DEADLINE=280; spawn ;;
+    pause) if [ -n "$ORB_SNAPSHOT_ID" ]; then DEADLINE=580; else DEADLINE=280; fi; pause ;;
+    delete) DEADLINE=280; delete ;;
+    *) die "Unknown ORB_OPERATION $ORB_OPERATION" ;;
+  esac
+}
+
+# --- the provider ----------------------------------------------------------------------------
+
+secrets_file() { printf '%s/.local/share/amp/secrets.json' "$HOME"; }
+
+read_token() {
+  local f
+  f=$(secrets_file)
+  [ -r "$f" ] || return 0
+  jq -r --arg p "$TOKEN_PREFIX" \
+    'to_entries | map(select(.key | startswith($p))) | .[0].value // empty' "$f" 2>/dev/null
+}
+
+signed_in() {
+  command -v amp >/dev/null 2>&1 || return 1
+  amp account list --json </dev/null 2>/dev/null | jq -e '[.accounts[]? | select(.active)] | length > 0' >/dev/null 2>&1
+}
+
+serve() {
+  local token
+  token=$(read_token)
+  if [ -z "$token" ]; then
+    log "Not connected to Amp. Run amp-orbs-connect in a terminal on this sandbox."
+    sleep 60
+    exit 1
+  fi
+  export AMP_ORB_PROVIDER_TOKEN=$token
+  exec amp orb provider "$SELF"
+}
+
+connect() {
+  echo "Connecting this sandbox to Amp."
+  if ! signed_in; then
+    echo "Sign in to Amp in your browser."
+    amp login || die "Amp sign-in did not finish"
+  fi
+  if [ -z "$(read_token)" ]; then
+    echo "Adding instabox as an orb provider in Amp."
+    if ! amp orb provider create "$PROVIDER_NAME"; then
+      die "Amp did not add the provider. If Amp already has a provider named $PROVIDER_NAME, delete it in Amp's orb settings and run amp-orbs-connect again."
+    fi
+    [ -n "$(read_token)" ] || die "Amp added the provider but saved no token on this sandbox"
+  fi
+  amp orb provider set-default "$PROVIDER_NAME" || log "Could not make $PROVIDER_NAME your default orb provider. Pick it in Amp."
+  sudo -n systemctl restart amp-orb-provider || die "Cannot restart the provider service"
+  echo
+  echo "Connected. instabox is your orb provider in Amp. You can close this window."
+}
+
+image_state() {
+  local f="$STATE_DIR/image.json"
+  [ -r "$f" ] && cat "$f" || printf '{}'
+}
+
+write_image_state() {
+  mkdir -p "$STATE_DIR" || return 1
+  printf '%s\n' "$1" >"$STATE_DIR/image.json.new" && mv -f "$STATE_DIR/image.json.new" "$STATE_DIR/image.json"
+}
+
+image_build() {
+  local ref name out why now
+  ref=$(cat "$STATE_DIR/orb-image-ref" 2>/dev/null)
+  ref=${ref:-${AMP_ORBS_IMAGE:-$IMAGE_DEFAULT}}
+  name="$BASE_PREFIX$(date +%s)"
+  write_image_state "$(jq -cn --arg r "$ref" --arg s "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson prev "$(image_state)" '$prev + {status: "building", ref: $r, startedAt: $s, error: null}')"
+  # A builder left by a stopped import blocks the name: delete it, only if the import made it.
+  if out=$(ib get "$BUILDER" --json); then
+    if [ -n "$(printf '%s' "$out" | jq -r '.metadata["instabox-import"] // ""')" ]; then
+      ib rm --yes "$BUILDER" >/dev/null || log "Cannot delete the old builder: $(ib_why)"
+    fi
+  fi
+  log "Importing $ref as $name"
+  out=$(ib snapshot import "$ref" --name "$name" --no-entrypoint --platform linux/amd64 \
+    --builder-name "$BUILDER" --json)
+  if [ $? != 0 ] || [ "$(printf '%s' "$out" | jq -r '.verified // false' 2>/dev/null)" != true ]; then
+    why=$(ib_why)
+    write_image_state "$(jq -cn --arg e "${why:-the import failed}" --arg f "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      --argjson prev "$(image_state)" '$prev + {status: "failed", error: $e, finishedAt: $f}')"
+    die "The orb image did not build: ${why:-the import failed}"
+  fi
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  write_image_state "$(jq -cn --arg s "$name" --arg f "$now" --arg r "$ref" \
+    --arg d "$(printf '%s' "$out" | jq -r '.digest // ""')" \
+    '{status: "ready", snapshot: $s, finishedAt: $f, ref: $r, digest: $d, error: null}')"
+  # Delete older base snapshots.
+  SNAPSHOTS=$(ib snapshot ls --json) || return 0
+  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$BASE_PREFIX" --arg n "$name" '
+    .[] | select((.name | startswith($p)) and .name != $n
+      and (.name[($p | length):] | test("^[0-9]{10,13}$"))
+      and .status != "pending" and .status != "creating") | .id' |
+    while read -r old; do
+      [ -n "$old" ] || continue
+      ib snapshot rm --yes "$old" >/dev/null || log "Cannot delete old image $old: $(ib_why)"
+    done
+}
+
+purge() {
+  sudo -n systemctl disable --now amp-orb-provider amp-orb-image.timer >/dev/null 2>&1
+  sudo -n systemctl stop amp-orb-image >/dev/null 2>&1
+  local out
+  if out=$(ib get "$BUILDER" --json); then
+    if [ -n "$(printf '%s' "$out" | jq -r '.metadata["instabox-import"] // ""')" ]; then
+      ib rm --yes "$BUILDER" >/dev/null || log "Cannot delete the builder: $(ib_why)"
+    fi
+  fi
+  SNAPSHOTS=$(ib snapshot ls --json) || die "Cannot list snapshots: $(ib_why)"
+  printf '%s' "$SNAPSHOTS" | jq -r --arg b "$BASE_PREFIX" --arg s "$SNAP_PREFIX" '
+    .[] | select((.name | startswith($b)) or (.name | startswith($s))) | .id' |
+    while read -r id; do
+      [ -n "$id" ] || continue
+      ib snapshot rm --yes "$id" >/dev/null || log "Cannot delete snapshot $id: $(ib_why)"
+    done
+}
+
+unit_state() { systemctl is-active "$1" 2>/dev/null | head -n 1; }
+
+status() {
+  local signed=false saved=false service image building
+  signed_in && signed=true
+  [ -n "$(read_token)" ] && saved=true
+  service=$(unit_state amp-orb-provider)
+  image=$(image_state)
+  building=$(unit_state amp-orb-image)
+  if [ "$building" = active ] || [ "$building" = activating ]; then
+    image=$(printf '%s' "$image" | jq -c '. + {status: "building"}')
+  fi
+  jq -cn --arg v "$VERSION" --argjson signed "$signed" --argjson saved "$saved" \
+    --arg service "${service:-unknown}" --argjson image "$image" \
+    --arg keyId "${AMP_ORBS_KEY_ID:-}" --arg keyExpires "${AMP_ORBS_KEY_EXPIRES:-}" '{
+      version: ($v | tonumber), signedIn: $signed, tokenSaved: $saved, service: $service,
+      image: {status: ($image.status // "none"), snapshot: ($image.snapshot // null),
+        finishedAt: ($image.finishedAt // null), error: ($image.error // null)},
+      keyId: (if $keyId == "" then null else $keyId end),
+      keyExpires: (if $keyExpires == "" then null else $keyExpires end)}'
+}
+
+if [ $# = 0 ] && [ -n "$ORB_OPERATION" ]; then
+  dispatch
+  exit $?
+fi
+case "$1 $2" in
+  "serve ") serve ;;
+  "connect ") connect ;;
+  "status ") status ;;
+  "image build") image_build ;;
+  "purge ") purge ;;
+  *) echo "usage: amp-orbs serve|connect|status|image build|purge (or ORB_OPERATION=... amp-orbs)" >&2; exit 2 ;;
+esac
