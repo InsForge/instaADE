@@ -3,7 +3,8 @@ import type { KeyboardEvent, ReactNode } from "react";
 import { openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
-import { BUSY, copyText, isAsleep, isFree } from "./common";
+import { threadUrl } from "./AmpOrbs";
+import { BUSY, copyText, isAsleep, isFree, openExternal } from "./common";
 import type { Run } from "./common";
 import { Check, ChevronDown, ChevronRight } from "./icons";
 import type { AdeId, AppState, SandboxView } from "./types";
@@ -21,6 +22,8 @@ interface Props {
   onConnect: (id: string, ade: AdeId) => void;
   onCopied: () => void;
   onDelete: (s: SandboxView) => void;
+  /** Opens the Amp orbs page. */
+  onOrbs: () => void;
   onClose: () => void;
 }
 
@@ -37,7 +40,7 @@ function Item({ children, onClick, disabled, danger }: { children: ReactNode; on
 
 const Sep = () => <div className="menu-sep" role="separator" />;
 
-export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onDelete, onClose }: Props) {
+export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onDelete, onOrbs, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const hint = useId();
   const [sub, setSub] = useState<"size" | "sleep" | null>(null);
@@ -127,7 +130,9 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
   const free = isFree(s, state.tier);
   // Plain Instabox has no ADE actions. T3 pairs from this computer: Pair again and Reinstall
   // need that pairing; cmux has neither.
-  const ade = mode === "instabox" ? null : mode;
+  // Amp runs the sandboxes of Amp orbs: no ADE, power, size, auto sleep or delete here.
+  const ade = mode === "instabox" || s.role ? null : mode;
+  const thread = s.role === "ampOrb" ? threadUrl(s.name) : null;
   const has = !!ade && hasAde(s, ade);
   const paired = !!ade && pairs(ade) && has && s.connected;
   const copySsh = () => {
@@ -173,10 +178,30 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
         </Item>
       )}
       {paired && <Item onClick={() => act(() => pairAgain(s.id))}>Pair again</Item>}
-      {ade && <Sep />}
-      {s.state === "running" && <Item onClick={() => act(() => pause(s.id))}>Pause</Item>}
-      {isAsleep(s) && <Item onClick={() => act(() => resume(s.id))}>Resume</Item>}
-      {subItem("size", "Resize", s.size)}
+      {s.role === "ampOrbProvider" && (
+        <Item
+          onClick={() => {
+            close(false);
+            onOrbs();
+          }}
+        >
+          Amp orbs status
+        </Item>
+      )}
+      {thread && (
+        <Item
+          onClick={() => {
+            close(true);
+            openExternal(thread);
+          }}
+        >
+          Open thread in Amp
+        </Item>
+      )}
+      {(ade || s.role) && <Sep />}
+      {!s.role && s.state === "running" && <Item onClick={() => act(() => pause(s.id))}>Pause</Item>}
+      {!s.role && isAsleep(s) && <Item onClick={() => act(() => resume(s.id))}>Resume</Item>}
+      {!s.role && subItem("size", "Resize", s.size)}
       {sub === "size" && (
         <div role="group" aria-label="Sizes" className="menu-sub">
           <p id={hint} className="menu-hint">
@@ -200,7 +225,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           })}
         </div>
       )}
-      {subItem("sleep", "Auto sleep", s.autoSleep.label)}
+      {!s.role && subItem("sleep", "Auto sleep", s.autoSleep.label)}
       {sub === "sleep" && (
         <div role="group" aria-label="Auto sleep choices" className="menu-sub">
           {state.sleepChoices.map((c) => {
@@ -223,11 +248,13 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       <Sep />
       <Item onClick={copySsh}>Copy SSH command</Item>
       <Item onClick={() => act(() => openSsh(s.id))}>Open in Terminal</Item>
-      <Sep />
+      {!s.role && <Sep />}
       {paired && !s.desktopBehind && <Item onClick={() => act(() => reinstallT3(s.id))}>Reinstall T3</Item>}
-      <Item danger onClick={() => (confirmDelete ? remove() : setConfirmDelete(true))}>
-        {confirmDelete ? "Confirm delete" : "Delete sandbox"}
-      </Item>
+      {!s.role && (
+        <Item danger onClick={() => (confirmDelete ? remove() : setConfirmDelete(true))}>
+          {confirmDelete ? "Confirm delete" : "Delete sandbox"}
+        </Item>
+      )}
     </div>
   );
 }

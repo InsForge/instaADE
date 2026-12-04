@@ -185,6 +185,34 @@ pub async fn set_auto_sleep(core: Shared<'_>, id: String, seconds: i64) -> Res<(
     core.inner().clone().set_auto_sleep(&id, seconds).await
 }
 
+/// Sets Amp orbs up in the selected workspace, or repairs them.
+#[tauri::command]
+pub async fn orbs_set_up(core: Shared<'_>) -> Res<()> {
+    core.inner().clone().orbs_set_up().await
+}
+
+/// Reads the Amp orbs provider's status into the state.
+#[tauri::command]
+pub async fn orbs_refresh(core: Shared<'_>) -> Res<()> {
+    core.inner().clone().orbs_refresh().await
+}
+
+/// Opens the terminal on the provider that signs in to Amp.
+#[tauri::command]
+pub async fn orbs_sign_in(core: Shared<'_>) -> Res<()> {
+    core.inner().clone().orbs_sign_in().await
+}
+
+#[tauri::command]
+pub async fn orbs_rebuild_image(core: Shared<'_>) -> Res<()> {
+    core.inner().clone().orbs_rebuild_image().await
+}
+
+#[tauri::command]
+pub async fn orbs_remove(core: Shared<'_>) -> Res<()> {
+    core.inner().clone().orbs_remove().await
+}
+
 /// Sets the ADE (T3) up again on the sandbox. cmux installs nothing there to set up again.
 #[tauri::command]
 pub async fn reinstall_t3(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {

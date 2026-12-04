@@ -1,4 +1,5 @@
 import { setStartAtLogin, signOut } from "./api";
+import { isConnected, orbsProvider } from "./AmpOrbs";
 import { CheckAdesButton } from "./AdeCards";
 import { AdeBadge, COMING_SOON, terminalApp } from "./ades";
 import { cap, thisComputer } from "./common";
@@ -6,8 +7,16 @@ import type { Run } from "./common";
 import type { AppState } from "./types";
 import UpdatesSection from "./UpdatesSection";
 
+/** One line on Amp orbs in the selected workspace. */
+function orbsSummary(state: AppState): string {
+  const provider = orbsProvider(state);
+  if (!provider) return state.orbs.allowed ? "Not set up" : "Needs a paid plan";
+  const status = state.orbs.providerId === provider.id ? state.orbs.status : null;
+  return isConnected(status) ? "Connected to Amp" : "Not connected to Amp yet";
+}
+
 /** Settings. The organization is picked in the list's footer. */
-export default function Settings({ state, run }: { state: AppState; run: Run }) {
+export default function Settings({ state, run, onOrbs }: { state: AppState; run: Run; onOrbs: () => void }) {
   const name = state.login ?? "Signed in";
   const initials = name.trim().charAt(0).toUpperCase();
 
@@ -76,6 +85,21 @@ export default function Settings({ state, run }: { state: AppState; run: Run }) 
                 onClick={() => run(() => setStartAtLogin(!state.startAtLogin))}
               >
                 <span />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section className="section">
+          <h2 className="section-label">Amp orbs</h2>
+          <div className="group">
+            <div className="group-row">
+              <div className="fact">
+                <span>Run Amp threads on instabox</span>
+                <span className="small muted">{orbsSummary(state)}</span>
+              </div>
+              <button className="btn sm" onClick={onOrbs}>
+                {orbsProvider(state) ? "Status" : "Set up"}
               </button>
             </div>
           </div>

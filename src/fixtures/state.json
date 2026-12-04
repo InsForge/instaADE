@@ -217,6 +217,12 @@
     "ade": "t3",
     "error": null
   },
+  "orbs": {
+    "allowed": false,
+    "step": null,
+    "providerId": null,
+    "status": null
+  },
   "error": {
     "kind": "cooldown",
     "message": "Cooling down, ready in about 12 min",

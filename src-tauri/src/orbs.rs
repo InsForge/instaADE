@@ -137,6 +137,33 @@ pub enum OrbsStep {
     Removing,
 }
 
+/// Amp orbs in the app's state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrbsView {
+    /// The selected workspace may run Amp orbs: a paid plan with always-on sandboxes.
+    pub allowed: bool,
+    /// What a setup or a removal is doing now.
+    pub step: Option<OrbsStep>,
+    /// The provider sandbox `status` came from.
+    pub provider_id: Option<String>,
+    /// What the provider said when the app last asked.
+    pub status: Option<ProviderStatus>,
+}
+
+/// Days before the provider's key expires when the app makes it a new one.
+const RENEW_DAYS: i64 = 30;
+
+/// True when the provider's key expires within `RENEW_DAYS` of `now`. False when its expiry is
+/// not known.
+pub fn renew_due(status: &ProviderStatus, now: chrono::DateTime<chrono::Utc>) -> bool {
+    status
+        .key_expires
+        .as_deref()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| t.with_timezone(&chrono::Utc) - now < chrono::Duration::days(RENEW_DAYS))
+}
+
 fn fail(message: impl Into<String>) -> SandboxError {
     SandboxError::Api(api::Error {
         status: 0,
@@ -837,6 +864,24 @@ mod tests {
             ..s
         };
         assert!(connected.connected());
+    }
+
+    #[test]
+    fn the_key_renews_a_month_before_it_expires() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
+        let with = |t: Option<&str>| ProviderStatus {
+            key_expires: t.map(str::to_string),
+            ..parse_status(STATUS_LINE).unwrap()
+        };
+        assert!(!renew_due(&with(Some("2027-12-03T00:00:00Z")), now));
+        assert!(renew_due(&with(Some("2026-12-20T00:00:00Z")), now));
+        assert!(
+            renew_due(&with(Some("2026-11-01T00:00:00Z")), now),
+            "an expired key too"
+        );
+        assert!(!renew_due(&with(None), now));
+        assert!(!renew_due(&with(Some("soon")), now));
     }
 
     #[test]
