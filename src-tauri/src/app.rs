@@ -783,10 +783,14 @@ pub fn sizes_for(orgs: &[Org], org_id: Option<&str>, me: &Me) -> Vec<SizeChoice>
 /// The ADEs an action may use on a machine when none was asked for: the ones its mark lists,
 /// in the order they were added, else the default when it has no mark at all. Empty when the
 /// mark names only ADEs this build does not know, such as one a newer app connected: such a
-/// sandbox never counts as the default. Only for picking an ADE to act with (connect, pair
-/// again, reinstall, resume, sync). What a sandbox has is its mark alone (`Data::ades_of`).
+/// sandbox never counts as the default, and neither does a sandbox of Amp orbs (`orbs::role`).
+/// Only for picking an ADE to act with (connect, pair again, reinstall, resume, sync). What a
+/// sandbox has is its mark alone (`Data::ades_of`).
 fn action_ades(m: &Machine) -> Vec<Ade> {
-    if view::has_mark(&m.metadata) {
+    if crate::orbs::role(&m.metadata).is_some() {
+        // Amp orbs' sandboxes: Amp runs them, no ADE does.
+        Vec::new()
+    } else if view::has_mark(&m.metadata) {
         view::marked_ades(&m.metadata)
     } else {
         vec![Ade::default()]
@@ -7323,6 +7327,22 @@ mod tests {
         let ades: Vec<Vec<Ade>> = views.iter().map(|v| v.ades.clone()).collect();
         assert_eq!(ids(&views), ["a", "e", "f", "g"]);
         assert_eq!(ades, [vec![Ade::T3], vec![Ade::T3], vec![], vec![]]);
+    }
+
+    #[test]
+    fn a_sandbox_of_amp_orbs_never_defaults_to_an_ade() {
+        let mut d = data();
+        // f has no mark, so it would default to T3; as an orb it has no ADE at all.
+        let f = d.machines.iter_mut().find(|m| m.id == "f").unwrap();
+        f.metadata
+            .insert(crate::orbs::ROLE_KEY.into(), crate::orbs::ROLE_ORB.into());
+        assert_eq!(d.ade_of("f"), None);
+        assert_eq!(d.pinned_ade_of("f"), None);
+        assert!(d.ades_of("f").is_empty());
+        let views = sandbox_views(&d, Some("org-me"), now());
+        let f = views.iter().find(|v| v.id == "f").unwrap();
+        assert_eq!(f.role, Some(crate::orbs::Role::Orb));
+        assert!(!f.connected);
     }
 
     #[test]

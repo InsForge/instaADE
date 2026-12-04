@@ -40,6 +40,9 @@ export interface OrgView {
   personal: boolean;
 }
 
+/** A sandbox of Amp orbs: the always-on provider, or an orb that runs one Amp thread. */
+export type SandboxRole = "ampOrbProvider" | "ampOrb";
+
 export interface SandboxView {
   id: string;
   name: string;
@@ -58,6 +61,8 @@ export interface SandboxView {
   updatePending: boolean;
   /** The sandbox's T3 is newer than the desktop's: offer "Update T3 Code on this computer", never [Update]. */
   desktopBehind: boolean;
+  /** Amp orbs' provider or one of its orbs: Amp runs it, no ADE connects to it. */
+  role: SandboxRole | null;
 }
 
 export interface SizeChoice {

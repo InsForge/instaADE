@@ -44,9 +44,11 @@ const PROVIDER_UNIT: &str = include_str!("../assets/amp-orbs/amp-orb-provider.se
 const IMAGE_UNIT: &str = include_str!("../assets/amp-orbs/amp-orb-image.service");
 const IMAGE_TIMER: &str = include_str!("../assets/amp-orbs/amp-orb-image.timer");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Role {
+    #[serde(rename = "ampOrbProvider")]
     Provider,
+    #[serde(rename = "ampOrb")]
     Orb,
 }
 

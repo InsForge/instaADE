@@ -62,6 +62,7 @@ const box: SandboxView = {
   cooldownMinutes: null,
   updatePending: false,
   desktopBehind: false,
+  role: null,
 };
 
 type Answer = (args: Record<string, unknown>) => unknown;
