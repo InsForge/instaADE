@@ -26,7 +26,7 @@ The page checks the provider every 10 seconds until it is connected and its imag
 | Where | What |
 | --- | --- |
 | Provider sandbox `amp-orb-provider` | The smallest size of your plan, auto sleep off. It runs `amp orb provider` as the systemd service `amp-orb-provider`, with `/usr/local/bin/amp-orbs` as its dispatch program. It runs with the token that Amp made for the instabox provider at sign-in, kept in `/var/lib/amp-orbs/provider-token` (mode 0600). |
-| One orb sandbox per thread `amp-t-<thread id>` | 4 vCPU / 8 GB, or the largest size of your plan below that. An orb from a project's snapshot keeps that snapshot's size. Auto sleep is off: Amp pauses it. Amp runs on it as `user`. |
+| One orb sandbox per thread `amp-<thread UUID>` | 4 vCPU / 8 GB, or the largest size of your plan below that. An orb from a project's snapshot keeps that snapshot's size. Auto sleep is off: Amp pauses it. Amp runs on it as `user`. |
 | Snapshots `amp-orb-base-<time>` | The orb image: Amp's official orb image, imported with `instabox snapshot import`. The `amp-orb-image.timer` imports it again each day. InstaADE keeps the newest one. |
 | Snapshots `amp-orb-snap-<project>-<time>-<tag>` | A project's saved orb, when Amp asks to save it on pause. The random tag gives each pause its own snapshot, also when two orbs of a project pause in the same second. The next orb of that project starts from the newest. A pause deletes only the older ones. |
 | The instabox key `Amp orbs` | A workspace key with read, write and delete on sandboxes and snapshots. It is good for 365 days. Only the provider has it, in `/etc/amp-orbs/key`, which only root reads. systemd hands it to the provider's services. The installers that setup runs never get it. |

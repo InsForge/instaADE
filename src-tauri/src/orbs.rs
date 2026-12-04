@@ -960,9 +960,9 @@ mod tests {
     fn orb_json(id: &str) -> serde_json::Value {
         machine(
             id,
-            &format!("amp-t-{id}"),
+            &format!("amp-{id}"),
             "running",
-            serde_json::json!({ROLE_KEY: ROLE_ORB, "amp-orb-id": format!("amp-T-{id}")}),
+            serde_json::json!({ROLE_KEY: ROLE_ORB, "amp-orb-id": format!("amp-{id}")}),
         )
     }
 
@@ -1606,8 +1606,8 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
         }
     }
 
-    const ORB_ID: &str = "amp-T-3F2A9C00-0000-4000-8000-000000000001";
-    const NAME: &str = "amp-t-3f2a9c00-0000-4000-8000-000000000001";
+    const ORB_ID: &str = "amp-3f2a9c00-0000-4000-8000-000000000001";
+    const NAME: &str = ORB_ID;
 
     fn orb_meta() -> serde_json::Value {
         serde_json::json!({"instabox-role": "amp-orb", "amp-orb-id": ORB_ID})
@@ -1840,7 +1840,7 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
         if !has_jq() {
             return;
         }
-        const OTHER_ID: &str = "amp-T-81D07E00-0000-4000-8000-000000000002";
+        const OTHER_ID: &str = "amp-81d07e00-0000-4000-8000-000000000002";
         let other = OTHER_ID.to_lowercase();
         let fake = Fake::new(serde_json::json!([]));
         fake.put_box(NAME, "running", orb_meta());

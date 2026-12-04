@@ -2802,7 +2802,7 @@ const ORB_STATUS = {
 };
 
 const PROVIDER: Partial<SandboxView> = { id: "p", name: "amp-orb-provider", role: "ampOrbProvider", ades: [], connected: false, size: "2 vCPU / 4 GB" };
-const ORB: Partial<SandboxView> = { id: "o", name: "amp-t-3f2a9c00-0000-4000-8000-000000000001", role: "ampOrb", ades: [], connected: false };
+const ORB: Partial<SandboxView> = { id: "o", name: "amp-3f2a9c00-0000-4000-8000-000000000001", role: "ampOrb", ades: [], connected: false };
 
 test("the list offers Amp orbs in Amp mode, and Later puts the offer away", async () => {
   picked("amp");
@@ -2880,9 +2880,9 @@ test("a connected provider shows its orbs and removes only after a confirm", asy
   show({ ...PRO_ORBS, orbs: { ...PRO_ORBS.orbs, providerId: "p", status: ORB_STATUS } }, [
     PROVIDER,
     ORB,
-    { ...ORB, id: "o2", name: "amp-t-81d07e00-0000-4000-8000-000000000002", state: "paused" },
-    { ...ORB, id: "o3", name: "amp-t-0c3e9a00-0000-4000-8000-000000000003", state: "creating" },
-    { ...ORB, id: "o4", name: "amp-t-5d1b7f00-0000-4000-8000-000000000004", state: "error" },
+    { ...ORB, id: "o2", name: "amp-81d07e00-0000-4000-8000-000000000002", state: "paused" },
+    { ...ORB, id: "o3", name: "amp-0c3e9a00-0000-4000-8000-000000000003", state: "creating" },
+    { ...ORB, id: "o4", name: "amp-5d1b7f00-0000-4000-8000-000000000004", state: "error" },
   ]);
   await userEvent.click(await screen.findByRole("button", { name: "Status" }));
   expect(screen.getByText("Connected to Amp")).toBeTruthy();

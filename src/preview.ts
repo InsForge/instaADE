@@ -244,8 +244,8 @@ function seededOrbs(s: AppState): AppState {
   const provider = orbSandbox(ORBS_PROVIDER, "amp-orb-provider", "running", "ampOrbProvider", "2 vCPU / 4 GB");
   const orbs = asked === "connected"
     ? [
-      orbSandbox("preview-orb-1", "amp-t-3f2a9c00-0000-4000-8000-000000000001", "running", "ampOrb", "4 vCPU / 8 GB"),
-      orbSandbox("preview-orb-2", "amp-t-81d07e00-0000-4000-8000-000000000002", "paused", "ampOrb", "4 vCPU / 8 GB"),
+      orbSandbox("preview-orb-1", "amp-3f2a9c00-0000-4000-8000-000000000001", "running", "ampOrb", "4 vCPU / 8 GB"),
+      orbSandbox("preview-orb-2", "amp-81d07e00-0000-4000-8000-000000000002", "paused", "ampOrb", "4 vCPU / 8 GB"),
     ]
     : [];
   return {

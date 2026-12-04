@@ -33,9 +33,9 @@ export const orbsProvider = (state: AppState) => state.sandboxes.find((s) => s.r
 /** The orb sandboxes of the selected workspace. */
 export const orbSandboxes = (state: AppState) => state.sandboxes.filter((s) => s.role === "ampOrb");
 
-/** Amp's page of the thread an orb runs: its name is the thread ID, lowercased. */
+/** Amp's page of the thread an orb runs. Amp names the orb `amp-` and the thread's UUID. */
 export function threadUrl(name: string): string | null {
-  const m = /^amp-t-([0-9a-f-]{36})$/.exec(name);
+  const m = /^amp-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(name);
   return m ? `${AMP_URL}/threads/T-${m[1]}` : null;
 }
 
