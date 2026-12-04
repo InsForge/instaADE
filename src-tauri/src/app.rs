@@ -3192,6 +3192,7 @@ impl Core {
             let req = crate::api::ExecRequest {
                 cmd: probe.script(),
                 timeout_seconds: Some(PROBE_TIMEOUT_SECS),
+                ..Default::default()
             };
             let failed = match client.exec(&key.0, &req).await {
                 Ok(r) if r.exit_code == 0 && !r.timed_out => {

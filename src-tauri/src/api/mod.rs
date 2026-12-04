@@ -403,6 +403,36 @@ impl Client {
         }));
         self.call(r).await
     }
+
+    /// A key of org `org`, personal or workspace. Needs a sign-in session of someone who
+    /// manages the org.
+    pub async fn create_org_api_key(
+        &self,
+        org: &str,
+        name: &str,
+        scopes: &[&str],
+        expires_in_days: u32,
+    ) -> Result<CreatedOrgKey> {
+        let r = Req::new(Method::POST, &["v1", "orgs", org, "keys"]).json(&serde_json::json!({
+            "name": name, "scopes": scopes, "expiresInDays": expires_in_days
+        }));
+        self.call(r).await
+    }
+
+    /// Revokes key `key_id` of org `org`. A key that is already gone counts as revoked.
+    pub async fn revoke_org_api_key(&self, org: &str, key_id: &str) -> Result<()> {
+        match self
+            .send(Req::new(
+                Method::DELETE,
+                &["v1", "orgs", org, "keys", key_id],
+            ))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.status == 404 => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -763,6 +793,7 @@ mod tests {
                 &ExecRequest {
                     cmd: "true".into(),
                     timeout_seconds: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -773,6 +804,88 @@ mod tests {
         assert!(
             !t.background,
             "a reply without background is an ordinary token"
+        );
+    }
+
+    #[tokio::test]
+    async fn creates_a_workspace_key_for_the_org() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/orgs/o1/keys"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "name": "Amp orbs",
+                "scopes": ["machines:read", "images:read"],
+                "expiresInDays": 365
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "apiKey": {"id": "wkey_1", "name": "Amp orbs", "prefix": "abcd1234",
+                    "scopes": ["machines:read"], "createdAt": "2026-12-03T00:00:00Z",
+                    "lastUsedAt": null, "expiresAt": "2027-12-03T00:00:00Z"},
+                "key": "ibk_x"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (c, _) = client(&server);
+        let k = c
+            .create_org_api_key("o1", "Amp orbs", &["machines:read", "images:read"], 365)
+            .await
+            .unwrap();
+        assert_eq!(k.key, "ibk_x");
+        assert_eq!(k.api_key.id, "wkey_1");
+        assert_eq!(
+            k.api_key.expires_at.as_deref(),
+            Some("2027-12-03T00:00:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_a_gone_key_is_fine() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/orgs/o1/keys/wkey_1"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!(
+                {"error": {"code": "not_found", "message": "key not found", "retryable": false}})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/orgs/o1/keys/wkey_2"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!(
+                {"error": {"code": "permission_denied", "message": "no", "retryable": false}})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (c, _) = client(&server);
+        c.revoke_org_api_key("o1", "wkey_1").await.unwrap();
+        let e = c.revoke_org_api_key("o1", "wkey_2").await.unwrap_err();
+        assert_eq!(e.status, 403);
+    }
+
+    #[test]
+    fn exec_sends_envs_without_history() {
+        let plain = ExecRequest {
+            cmd: "true".into(),
+            timeout_seconds: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({"cmd": "true", "timeoutSeconds": 5}),
+            "a request without envs is sent as before"
+        );
+        let secret = ExecRequest {
+            cmd: "x".into(),
+            timeout_seconds: None,
+            envs: Some(std::collections::BTreeMap::from([(
+                "K".to_string(),
+                "v".to_string(),
+            )])),
+            no_history: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&secret).unwrap(),
+            serde_json::json!({"cmd": "x", "envs": {"K": "v"}, "noHistory": true})
         );
     }
 }

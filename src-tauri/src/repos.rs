@@ -171,6 +171,7 @@ pub async fn list(client: &Client, id: &str) -> Result<Listed> {
     let req = ExecRequest {
         cmd: list_command(),
         timeout_seconds: Some(EXEC_TIMEOUT_SECS),
+        ..Default::default()
     };
     parse_list(&client.exec(id, &req).await?)
 }
@@ -253,6 +254,7 @@ pub async fn folder(client: &Client, id: &str, repo: &RepoName) -> Result<Folder
     let req = ExecRequest {
         cmd: folder_command_in(PARENT_DIR, repo),
         timeout_seconds: Some(EXEC_TIMEOUT_SECS),
+        ..Default::default()
     };
     let r = client.exec(id, &req).await?;
     if r.timed_out || r.exit_code != 0 {

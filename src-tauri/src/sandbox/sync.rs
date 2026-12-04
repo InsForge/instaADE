@@ -50,6 +50,7 @@ async fn run(client: &Client, id: &str, cmd: &str, secs: u32) -> Result<ExecResu
             &ExecRequest {
                 cmd: cmd.to_string(),
                 timeout_seconds: Some(secs),
+                ..Default::default()
             },
         )
         .await?)
