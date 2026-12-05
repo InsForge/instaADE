@@ -133,7 +133,7 @@ InstaADE refuses while orb sandboxes are left. Amp deletes an orb only while the
 3. It revokes every `Amp orbs` key of the workspace. It lists them after step 1, so a key that another InstaADE made meanwhile goes too.
 4. It deletes the provider sandbox.
 
-Each step must succeed before the next one starts. If one fails, click **Remove Amp orbs** again: it finishes what is left, also after the keys are revoked. The mark of step 1 lasts 30 minutes, so **Repair** works again 30 minutes after a removal that did not finish. instabox stays in Amp as a provider until you remove it there.
+Each step must succeed before the next one starts. If one fails, click **Remove Amp orbs** again: it finishes what is left, also after the keys are revoked. The mark of step 1 lasts 30 minutes, so **Repair** works again 30 minutes after a removal that did not finish. instabox stays in Amp as a provider until you remove it there. Delete it in Amp's orb settings before you set Amp orbs up again: Amp does not add a second provider named `instabox`.
 
 ## Limits
 
@@ -147,6 +147,7 @@ Each step must succeed before the next one starts. If one fails, click **Remove 
 
 - **"Only an owner or admin of this workspace can set up Amp orbs"** (or **remove**): ask an owner or admin to do it.
 - **The image failed**: click **Build again** on the setup step, or **Rebuild image** once connected. The log is `journalctl -u amp-orb-image` on the provider.
+- **"Amp did not add the provider"** in the sign-in terminal, after Amp says `A provider named "instabox" already exists`: Amp still has `instabox` from an earlier setup, for example one you removed. Delete it in Amp's orb settings, then click **Open sign-in terminal** again. Its orb types go with it: add them to the new `instabox` again (see [Orb sizes](#orb-sizes)).
 - **"Amp saved no new token for instabox"** in the sign-in terminal: Amp already has a provider named `instabox`, made elsewhere. Delete it in Amp's orb settings, then click **Open sign-in terminal** again.
 - **"instabox does not know orb type …"** in the thread's setup log: the provider has an orb type with a name not in [Orb sizes](#orb-sizes). Amp cannot rename it, so add a type with a name from the table, and pick that one.
 - **"Amp orbs are being removed from this workspace"** on setup or **Repair**: a removal runs, or one did not finish in the last 30 minutes. Click **Remove Amp orbs** to finish it, or click **Repair** once the 30 minutes are over.
