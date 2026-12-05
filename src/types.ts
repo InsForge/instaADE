@@ -40,6 +40,9 @@ export interface OrgView {
   personal: boolean;
 }
 
+/** A sandbox of Amp orbs: the always-on provider, or an orb that runs one Amp thread. */
+export type SandboxRole = "ampOrbProvider" | "ampOrb";
+
 export interface SandboxView {
   id: string;
   name: string;
@@ -58,6 +61,8 @@ export interface SandboxView {
   updatePending: boolean;
   /** The sandbox's T3 is newer than the desktop's: offer "Update T3 Code on this computer", never [Update]. */
   desktopBehind: boolean;
+  /** Amp orbs' provider or one of its orbs: Amp runs it, no ADE connects to it. */
+  role: SandboxRole | null;
 }
 
 export interface SizeChoice {
@@ -240,6 +245,37 @@ export interface UpdateView {
   error: ErrorView | null;
 }
 
+/** What a setup or a removal of Amp orbs is doing now. */
+export type OrbsStep = "creating" | "installing" | "removing";
+
+/** What the Amp orbs provider sandbox said when the app last asked (`amp-orbs status`). */
+export interface ProviderStatus {
+  version: number;
+  /** Amp is signed in on the provider. */
+  signedIn: boolean;
+  /** Amp's provider token is saved on the provider. */
+  tokenSaved: boolean;
+  /** systemd's state of the provider service: "active" when it runs. */
+  service: string;
+  image: {
+    status: "none" | "building" | "ready" | "failed";
+    snapshot: string | null;
+    finishedAt: string | null;
+    error: string | null;
+  };
+  keyId: string | null;
+  keyExpires: string | null;
+}
+
+export interface OrbsView {
+  /** The workspace may run Amp orbs: a paid plan with always-on sandboxes. */
+  allowed: boolean;
+  step: OrbsStep | null;
+  /** The provider sandbox status came from. */
+  providerId: string | null;
+  status: ProviderStatus | null;
+}
+
 export interface AppState {
   signedIn: boolean;
   /** From launch until the back end has read the saved sign-in: signedIn is not known yet, so
@@ -266,6 +302,8 @@ export interface AppState {
   nextSteps: NextStepView[];
   /** GitHub on the sandboxes the list shows, for those the app checked or signs in. */
   github: GithubView[];
+  /** Amp orbs in the selected workspace. */
+  orbs: OrbsView;
   error: ErrorView | null;
   startAtLogin: boolean;
   update: UpdateView | null;

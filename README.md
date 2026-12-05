@@ -50,6 +50,7 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 - Copy the SSH command or open it in a terminal
 - Sign in to Claude Code or Codex on the sandbox
 - Sign in to GitHub on the sandbox, so git can clone and push your private repos
+- Run each [Amp](https://ampcode.com) thread on its own sandbox as an Amp orb, set up in one click on a paid plan. See [docs/amp-orbs.md](docs/amp-orbs.md).
 - Starts at login, and updates itself from **Update** in Settings
 
 ## Supported ADEs
@@ -79,6 +80,7 @@ Every **Open in** wakes the sandbox first.
   - Installs Amp on the sandbox and opens it in your terminal over SSH.
   - First time: press `y` when Amp asks to log in, open the link it shows on your computer, sign in and check the code.
   - Closing the terminal ends Amp on the sandbox. Its threads stay at ampcode.com.
+  - To run Amp threads without your computer, set up [Amp orbs](docs/amp-orbs.md).
 - **[Rex](docs/ades.md#rex-macos)** · macOS 15 or later, Apple silicon
   - Installs Rex's server on the sandbox, adds it as an SSH host, copies its address and starts Rex.
   - First time: in Rex, open **Settings** → **Remote Hosts** → **Add Remote Host…**, paste the address as the URL and click **Add**.

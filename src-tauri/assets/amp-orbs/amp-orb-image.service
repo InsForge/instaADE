@@ -1,0 +1,15 @@
+[Unit]
+Description=Import Amp's orb image as the base snapshot of new orbs
+After=network-online.target instabox-data-init.service
+Wants=network-online.target
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+User=__USER__
+EnvironmentFile=/etc/amp-orbs/env
+# The instabox key: only root reads the file, and systemd reads it before it drops to the user.
+EnvironmentFile=/etc/amp-orbs/key
+WorkingDirectory=__HOME__
+ExecStart=/usr/local/bin/amp-orbs image build
+TimeoutStartSec=2h

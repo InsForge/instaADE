@@ -2079,3 +2079,143 @@ ul.group {
     animation: none;
   }
 }
+
+/* Amp orbs: the list's card, the rows of its sandboxes and its page. */
+.orbs-card {
+  margin: 8px 8px 0;
+  padding: 12px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.07);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.orbs-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.orbs-card-title svg {
+  color: var(--amber);
+  flex-shrink: 0;
+}
+.orbs-card p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--soft);
+}
+.orbs-card .row-buttons {
+  justify-content: flex-end;
+}
+.role-chip {
+  padding: 2px 6px;
+  border-radius: var(--radius);
+  background: var(--hover);
+  color: var(--soft);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.role-chip.orb {
+  background: #1f3a2c;
+  color: #c9f0d4;
+}
+.orbs-intro {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--soft);
+}
+.orbs-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.orbs-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 17px;
+  font-weight: 600;
+}
+.orbs-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.orbs-step {
+  display: flex;
+  gap: 10px;
+  padding: 12px;
+  border-bottom: 1px solid var(--divider);
+}
+.orbs-step:last-child {
+  border-bottom: 0;
+}
+.orbs-step.now {
+  background: rgba(245, 158, 11, 0.06);
+}
+.orbs-step-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+.orbs-step.todo .orbs-step-title {
+  color: var(--soft);
+}
+.orbs-step-icon {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  box-sizing: border-box;
+  border: 2px solid var(--idle);
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.orbs-step-icon.done {
+  border-color: var(--green);
+  color: var(--green);
+}
+.orbs-step-icon.now {
+  border: 0;
+  color: var(--amber);
+}
+.orbs-step-icon.failed {
+  border-color: var(--red);
+}
+.orbs-step-icon svg {
+  width: 12px;
+  height: 12px;
+}
+.orbs-step-action {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+.orbs-cost {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.orbs-cost-title {
+  font-size: 13px;
+  font-weight: 500;
+}
+.orbs-actions .btn {
+  flex: 1;
+}
+.orbs-remove {
+  border-top: 1px solid var(--divider);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}

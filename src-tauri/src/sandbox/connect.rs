@@ -225,6 +225,7 @@ async fn install_and_pair(
                     &ExecRequest {
                         cmd: script.to_string(),
                         timeout_seconds: Some(30),
+                        ..Default::default()
                     },
                 )
                 .await?
@@ -246,6 +247,7 @@ async fn install_and_pair(
                 &ExecRequest {
                     cmd: ade.setup_script(desktop_version),
                     timeout_seconds: Some(SETUP_TIMEOUT_SECS),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -302,6 +304,7 @@ async fn prepare(
                 &ExecRequest {
                     cmd: prep,
                     timeout_seconds: Some(secs),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -338,6 +341,7 @@ async fn install(
             &ExecRequest {
                 cmd: ade.setup_script(desktop_version),
                 timeout_seconds: Some(SETUP_TIMEOUT_SECS),
+                ..Default::default()
             },
         )
         .await?;
@@ -411,6 +415,7 @@ async fn host_state(
             &ExecRequest {
                 cmd: h.script.to_string(),
                 timeout_seconds: Some(HOST_TIMEOUT_SECS),
+                ..Default::default()
             },
         )
         .await?;
@@ -500,6 +505,7 @@ pub async fn pair_link(client: &Client, ade: Ade, id: &str) -> Result<String, Sa
             &ExecRequest {
                 cmd: p.script.to_string(),
                 timeout_seconds: Some(PAIR_TIMEOUT_SECS),
+                ..Default::default()
             },
         )
         .await?;

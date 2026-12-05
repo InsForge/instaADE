@@ -199,6 +199,7 @@ async fn exec(client: &Client, id: &str, cmd: String) -> Result<ExecResult> {
     let req = ExecRequest {
         cmd,
         timeout_seconds: Some(EXEC_TIMEOUT_SECS),
+        ..Default::default()
     };
     Ok(client.exec(id, &req).await?)
 }

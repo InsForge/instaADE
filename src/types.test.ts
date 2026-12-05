@@ -27,6 +27,7 @@ describe("AppState fixture", () => {
         "t3Switch",
         "nextSteps",
         "github",
+        "orbs",
         "error",
         "startAtLogin",
         "update",

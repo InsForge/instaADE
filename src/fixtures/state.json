@@ -63,7 +63,8 @@
       "runLeftMinutes": 100,
       "cooldownMinutes": null,
       "updatePending": false,
-      "desktopBehind": false
+      "desktopBehind": false,
+      "role": null
     },
     {
       "id": "e",
@@ -81,7 +82,8 @@
       "runLeftMinutes": null,
       "cooldownMinutes": null,
       "updatePending": true,
-      "desktopBehind": false
+      "desktopBehind": false,
+      "role": null
     },
     {
       "id": "f",
@@ -99,7 +101,8 @@
       "runLeftMinutes": null,
       "cooldownMinutes": null,
       "updatePending": false,
-      "desktopBehind": false
+      "desktopBehind": false,
+      "role": null
     },
     {
       "id": "g",
@@ -117,7 +120,8 @@
       "runLeftMinutes": null,
       "cooldownMinutes": null,
       "updatePending": false,
-      "desktopBehind": true
+      "desktopBehind": true,
+      "role": null
     }
   ],
   "sizes": [
@@ -212,6 +216,12 @@
     "machineId": "a",
     "ade": "t3",
     "error": null
+  },
+  "orbs": {
+    "allowed": false,
+    "step": null,
+    "providerId": null,
+    "status": null
   },
   "error": {
     "kind": "cooldown",

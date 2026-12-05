@@ -116,6 +116,7 @@ impl Control for Instabox {
                 &ExecRequest {
                     cmd: dpop::PAIRING_SCRIPT.to_string(),
                     timeout_seconds: Some(ISSUE_TIMEOUT_SECS),
+                    ..Default::default()
                 },
             )
             .await
@@ -533,6 +534,7 @@ impl Hub {
                 &ExecRequest {
                     cmd: ISSUE_TOKEN_SCRIPT.to_string(),
                     timeout_seconds: Some(ISSUE_TIMEOUT_SECS),
+                    ..Default::default()
                 },
             )
             .await

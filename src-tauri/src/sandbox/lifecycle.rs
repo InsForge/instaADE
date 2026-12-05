@@ -120,6 +120,7 @@ async fn run(
             &ExecRequest {
                 cmd: cmd.to_string(),
                 timeout_seconds: Some(secs),
+                ..Default::default()
             },
         )
         .await?)

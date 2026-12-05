@@ -72,6 +72,8 @@ pub fn tray_rows(state: &AppState) -> Vec<TrayRow> {
     state
         .sandboxes
         .iter()
+        // Amp runs the sandboxes of Amp orbs: pausing them here would break its threads.
+        .filter(|s| s.role.is_none())
         .map(|s| TrayRow {
             id: s.id.clone(),
             label: row_label(&s.name, s.state),
@@ -511,6 +513,7 @@ mod tests {
             cooldown_minutes: None,
             update_pending: false,
             desktop_behind: false,
+            role: None,
         }
     }
 
@@ -559,6 +562,20 @@ mod tests {
         assert_eq!(rows[0].action, Some(TrayAction::Pause));
         assert_eq!(rows[1].action, Some(TrayAction::Resume));
         assert_eq!(rows[2].action, None);
+    }
+
+    #[test]
+    fn the_tray_leaves_out_sandboxes_of_amp_orbs() {
+        let mut orb = row("orb", ViewState::Running);
+        orb.role = Some(crate::orbs::Role::Orb);
+        let mut provider = row("p", ViewState::Running);
+        provider.role = Some(crate::orbs::Role::Provider);
+        let state = AppState {
+            sandboxes: vec![orb, row("a", ViewState::Running), provider],
+            ..AppState::default()
+        };
+        let ids: Vec<String> = tray_rows(&state).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["a"]);
     }
 
     #[test]
