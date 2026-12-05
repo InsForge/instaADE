@@ -41,6 +41,9 @@ const SNAP_PREFIX: &str = "amp-orb-snap-";
 const IMPORT_KEY: &str = "instabox-import";
 /// The size of an orb when the plan allows it: Amp's default orb.
 const ORB_SPEC: (u32, u32) = (4, 8192);
+/// The line the install prints, before the status, when the provider keeps a newer key than the
+/// setup's (`INSTALL_TEMPLATE`). The setup then revokes its own key, also when no status comes.
+const KEPT_NEWER: &str = "AMP_ORBS_KEPT_NEWER_KEY";
 
 const INSTALL_TIMEOUT_SECS: u32 = 600;
 const STATUS_TIMEOUT_SECS: u32 = 60;
@@ -314,6 +317,8 @@ used=$(sed -n 's/^AMP_ORBS_KEY_RANK=//p' "${AMP_ORBS_ENV_FILE:-/etc/amp-orbs/env
 if [ -n "$used" ] && [ "$used" != "$AMP_ORBS_KEY_RANK" ] \
   && [ "$(printf '%s\n%s\n' "$used" "$AMP_ORBS_KEY_RANK" | LC_ALL=C sort | tail -n 1)" = "$used" ]; then
   echo "The provider has a newer key: this install changes nothing" >&2
+  # Before the status, which may not come: the setup revokes its key from this line.
+  echo AMP_ORBS_KEPT_NEWER_KEY
   /usr/local/bin/amp-orbs status || true
   exit 0
 fi
@@ -604,10 +609,11 @@ pub async fn set_up(
             no_history: true,
         };
         let r = exec(client, &id, &req).await?;
-        Ok::<_, SandboxError>((id, parse_status(&r.stdout)))
+        let kept_newer = r.stdout.lines().any(|l| l.trim() == KEPT_NEWER);
+        Ok::<_, SandboxError>((id, parse_status(&r.stdout), kept_newer))
     }
     .await;
-    let (provider_id, status) = match installed {
+    let (provider_id, status, kept_newer) = match installed {
         Err(e) => {
             return Err(
                 match client.revoke_org_api_key(org, &key.api_key.id).await {
@@ -626,11 +632,13 @@ pub async fn set_up(
     };
     // Listed now, after the install: a key that another setup made meanwhile is in the list.
     let keys = our_keys(client, org, "set up").await?;
-    // The provider says which key it uses. Another setup's newer key may have won.
-    let lost = status
-        .as_ref()
-        .and_then(|s| s.key_id.as_deref())
-        .is_some_and(|used| used != key.api_key.id);
+    // Another setup's newer key may have won. The install says so, also when the provider's
+    // status does not come, and the status says which key the provider uses.
+    let lost = kept_newer
+        || status
+            .as_ref()
+            .and_then(|s| s.key_id.as_deref())
+            .is_some_and(|used| used != key.api_key.id);
     let revoke: Vec<String> = keys
         .iter()
         .filter(|k| {
@@ -1092,6 +1100,11 @@ mod tests {
 
     /// A setup whose install leaves the provider with `used`, and the keys listed after it.
     async fn setup_after_another(used: &str, keys: &[(&str, &str, Option<&str>)]) -> MockServer {
+        setup_printing(&format!("{}\n", STATUS_LINE.replace("wkey_1", used)), keys).await
+    }
+
+    /// A setup whose install prints `stdout`, and the keys listed after it.
+    async fn setup_printing(stdout: &str, keys: &[(&str, &str, Option<&str>)]) -> MockServer {
         let server = MockServer::start().await;
         list(&server, vec![provider_json("running")]).await;
         Mock::given(method("GET"))
@@ -1105,8 +1118,7 @@ mod tests {
             .and(path("/v1/machines/p1/exec"))
             .and(body_string_contains("set -eu"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "stdout": format!("{}\n", STATUS_LINE.replace("wkey_1", used)),
-                "stderr": "", "exitCode": 0
+                "stdout": stdout, "stderr": "", "exitCode": 0
             })))
             .expect(1)
             .mount(&server)
@@ -1156,6 +1168,25 @@ mod tests {
             Some("wkey_next"),
             "the provider runs with the newer key"
         );
+    }
+
+    #[tokio::test]
+    async fn a_setup_whose_key_lost_revokes_its_own_also_with_no_status() {
+        // The provider kept its newer key, and its status then printed nothing.
+        let server = setup_printing(
+            "AMP_ORBS_KEPT_NEWER_KEY\n",
+            &[
+                ("wkey_1", KEY_NAME, Some("2027-12-03T00:00:00Z")),
+                ("wkey_next", KEY_NAME, Some("2027-12-03T00:00:01Z")),
+            ],
+        )
+        .await;
+        revoke(&server, "wkey_1", 1).await;
+        revoke(&server, "wkey_next", 0).await;
+        let done = set_up(&client(&server), "o1", "", &pro(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(done.status, None);
     }
 
     #[tokio::test]
@@ -2986,7 +3017,7 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
 /// The install script against a fake `sudo` and `npm`: what reaches the key and what installs.
 #[cfg(all(test, unix))]
 mod install_tests {
-    use super::{MachineSpec, install_script_with};
+    use super::{KEPT_NEWER, MachineSpec, install_script_with};
     use base64::Engine;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Output};
@@ -3167,6 +3198,10 @@ esac
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stderr}");
         assert!(stderr.contains("The provider has a newer key"), "{stderr}");
+        // Said on stdout before the status, which the fake provider cannot give: the setup
+        // revokes its key from this line alone.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.lines().any(|l| l == KEPT_NEWER), "{stdout:?}");
         assert!(!dir.path().join("root-stdin").exists(), "no key is written");
         assert!(!log.iter().any(|l| l.contains("key.new")), "{log:?}");
         assert!(!log.iter().any(|l| l.starts_with("npm ")), "{log:?}");
