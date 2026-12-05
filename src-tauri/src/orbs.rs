@@ -191,10 +191,10 @@ pub fn builder_name(provider_id: &str) -> String {
     name.trim_end_matches('-').to_string()
 }
 
-/// Whether `name` is one `amp-orbs` gives a snapshot: the image's `amp-orb-base-<time>`, or a
-/// project's `amp-orb-snap-<project>-<time>`, then `-<tag>` (`snap_prefix` and `STAMP` in
-/// the program). Removal deletes these only, never a snapshot of the user's that only starts
-/// alike, such as `amp-orb-base-my-backup`.
+/// Whether `name` is one `amp-orbs` gives a snapshot: the image's `amp-orb-base-<time>`
+/// (`BASE_STAMP` in the program), or a project's `amp-orb-snap-<project>-<time>`, then
+/// `-<tag>` (`snap_prefix` and `STAMP`). Removal deletes these only, never a snapshot of the
+/// user's that only starts alike, such as `amp-orb-base-my-backup` or a base name with a tag.
 fn orb_snapshot(name: &str) -> bool {
     fn time(s: &str) -> bool {
         (10..=13).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
@@ -214,7 +214,7 @@ fn orb_snapshot(name: &str) -> bool {
         (tag(last) && time(t)).then_some(head)
     }
     if let Some(rest) = name.strip_prefix(BASE_PREFIX) {
-        return before_stamp(rest) == Some("");
+        return time(rest);
     }
     let Some(rest) = name.strip_prefix(SNAP_PREFIX) else {
         return false;
@@ -1003,6 +1003,8 @@ mod tests {
             "amp-orb-base-",
             "amp-orb-base-180000000",
             "amp-orb-base-repo-1800000000",
+            // Only a project snapshot has a tag: amp-orbs names a base one by its time alone.
+            "amp-orb-base-1800000000-0a1b2c3d",
             "amp-orb-snap-important",
             "amp-orb-snap-1800000001",
             "amp-orb-snap--1800000001",
@@ -1489,6 +1491,7 @@ mod tests {
                 // The user's, named alike but not as amp-orbs names its own.
                 snapshot_json("sn_backup", "amp-orb-base-my-backup", "o1"),
                 snapshot_json("sn_important", "amp-orb-snap-important", "o1"),
+                snapshot_json("sn_tagged", "amp-orb-base-1800000000-0a1b2c3d", "o1"),
             ],
         )
         .await;
@@ -1500,6 +1503,7 @@ mod tests {
         snapshot_delete(&server, "sn_mine", 0).await;
         snapshot_delete(&server, "sn_backup", 0).await;
         snapshot_delete(&server, "sn_important", 0).await;
+        snapshot_delete(&server, "sn_tagged", 0).await;
         Mock::given(method("DELETE"))
             .and(path("/v1/machines/b1"))
             .respond_with(deleted("b1", &builder_name("p1")))
@@ -2081,6 +2085,35 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
     }
 
     #[test]
+    fn spawn_takes_no_snapshot_of_the_users_for_the_image() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([
+            snap(
+                "amp-orb-base-1800000000",
+                "ready",
+                "2026-12-01T00:00:00Z",
+                false
+            ),
+            // Newer, and named alike, but with a tag: amp-orbs gives no base snapshot one.
+            snap(
+                "amp-orb-base-1900000000-0a1b2c3d",
+                "ready",
+                "2026-12-02T00:00:00Z",
+                false
+            ),
+        ]));
+        ok(&fake.dispatch("spawn", &[("AMP_URL", "https://ampcode.com")]));
+        let log = fake.log();
+        let create = log.iter().find(|l| l.starts_with("create ")).unwrap();
+        assert!(
+            create.contains("--snapshot sn-amp-orb-base-1800000000"),
+            "{create}"
+        );
+    }
+
+    #[test]
     fn spawn_uses_the_project_snapshot_at_its_size() {
         if !has_jq() {
             return;
@@ -2656,6 +2689,54 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
         );
         assert_eq!(image_state(&fake)["status"], "ready");
         assert!(fake.snapshots()[0].starts_with("amp-orb-base-"));
+    }
+
+    #[test]
+    fn an_image_build_deletes_the_older_images_and_no_snapshot_of_the_users() {
+        if !has_jq() {
+            return;
+        }
+        let fake = Fake::new(serde_json::json!([
+            snap(
+                "amp-orb-base-1700000000",
+                "ready",
+                "2026-11-01T00:00:00Z",
+                false
+            ),
+            // The user's, named alike but not as amp-orbs names an image.
+            snap(
+                "amp-orb-base-1700000001-0a1b2c3d",
+                "ready",
+                "2026-11-01T00:00:01Z",
+                false
+            ),
+            snap(
+                "amp-orb-base-my-backup",
+                "ready",
+                "2026-11-01T00:00:02Z",
+                false
+            ),
+        ]));
+        let env = fake.path().join("env");
+        std::fs::write(&env, "AMP_ORBS_BUILDER=amp-orb-builder-p1\n").unwrap();
+        ok(&fake.run(
+            &["image", "build"],
+            &[("AMP_ORBS_ENV_FILE", env.to_str().unwrap())],
+        ));
+        let names = fake.snapshots();
+        assert!(
+            !names.contains(&"amp-orb-base-1700000000".to_string()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"amp-orb-base-1700000001-0a1b2c3d".to_string()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"amp-orb-base-my-backup".to_string()),
+            "{names:?}"
+        );
+        assert_eq!(names.len(), 3, "{names:?}");
     }
 
     #[test]

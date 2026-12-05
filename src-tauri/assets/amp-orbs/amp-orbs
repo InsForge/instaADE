@@ -28,8 +28,10 @@ BASE_PREFIX=amp-orb-base-
 SNAP_PREFIX=amp-orb-snap-
 TOKEN_PREFIX=orb-provider-token@
 # What follows a prefix in a snapshot name: the time it was saved, and for a project snapshot a
-# random tag, so two orbs of a project that pause in the same second save two snapshots.
+# random tag, so two orbs of a project that pause in the same second save two snapshots. A base
+# snapshot has no tag: a base name with one is not this program's, so no orb starts from it.
 STAMP='^[0-9]{10,13}(-[0-9a-f]{8})?$'
+BASE_STAMP='^[0-9]{10,13}$'
 
 if [ -r "$ENV_FILE" ]; then
   set -a
@@ -121,9 +123,10 @@ snap_prefix() {
   printf '%s%s-' "$SNAP_PREFIX" "$clean"
 }
 
-# newest prints "id sizeLocked" of the newest ready snapshot named $1 plus a STAMP.
+# newest prints "id sizeLocked" of the newest ready snapshot named $1 plus a stamp that matches
+# $2.
 newest() {
-  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$1" --arg re "$STAMP" '
+  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$1" --arg re "$2" '
     [ .[] | select(.status == "ready" and (.name | startswith($p))
         and (.name[($p | length):] | test($re))) ]
     | sort_by(.createdAt, .name) | last // empty
@@ -135,8 +138,10 @@ newest() {
 source_snapshot() {
   SNAPSHOTS=$(ib snapshot ls --json) || die "Cannot list snapshots: $(ib_why)"
   local pick=
-  if [ -n "$ORB_SNAPSHOT_ID" ]; then pick=$(newest "$(snap_prefix "$ORB_SNAPSHOT_ID")"); fi
-  [ -n "$pick" ] || pick=$(newest "$BASE_PREFIX")
+  if [ -n "$ORB_SNAPSHOT_ID" ]; then
+    pick=$(newest "$(snap_prefix "$ORB_SNAPSHOT_ID")" "$STAMP")
+  fi
+  [ -n "$pick" ] || pick=$(newest "$BASE_PREFIX" "$BASE_STAMP")
   [ -n "$pick" ] || die "No orb image yet. It builds after setup and takes about 5 minutes."
   SRC_ID=${pick%% *}
   SRC_LOCKED=${pick#* }
@@ -421,9 +426,9 @@ image_build() {
     '{status: "ready", snapshot: $s, finishedAt: $f, ref: $r, digest: $d, error: null}')"
   # Delete older base snapshots.
   SNAPSHOTS=$(ib snapshot ls --json) || return 0
-  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$BASE_PREFIX" --arg n "$name" '
+  printf '%s' "$SNAPSHOTS" | jq -r --arg p "$BASE_PREFIX" --arg n "$name" --arg re "$BASE_STAMP" '
     .[] | select((.name | startswith($p)) and .name != $n
-      and (.name[($p | length):] | test("^[0-9]{10,13}$"))
+      and (.name[($p | length):] | test($re))
       and .status != "pending" and .status != "creating") | .id' |
     while read -r old; do
       [ -n "$old" ] || continue
