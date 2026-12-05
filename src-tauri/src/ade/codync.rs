@@ -44,9 +44,12 @@ pub const VERSION_SCRIPT: &str = "codync-host --version 2>/dev/null || true";
 /// `codync-host install` writes and starts a systemd user service, from a login shell so the
 /// service gets the PATH where the agents are; a sandbox that has the service only starts it,
 /// so a Reconnect never restarts the bots. Lingering keeps the service up from boot, with no
-/// login. The host updates itself in place. The download stops after 60 s, the install script
-/// after 5 minutes, and the host must answer on its port within 30 s. A failure prints the
-/// last lines of what failed and one short line.
+/// login. Another user's Codync host can already hold port 19222 (a Codync cloud computer runs
+/// one as `codync-agent`): then the service is installed on the next free port, `codync-tui`
+/// reads the port from the service, and the host counts as started only once it takes this
+/// user's token, not when anything answers on the port. The host updates itself in place. The
+/// download stops after 60 s, the install script after 5 minutes, and the host must answer
+/// within 30 s. A failure prints the last lines of what failed and one short line.
 pub const SETUP_SCRIPT: &str = r#"set -eu
 export PATH=/usr/local/bin:/usr/bin:/bin
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -72,16 +75,35 @@ if ! command -v codync-host >/dev/null 2>&1; then
   fi
   sudo -n ln -sfn "$HOME/.local/bin/codync-host" /usr/local/bin/codync-host
 fi
-if [ ! -x /usr/local/bin/codync-tui ]; then
-  printf '#!/bin/sh\nexec codync-host tui "$@"\n' >"$tmp/codync-tui"
+cat >"$tmp/codync-tui" <<'TUI'
+#!/bin/sh
+port="$(sed -n 's/.* --port \([0-9][0-9]*\).*/\1/p' "$HOME/.config/systemd/user/codync-host.service" 2>/dev/null)"
+exec codync-host tui --port "${port:-19222}" "$@"
+TUI
+if ! cmp -s "$tmp/codync-tui" /usr/local/bin/codync-tui; then
   sudo -n install -m 0755 "$tmp/codync-tui" /usr/local/bin/codync-tui
 fi
 sudo -n loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
+unit="$HOME/.config/systemd/user/codync-host.service"
+had="$(sed -n 's/.* --port \([0-9][0-9]*\).*/\1/p' "$unit" 2>/dev/null || true)"
+port="${had:-19222}"
+if ! systemctl --user is-active --quiet codync-host; then
+  while :; do
+    rc=0
+    curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/" || rc=$?
+    [ "$rc" -eq 7 ] && break
+    port=$((port + 1))
+    if [ "$port" -ge 19300 ]; then
+      echo "Codync found no free port for its host." >&2
+      exit 1
+    fi
+  done
+fi
 rc=0
-if [ -f "$HOME/.config/systemd/user/codync-host.service" ]; then
+if [ -n "$had" ] && [ "$port" = "$had" ]; then
   timeout -k 10 60 systemctl --user start codync-host </dev/null >"$tmp/log" 2>&1 || rc=$?
 else
-  timeout -k 10 60 bash -lc 'exec codync-host install' </dev/null >"$tmp/log" 2>&1 || rc=$?
+  timeout -k 10 60 bash -lc "exec codync-host install --port $port" </dev/null >"$tmp/log" 2>&1 || rc=$?
 fi
 if [ "$rc" -ne 0 ]; then
   tail -n 3 "$tmp/log" >&2
@@ -89,7 +111,7 @@ if [ "$rc" -ne 0 ]; then
   exit 1
 fi
 end=$(( $(date +%s) + 30 ))
-until curl -fsS --max-time 2 http://127.0.0.1:19222/health >/dev/null 2>&1; do
+until curl -fsS --max-time 2 -X POST -H "Authorization: Bearer $(cat "$HOME/.codync/token" 2>/dev/null)" -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$port/api/hello" >/dev/null 2>&1; do
   if [ "$(date +%s)" -ge "$end" ]; then
     echo "The Codync host did not start." >&2
     exit 1
@@ -162,16 +184,20 @@ mod tests {
         let tui = s
             .find("sudo -n install -m 0755 \"$tmp/codync-tui\" /usr/local/bin/codync-tui")
             .unwrap();
-        let service = s.find("bash -lc 'exec codync-host install'").unwrap();
-        let health = s.find("http://127.0.0.1:19222/health").unwrap();
+        let free = s.find("[ \"$rc\" -eq 7 ] && break").unwrap();
+        let service = s
+            .find("bash -lc \"exec codync-host install --port $port\"")
+            .unwrap();
+        let ready = s.find("\"http://127.0.0.1:$port/api/hello\"").unwrap();
         assert!(
             check < installed
                 && installed < download
                 && download < install
                 && install < link
                 && link < tui
-                && tui < service
-                && service < health
+                && tui < free
+                && free < service
+                && service < ready
         );
         // The script's output stays out of what the version is read from, and asks nothing.
         assert!(s.contains("</dev/null >\"$tmp/log\" 2>&1"));
@@ -181,6 +207,13 @@ mod tests {
         assert!(s.contains("echo \"The Codync host did not start.\" >&2"));
         // A sandbox with the service only starts it, so a Reconnect never restarts the bots.
         assert!(s.contains("systemctl --user start codync-host"));
+        // Another user's Codync host can hold 19222 (a Codync cloud computer runs one): the
+        // service moves to a free port, the terminal UI reads it from the service, and the host
+        // counts as started only once it takes this user's token.
+        assert!(s.contains("if ! systemctl --user is-active --quiet codync-host; then"));
+        assert!(s.contains("exec codync-host tui --port \"${port:-19222}\""));
+        assert!(s.contains("Authorization: Bearer $(cat \"$HOME/.codync/token\""));
+        assert!(!s.contains("/health"));
         // The last line prints the version.
         assert!(s.ends_with(&format!("{VERSION_SCRIPT}\n")));
     }
