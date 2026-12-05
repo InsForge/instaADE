@@ -126,9 +126,9 @@ A member who leaves the workspace keeps what they read. When someone leaves, cli
 1. Delete the threads of the orbs in Amp first. Amp then deletes their sandboxes.
 2. On the Amp orbs page, click **Remove Amp orbs**, then **Confirm remove**.
 
-InstaADE refuses while orb sandboxes are left. Then it does these steps in order:
+InstaADE refuses while orb sandboxes are left. Amp deletes an orb only while the provider's service runs, so InstaADE first starts the service if it is stopped. Then it does these steps in order:
 
-1. It stops the provider's service, so Amp can start no new orb, and marks the provider as being removed. While the mark lasts, a setup, **Repair** or key renewal in another InstaADE changes nothing on the provider. Then InstaADE reads the sandboxes from the API again. If Amp started an orb meanwhile, InstaADE starts the service again, clears the mark and refuses.
+1. It stops the provider's service, so Amp can start no new orb, and marks the provider as being removed. While the mark lasts, a setup, **Repair** or key renewal in another InstaADE changes nothing on the provider. Then InstaADE reads the sandboxes from the API again. If Amp started an orb meanwhile, InstaADE starts the service again, clears the mark and refuses. If the service does not start, InstaADE says so: click **Remove Amp orbs** again to start it.
 2. It deletes the provider's import builder, if one is left, and every orb snapshot of the workspace, with your sign-in. Orb snapshots are named `amp-orb-base-<time>` and `amp-orb-snap-<project>-<time>-<tag>`. A snapshot of yours whose name only starts alike, such as `amp-orb-base-backup` or `amp-orb-base-1800000000-0a1b2c3d`, stays. No orb starts from one either.
 3. It revokes every `Amp orbs` key of the workspace. It lists them after step 1, so a key that another InstaADE made meanwhile goes too.
 4. It deletes the provider sandbox.

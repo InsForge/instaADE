@@ -671,15 +671,57 @@ pub async fn rebuild_image(client: &Client, id: &str) -> Result<(), SandboxError
     exec(client, id, &req).await.map(|_| ())
 }
 
-fn orbs_left(n: usize) -> SandboxError {
+/// What `e` says, without the words its kind puts around it.
+fn reason(e: &SandboxError) -> String {
+    match e {
+        SandboxError::Setup { stderr_tail, .. } => stderr_tail.trim().to_string(),
+        SandboxError::Api(e) => e.message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Says that dispatch stays stopped after a removal, because `e`. Amp deletes no orb meanwhile.
+fn still_stopped(e: &SandboxError) -> String {
+    format!(
+        "Amp orbs are stopped on the provider, so Amp cannot delete an orb, and they did not start again: {}. Click Remove Amp orbs again to start them.",
+        reason(e)
+    )
+}
+
+/// Refuses a removal while `n` orbs are left. `stopped` is why dispatch did not start again.
+fn orbs_left(n: usize, stopped: Option<&SandboxError>) -> SandboxError {
     let what = if n == 1 {
         "1 orb sandbox is"
     } else {
         "orb sandboxes are"
     };
-    fail(format!(
+    let mut message = format!(
         "{what} left. Delete their threads in Amp first, so Amp deletes their sandboxes too."
-    ))
+    );
+    if let Some(e) = stopped {
+        message.push(' ');
+        message.push_str(&still_stopped(e));
+    }
+    fail(message)
+}
+
+/// Starts dispatch on the provider `id` again and clears its removal mark (`amp-orbs start`).
+async fn start_dispatch(client: &Client, id: &str) -> Result<(), SandboxError> {
+    exec(client, id, &program("start", STATUS_TIMEOUT_SECS))
+        .await
+        .map(drop)
+}
+
+/// Starts dispatch on the running provider `id` when it does not run. Amp deletes an orb only
+/// through dispatch, and a removal that found an orb after its stop and could not start dispatch
+/// again left it stopped. Returns why dispatch did not start. When the status cannot be read,
+/// nothing changes: the next removal tries again.
+async fn dispatch_on(client: &Client, id: &str) -> Option<SandboxError> {
+    match status(client, id).await {
+        Ok(Some(s)) if s.service == "active" => None,
+        Ok(_) => start_dispatch(client, id).await.err(),
+        Err(_) => None,
+    }
 }
 
 /// Deletes the import builder `builder` and every orb snapshot of `org`. It uses the user's
@@ -725,7 +767,8 @@ async fn purge(
 /// 1. Stops dispatch, so Amp can start no orb, and marks the provider as being removed, so no
 ///    install in another InstaADE starts it again (`amp-orbs stop`). Then reads the sandboxes
 ///    from the API. With an orb left it starts dispatch again and refuses: Amp still has its
-///    thread.
+///    thread, and deletes its orb only through dispatch. When dispatch does not start, the
+///    error says so, and the next removal starts it before it refuses (`dispatch_on`).
 /// 2. Deletes the orb snapshots and the import builder (`purge`).
 /// 3. Revokes every key of Amp orbs, listed after the stop.
 /// 4. Deletes the provider.
@@ -733,9 +776,14 @@ async fn purge(
 /// Each step uses the user's sign-in, and the stop only needs the provider to run, so a second
 /// removal can finish what a failed one left, also after step 3.
 pub async fn remove(client: &Client, org: &str, provider: &Machine) -> Result<(), SandboxError> {
-    let n = orbs_of(&client.machines().await?, org).count();
+    let machines = client.machines().await?;
+    let n = orbs_of(&machines, org).count();
     if n > 0 {
-        return Err(orbs_left(n));
+        let stopped = match find_provider(&machines, org).ok().flatten() {
+            Some(p) if p.state == "running" => dispatch_on(client, &p.id).await,
+            _ => None,
+        };
+        return Err(orbs_left(n, stopped.as_ref()));
     }
     // Only managers go on: the keys are listed again below.
     our_keys(client, org, "remove").await?;
@@ -745,14 +793,17 @@ pub async fn remove(client: &Client, org: &str, provider: &Machine) -> Result<()
     let machines = match client.machines().await {
         Ok(machines) => machines,
         Err(e) => {
-            let _ = exec(client, &provider.id, &program("start", STATUS_TIMEOUT_SECS)).await;
-            return Err(e.into());
+            let e = SandboxError::from(e);
+            return Err(match start_dispatch(client, &provider.id).await {
+                Ok(()) => e,
+                Err(s) => with_note(e, still_stopped(&s)),
+            });
         }
     };
     let n = orbs_of(&machines, org).count();
     if n > 0 {
-        let _ = exec(client, &provider.id, &program("start", STATUS_TIMEOUT_SECS)).await;
-        return Err(orbs_left(n));
+        let stopped = start_dispatch(client, &provider.id).await.err();
+        return Err(orbs_left(n, stopped.as_ref()));
     }
     // Listed after the stop: no install puts a key in place from now on, so a key that a setup
     // in another InstaADE made meanwhile is in the list, or that setup revokes it itself.
@@ -1371,6 +1422,23 @@ mod tests {
         assert!(!builder_name(&format!("{}_-", "y".repeat(46))).ends_with('-'));
     }
 
+    /// The provider answers `amp-orbs status` with dispatch in `service`, `expect` times.
+    async fn status_call(server: &MockServer, service: &str, expect: u64) {
+        let line = STATUS_LINE.replace(
+            r#""service":"active""#,
+            &format!(r#""service":"{service}""#),
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/p1/exec"))
+            .and(body_string_contains("amp-orbs status; fi"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "stdout": format!("{line}\n"), "stderr": "", "exitCode": 0
+            })))
+            .expect(expect)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn remove_refuses_while_orbs_exist() {
         let server = MockServer::start().await;
@@ -1379,6 +1447,8 @@ mod tests {
             vec![provider_json("running"), orb_json("a"), orb_json("b")],
         )
         .await;
+        status_call(&server, "active", 1).await;
+        program_call(&server, "start", 0, 0).await;
         program_call(&server, "stop", 0, 0).await;
         provider_delete(&server, 0).await;
         let e = remove(&client(&server), "o1", &the_provider())
@@ -1388,6 +1458,101 @@ mod tests {
             e.to_string().contains("Delete their threads in Amp first"),
             "{e}"
         );
+        assert!(!e.to_string().contains("stopped"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_removal_with_orbs_left_starts_the_dispatch_a_removal_left_stopped() {
+        let server = MockServer::start().await;
+        list(&server, vec![provider_json("running"), orb_json("a")]).await;
+        // An earlier removal found this orb after its stop, and could not start dispatch again.
+        status_call(&server, "inactive", 1).await;
+        program_call(&server, "start", 0, 1).await;
+        program_call(&server, "stop", 0, 0).await;
+        provider_delete(&server, 0).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("Delete their threads in Amp first"),
+            "{e}"
+        );
+        assert!(!e.to_string().contains("stopped"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_removal_with_orbs_left_says_when_dispatch_does_not_start_again() {
+        let server = MockServer::start().await;
+        list(&server, vec![provider_json("running"), orb_json("a")]).await;
+        status_call(&server, "inactive", 1).await;
+        program_call(&server, "start", 1, 1).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Delete their threads in Amp first"), "{e}");
+        assert!(e.contains("Amp orbs are stopped on the provider"), "{e}");
+        assert!(e.contains("Cannot stop the provider"), "{e}");
+        assert!(e.contains("Click Remove Amp orbs again"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_orb_found_after_the_stop_with_no_start_again_says_so() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"machines": [provider_json("running")]})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        list(&server, vec![provider_json("running"), orb_json("a")]).await;
+        keys(&server, &[("wkey_1", KEY_NAME)]).await;
+        provider_get(&server).await;
+        program_call(&server, "stop", 0, 1).await;
+        program_call(&server, "start", 1, 1).await;
+        revoke(&server, "wkey_1", 0).await;
+        provider_delete(&server, 0).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("1 orb sandbox is left"), "{e}");
+        assert!(e.contains("Amp orbs are stopped on the provider"), "{e}");
+        assert!(e.contains("Click Remove Amp orbs again"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_list_that_fails_after_the_stop_starts_dispatch_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"machines": [provider_json("running")]})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!(
+                {"error": {"code": "internal", "message": "boom", "retryable": false}})))
+            .mount(&server)
+            .await;
+        keys(&server, &[("wkey_1", KEY_NAME)]).await;
+        provider_get(&server).await;
+        program_call(&server, "stop", 0, 1).await;
+        program_call(&server, "start", 1, 1).await;
+        provider_delete(&server, 0).await;
+        let e = remove(&client(&server), "o1", &the_provider())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("boom"), "{e}");
+        assert!(e.contains("Amp orbs are stopped on the provider"), "{e}");
     }
 
     #[tokio::test]
