@@ -29,6 +29,8 @@ pub const KEY_SCOPES: [&str; 6] = [
     "images:write",
     "images:delete",
 ];
+/// How long a key is good for. Keys rank by their expiry (`key_rank`): a lower value would
+/// rank a new key below the one installed, and the provider would keep the old one.
 pub const KEY_DAYS: u32 = 365;
 /// What the sign-in terminal runs on the provider. Plain, as `ssh::terminal_args` wants.
 pub const CONNECT_COMMAND: &str = "amp-orbs-connect";
@@ -189,6 +191,17 @@ pub fn builder_name(provider_id: &str) -> String {
     name.trim_end_matches('-').to_string()
 }
 
+/// `e` with `note` after what it says.
+fn with_note(e: SandboxError, note: String) -> SandboxError {
+    match e {
+        SandboxError::Setup { ade, stderr_tail } => SandboxError::Setup {
+            ade,
+            stderr_tail: format!("{stderr_tail}\n{note}"),
+        },
+        other => fail(format!("{other}. {note}")),
+    }
+}
+
 fn fail(message: impl Into<String>) -> SandboxError {
     SandboxError::Api(api::Error {
         status: 0,
@@ -210,8 +223,8 @@ fn plain_url(url: &str) -> Option<&str> {
 }
 
 /// The script that installs `amp-orbs` and its units on the provider and prints its status.
-/// It reads the key from `AMP_ORBS_KEY`, `AMP_ORBS_KEY_ID` and `AMP_ORBS_KEY_EXPIRES`, which
-/// reach it as exec env: the key is never in the command text. `AMP_ORBS_BUILDER` names the
+/// It reads the key from `AMP_ORBS_KEY`, `AMP_ORBS_KEY_ID`, `AMP_ORBS_KEY_EXPIRES` and
+/// `AMP_ORBS_KEY_RANK`, which reach it as exec env: the key is never in the command text. `AMP_ORBS_BUILDER` names the
 /// sandbox that imports the orb image (`builder_name`).
 pub fn install_script(api_url: &str, orb: &MachineSpec) -> String {
     install_script_with(api_url, orb, INSTABOX_CLI)
@@ -239,8 +252,25 @@ fn install_script_with(api_url: &str, orb: &MachineSpec, cli: (&str, &str)) -> S
 /// installs everything and, once all of it worked, puts the new key in place for systemd, which
 /// reads it as root (`EnvironmentFile`).
 const INSTALL_TEMPLATE: &str = r##"set -eu
-: "${AMP_ORBS_KEY:?}" "${AMP_ORBS_KEY_ID:?}" "${AMP_ORBS_BUILDER:?}"
+: "${AMP_ORBS_KEY:?}" "${AMP_ORBS_KEY_ID:?}" "${AMP_ORBS_BUILDER:?}" "${AMP_ORBS_KEY_RANK:?}"
+case "$AMP_ORBS_KEY_ID$AMP_ORBS_KEY_RANK" in
+  *[!A-Za-z0-9_-]*) echo "The key id from instabox has characters it may not have" >&2; exit 1 ;;
+esac
 sudo -n install -d -m 0755 /etc/amp-orbs
+# One install at a time: two InstaADE apps may set up or renew the key at once. The lock is
+# held until the install ends, also in the second process, which inherits it.
+state=${AMP_ORBS_STATE_DIR:-/var/lib/amp-orbs}
+sudo -n install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 "$state"
+exec 9>"$state/install.lock"
+flock -w 480 9 || { echo "Another install of Amp orbs still runs on the provider" >&2; exit 1; }
+# The provider keeps the newest key (`orbs::key_rank`): with an older one, change nothing.
+used=$(sed -n 's/^AMP_ORBS_KEY_RANK=//p' "${AMP_ORBS_ENV_FILE:-/etc/amp-orbs/env}" 2>/dev/null || true)
+if [ -n "$used" ] && [ "$used" != "$AMP_ORBS_KEY_RANK" ] \
+  && [ "$(printf '%s\n%s\n' "$used" "$AMP_ORBS_KEY_RANK" | LC_ALL=C sort | tail -n 1)" = "$used" ]; then
+  echo "The provider has a newer key: this install changes nothing" >&2
+  /usr/local/bin/amp-orbs status || true
+  exit 0
+fi
 printf 'INSTABOX_API_KEY=%s\n' "$AMP_ORBS_KEY" | sudo -n sh -c 'umask 077 && cat > /etc/amp-orbs/key.new'
 rest=$(mktemp)
 cat > "$rest" <<'__AMP_ORBS_REST__'
@@ -305,6 +335,7 @@ HOME=$home
 PATH=/usr/local/bin:/usr/bin:/bin:$prefix/bin
 __API_LINE__AMP_ORBS_KEY_ID=$AMP_ORBS_KEY_ID
 AMP_ORBS_KEY_EXPIRES=${AMP_ORBS_KEY_EXPIRES:-}
+AMP_ORBS_KEY_RANK=$AMP_ORBS_KEY_RANK
 AMP_ORBS_BUILDER=$AMP_ORBS_BUILDER
 AMP_ORBS_SIZE=__SIZE__
 __AMP_ORBS_EOF__
@@ -376,18 +407,29 @@ fn key_error(e: api::Error, doing: &str) -> SandboxError {
     e.into()
 }
 
-/// The ids of the keys of Amp orbs in `org` that are not revoked. The API lists them by
-/// name, so no key is lost when the provider cannot say its own.
-async fn our_keys(client: &Client, org: &str, doing: &str) -> Result<Vec<String>, SandboxError> {
+/// The keys of Amp orbs in `org` that are not revoked. The API lists them by name, so no key
+/// is lost when the provider cannot say its own.
+async fn our_keys(
+    client: &Client,
+    org: &str,
+    doing: &str,
+) -> Result<Vec<api::OrgKeyInfo>, SandboxError> {
     let keys = client
         .org_api_keys(org)
         .await
         .map_err(|e| key_error(e, doing))?;
-    Ok(keys
-        .into_iter()
-        .filter(|k| k.name == KEY_NAME)
-        .map(|k| k.id)
-        .collect())
+    Ok(keys.into_iter().filter(|k| k.name == KEY_NAME).collect())
+}
+
+/// Where a key stands among the keys of Amp orbs: the later its expiry, the newer, and its id
+/// breaks a tie. Every InstaADE ranks keys alike, so setups that run at once agree on the
+/// newest: the provider keeps it, and each setup revokes only keys older than its own.
+/// Fixed width, so the provider compares two ranks as text.
+pub fn key_rank(expires_at: Option<&str>, id: &str) -> String {
+    let ms = expires_at
+        .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+        .map_or(0, |t| t.timestamp_millis().max(0));
+    format!("{ms:015}-{id}")
 }
 
 /// Revokes every key in `ids`, and fails when one stays.
@@ -459,8 +501,13 @@ pub struct SetUp {
 
 /// Sets Amp orbs up in `org`, or repairs them: mints a workspace key, creates the provider
 /// (or wakes the one there is) and installs `amp-orbs` on it with the key. A failed setup
-/// revokes the new key. A finished one revokes every other key of Amp orbs, and fails when one
-/// stays, so Repair tries again.
+/// revokes the new key. A finished one revokes every key of Amp orbs older than the new one
+/// (`key_rank`), and fails when one stays, so Repair tries again.
+///
+/// Another InstaADE may set up or renew at the same time. The provider installs one key at a
+/// time and keeps the newest: when it already has a newer key than this setup's, the install
+/// changes nothing and this setup revokes its own key. No setup revokes a newer key, so none
+/// revokes the key the provider uses.
 pub async fn set_up(
     client: &Client,
     org: &str,
@@ -474,11 +521,12 @@ pub async fn set_up(
         provider_spec(allowed).ok_or_else(|| fail("This workspace allows no sandbox size"))?;
     let orb = orb_spec(allowed).unwrap_or_else(|| spec.clone());
     // The keys first: nothing is created for someone who may not manage them.
-    let old_keys = our_keys(client, org, "set up").await?;
+    our_keys(client, org, "set up").await?;
     let key = client
         .create_org_api_key(org, KEY_NAME, &KEY_SCOPES, KEY_DAYS)
         .await
         .map_err(|e| key_error(e, "set up"))?;
+    let rank = key_rank(key.api_key.expires_at.as_deref(), &key.api_key.id);
     let installed = async {
         let id = match existing {
             Some(m) => {
@@ -505,6 +553,7 @@ pub async fn set_up(
                     "AMP_ORBS_KEY_EXPIRES".to_string(),
                     key.api_key.expires_at.clone().unwrap_or_default(),
                 ),
+                ("AMP_ORBS_KEY_RANK".to_string(), rank.clone()),
             ])),
             no_history: true,
         };
@@ -514,20 +563,44 @@ pub async fn set_up(
     .await;
     let (provider_id, status) = match installed {
         Err(e) => {
-            let _ = client.revoke_org_api_key(org, &key.api_key.id).await;
-            return Err(e);
+            return Err(
+                match client.revoke_org_api_key(org, &key.api_key.id).await {
+                    Ok(()) => e,
+                    Err(r) => with_note(
+                        e,
+                        format!(
+                            "The new key {} is still valid: {}. Click Repair to try again.",
+                            key.api_key.id, r.message
+                        ),
+                    ),
+                },
+            );
         }
         Ok(done) => done,
     };
-    let old_keys: Vec<String> = old_keys
-        .into_iter()
-        .filter(|k| *k != key.api_key.id)
+    // Listed now, after the install: a key that another setup made meanwhile is in the list.
+    let keys = our_keys(client, org, "set up").await?;
+    // The provider says which key it uses. Another setup's newer key may have won.
+    let lost = status
+        .as_ref()
+        .and_then(|s| s.key_id.as_deref())
+        .is_some_and(|used| used != key.api_key.id);
+    let revoke: Vec<String> = keys
+        .iter()
+        .filter(|k| {
+            if k.id == key.api_key.id {
+                lost
+            } else {
+                key_rank(k.expires_at.as_deref(), &k.id) < rank
+            }
+        })
+        .map(|k| k.id.clone())
         .collect();
-    revoke_all(client, org, &old_keys)
+    revoke_all(client, org, &revoke)
         .await
         .map_err(|e| {
             fail(format!(
-                "Amp orbs run with a new key, but an old one is still valid. Click Repair to try again. {e}"
+                "Amp orbs run, but a key they no longer use is still valid. Click Repair to try again. {e}"
             ))
         })?;
     Ok(SetUp {
@@ -619,7 +692,11 @@ pub async fn remove(client: &Client, org: &str, provider: &Machine) -> Result<()
     if n > 0 {
         return Err(orbs_left(n));
     }
-    let keys = our_keys(client, org, "remove").await?;
+    let keys: Vec<String> = our_keys(client, org, "remove")
+        .await?
+        .into_iter()
+        .map(|k| k.id)
+        .collect();
     ensure_running(client, &provider.id).await?;
     exec(client, &provider.id, &program("stop", STATUS_TIMEOUT_SECS)).await?;
     // An orb that Amp started before the stop is listed by now.
@@ -738,11 +815,17 @@ mod tests {
             .await;
     }
 
-    /// GET of the org's keys: (id, name) pairs.
+    /// GET of the org's keys: (id, name) pairs, with no expiry.
     async fn keys(server: &MockServer, keys: &[(&str, &str)]) {
+        let keys: Vec<_> = keys.iter().map(|(id, name)| (*id, *name, None)).collect();
+        keys_expiring(server, &keys).await;
+    }
+
+    /// GET of the org's keys: (id, name, expiry).
+    async fn keys_expiring(server: &MockServer, keys: &[(&str, &str, Option<&str>)]) {
         let keys: Vec<_> = keys
             .iter()
-            .map(|(id, name)| serde_json::json!({"id": id, "name": name, "expiresAt": null}))
+            .map(|(id, name, e)| serde_json::json!({"id": id, "name": name, "expiresAt": e}))
             .collect();
         Mock::given(method("GET"))
             .and(path("/v1/orgs/o1/keys"))
@@ -854,6 +937,125 @@ mod tests {
         assert_eq!(done.provider_id, "p1");
     }
 
+    #[test]
+    fn keys_rank_by_expiry_then_id() {
+        let r = |e: Option<&str>, id: &str| key_rank(e, id);
+        let later = r(Some("2027-12-04T20:33:54.138243Z"), "wkey_a");
+        let earlier = r(Some("2027-12-04T20:33:54.137Z"), "wkey_z");
+        assert!(earlier < later, "{earlier} {later}");
+        assert!(
+            r(Some("2027-12-04T20:33:54Z"), "wkey_a") < r(Some("2027-12-04T20:33:54Z"), "wkey_b")
+        );
+        assert!(
+            r(None, "wkey_z") < earlier,
+            "a key without an expiry is the oldest"
+        );
+        assert_eq!(
+            r(Some("2027-12-04T20:33:54.138Z"), "k1"),
+            "001827952434138-k1"
+        );
+        assert_eq!(r(Some("soon"), "k1"), "000000000000000-k1");
+    }
+
+    /// A setup whose install leaves the provider with `used`, and the keys listed after it.
+    async fn setup_after_another(used: &str, keys: &[(&str, &str, Option<&str>)]) -> MockServer {
+        let server = MockServer::start().await;
+        list(&server, vec![provider_json("running")]).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/p1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(provider_json("running")))
+            .mount(&server)
+            .await;
+        key(&server, 1).await;
+        keys_expiring(&server, keys).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/p1/exec"))
+            .and(body_string_contains("set -eu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "stdout": format!("{}\n", STATUS_LINE.replace("wkey_1", used)),
+                "stderr": "", "exitCode": 0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_setup_revokes_only_the_keys_older_than_its_own() {
+        // wkey_1, this setup's, expires 2027-12-03. Another setup made wkey_next meanwhile.
+        let server = setup_after_another(
+            "wkey_1",
+            &[
+                ("wkey_old", KEY_NAME, Some("2027-01-01T00:00:00Z")),
+                ("wkey_1", KEY_NAME, Some("2027-12-03T00:00:00Z")),
+                ("wkey_next", KEY_NAME, Some("2027-12-03T00:00:01Z")),
+                ("wkey_ci", "ci", None),
+            ],
+        )
+        .await;
+        revoke(&server, "wkey_old", 1).await;
+        revoke(&server, "wkey_1", 0).await;
+        revoke(&server, "wkey_next", 0).await;
+        revoke(&server, "wkey_ci", 0).await;
+        set_up(&client(&server), "o1", "", &pro(), |_| {})
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_setup_whose_key_lost_to_a_newer_one_revokes_its_own() {
+        let server = setup_after_another(
+            "wkey_next",
+            &[
+                ("wkey_1", KEY_NAME, Some("2027-12-03T00:00:00Z")),
+                ("wkey_next", KEY_NAME, Some("2027-12-03T00:00:01Z")),
+            ],
+        )
+        .await;
+        revoke(&server, "wkey_1", 1).await;
+        revoke(&server, "wkey_next", 0).await;
+        let done = set_up(&client(&server), "o1", "", &pro(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            done.status.unwrap().key_id.as_deref(),
+            Some("wkey_next"),
+            "the provider runs with the newer key"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_whose_key_stays_says_so() {
+        let server = MockServer::start().await;
+        list(&server, vec![]).await;
+        keys(&server, &[]).await;
+        key(&server, 1).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "id": "op1", "machineId": "p1", "type": "create", "state": "succeeded",
+                "machine": provider_json("running")
+            })))
+            .mount(&server)
+            .await;
+        install(&server, 1, "npm ERR! boom").await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/orgs/o1/keys/wkey_1"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!(
+                {"error": {"code": "internal", "message": "boom", "retryable": false}})))
+            .mount(&server)
+            .await;
+        let e = set_up(&client(&server), "o1", "", &pro(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(e, SandboxError::Setup { .. }), "{e:?}");
+        let e = e.to_string();
+        assert!(e.contains("npm ERR! boom"), "{e}");
+        assert!(e.contains("The new key wkey_1 is still valid"), "{e}");
+        assert!(e.contains("Click Repair"), "{e}");
+    }
+
     #[tokio::test]
     async fn set_up_refuses_a_foreign_sandbox() {
         let server = MockServer::start().await;
@@ -949,6 +1151,10 @@ mod tests {
         assert!(!body["cmd"].as_str().unwrap().contains("ibk_secret"));
         assert_eq!(body["envs"]["AMP_ORBS_KEY"], "ibk_secret");
         assert_eq!(body["envs"]["AMP_ORBS_KEY_ID"], "wkey_1");
+        assert_eq!(
+            body["envs"]["AMP_ORBS_KEY_RANK"],
+            key_rank(Some("2027-12-03T00:00:00Z"), "wkey_1")
+        );
         assert_eq!(body["noHistory"], true);
     }
 
@@ -2458,6 +2664,9 @@ case "$1" in
 esac
 "#;
 
+    /// Logs the lock it takes. macOS has no `flock`.
+    const FAKE_FLOCK: &str = "#!/bin/sh\nprintf 'flock %s\\n' \"$*\" >> \"$FAKE/log\"\n";
+
     fn has_node() -> bool {
         Command::new("node").arg("--version").output().is_ok()
     }
@@ -2472,6 +2681,15 @@ esac
 
     /// Runs the install with a tarball of `tarball` from npm, which InstaADE knows by `known`.
     fn install(tarball: &str, known: &str) -> (tempfile::TempDir, Output, Vec<String>) {
+        install_over(tarball, known, None)
+    }
+
+    /// `install` on a provider whose installed key has the rank `used`.
+    fn install_over(
+        tarball: &str,
+        known: &str,
+        used: Option<&str>,
+    ) -> (tempfile::TempDir, Output, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path();
         let bin = fake.join("bin");
@@ -2481,12 +2699,18 @@ esac
         for (path, body) in [
             (bin.join("sudo"), FAKE_SUDO),
             (bin.join("npm"), FAKE_NPM),
+            (bin.join("flock"), FAKE_FLOCK),
             (amp.join("amp"), "#!/bin/sh\n"),
         ] {
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(fake.join("log"), "").unwrap();
+        std::fs::create_dir_all(fake.join("state")).unwrap();
+        if let Some(used) = used {
+            let env = format!("AMP_ORBS_KEY_ID=wkey_0\nAMP_ORBS_KEY_RANK={used}\n");
+            std::fs::write(fake.join("installed-env"), env).unwrap();
+        }
         let orb = MachineSpec {
             vcpus: 4,
             mem_mib: 8192,
@@ -2508,6 +2732,9 @@ esac
             .env("AMP_ORBS_KEY", "ibk_secret")
             .env("AMP_ORBS_KEY_ID", "wkey_1")
             .env("AMP_ORBS_BUILDER", "amp-orb-builder-p1")
+            .env("AMP_ORBS_KEY_RANK", RANK)
+            .env("AMP_ORBS_STATE_DIR", fake.join("state"))
+            .env("AMP_ORBS_ENV_FILE", fake.join("installed-env"))
             .output()
             .unwrap();
         let log = std::fs::read_to_string(fake.join("log"))
@@ -2543,8 +2770,76 @@ esac
             env.contains("AMP_ORBS_BUILDER=amp-orb-builder-p1\n"),
             "{env}"
         );
+        assert!(
+            env.contains(&format!("AMP_ORBS_KEY_RANK={RANK}\n")),
+            "{env}"
+        );
         assert!(log.iter().all(|l| !l.contains("ibk_secret")), "{log:?}");
         assert!(log.contains(&"sudo mv -f /etc/amp-orbs/key.new /etc/amp-orbs/key".to_string()));
+        // One install at a time, from before the key is written.
+        let lock = log.iter().position(|l| l == "flock -w 480 9").unwrap();
+        let key = log
+            .iter()
+            .position(|l| l == "sudo sh -c umask 077 && cat > /etc/amp-orbs/key.new");
+        assert!(lock < key.unwrap(), "{log:?}");
+    }
+
+    /// The rank of the key the tests install: expiry 2027-12-04T20:33:54.138Z, id wkey_1.
+    const RANK: &str = "001827952434138-wkey_1";
+
+    #[test]
+    fn an_install_with_an_older_key_than_the_provider_has_changes_nothing() {
+        let (dir, out, log) =
+            install_over("tarball", &hash(b"tarball"), Some("001827952434139-wkey_0"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("The provider has a newer key"), "{stderr}");
+        assert!(!dir.path().join("root-stdin").exists(), "no key is written");
+        assert!(!log.iter().any(|l| l.contains("key.new")), "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("npm ")), "{log:?}");
+        assert!(!dir.path().join("env-file").exists());
+    }
+
+    #[test]
+    fn an_install_with_a_newer_key_replaces_the_older_one() {
+        if !has_node() {
+            return;
+        }
+        let (dir, out, log) =
+            install_over("tarball", &hash(b"tarball"), Some("001827952434137-wkey_0"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("newer key"), "{stderr}");
+        assert!(log.contains(&"sudo mv -f /etc/amp-orbs/key.new /etc/amp-orbs/key".to_string()));
+        let env = std::fs::read_to_string(dir.path().join("env-file")).unwrap();
+        assert!(
+            env.contains(&format!("AMP_ORBS_KEY_RANK={RANK}\n")),
+            "{env}"
+        );
+    }
+
+    #[test]
+    fn an_install_refuses_a_key_id_it_cannot_write_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let orb = MachineSpec {
+            vcpus: 4,
+            mem_mib: 8192,
+        };
+        let body = install_script_with("https://api.instabox.sh", &orb, ("9.9.9", "x"));
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(body)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("AMP_ORBS_KEY", "ibk_secret")
+            .env("AMP_ORBS_KEY_ID", "wkey_1 x=$(id)")
+            .env("AMP_ORBS_BUILDER", "amp-orb-builder-p1")
+            .env("AMP_ORBS_KEY_RANK", RANK)
+            .env("AMP_ORBS_STATE_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("characters it may not have"), "{stderr}");
     }
 
     #[test]

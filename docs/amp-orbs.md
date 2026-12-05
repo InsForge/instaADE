@@ -105,6 +105,8 @@ The key renews itself in its last 30 days. InstaADE reads the provider's status 
 
 InstaADE finds the old keys by their name, `Amp orbs`, in the workspace's key list, not on the provider. So it revokes them also when the provider cannot answer. A new key replaces them only once it is installed. When an old key stays valid, InstaADE says so, and **Repair** tries again.
 
+Two InstaADE apps can renew or repair at the same time, for example two admins of a team workspace. The provider installs one key at a time and keeps the newest one: the key that expires last. An app whose key is older revokes its own key. No app revokes a key newer than its own, so none revokes the key the provider uses.
+
 If InstaADE does not run in those 30 days, the key expires and Amp cannot start orbs. Open the Amp orbs page and click **Repair**.
 
 ## Remove it
@@ -132,7 +134,8 @@ Each step must succeed before the next one starts. If one fails, click **Remove 
 ## Troubleshooting
 
 - **"Only an owner or admin of this workspace can set up Amp orbs"** (or **remove**): ask an owner or admin to do it.
-- **The image failed**: click **Build again** on the setup step, or **Rebuild image** once connected. The log is `journalctl -u amp-orb-image` on the provider.- **"Amp saved no new token for instabox"** in the sign-in terminal: Amp already has a provider named `instabox`, made elsewhere. Delete it in Amp's orb settings, then click **Open sign-in terminal** again.
+- **The image failed**: click **Build again** on the setup step, or **Rebuild image** once connected. The log is `journalctl -u amp-orb-image` on the provider.
+- **"Amp saved no new token for instabox"** in the sign-in terminal: Amp already has a provider named `instabox`, made elsewhere. Delete it in Amp's orb settings, then click **Open sign-in terminal** again.
 - **"instabox does not know orb type …"** in the thread's setup log: the provider has an orb type with a name not in [Orb sizes](#orb-sizes). Amp cannot rename it, so add a type with a name from the table, and pick that one.
 - **Amp does not start orbs**: open the Amp orbs page. If a step is not ticked, click **Repair**. The provider's log is `journalctl -u amp-orb-provider`.
 - **"A sandbox named amp-orb-provider is already in this workspace"**: InstaADE did not make that sandbox, so setup does not take it over. Rename or delete it, then set up again.
