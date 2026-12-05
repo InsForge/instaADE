@@ -191,6 +191,43 @@ pub fn builder_name(provider_id: &str) -> String {
     name.trim_end_matches('-').to_string()
 }
 
+/// Whether `name` is one `amp-orbs` gives a snapshot: the image's `amp-orb-base-<time>`, or a
+/// project's `amp-orb-snap-<project>-<time>`, then `-<tag>` (`snap_prefix` and `STAMP` in
+/// the program). Removal deletes these only, never a snapshot of the user's that only starts
+/// alike, such as `amp-orb-base-my-backup`.
+fn orb_snapshot(name: &str) -> bool {
+    fn time(s: &str) -> bool {
+        (10..=13).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn tag(s: &str) -> bool {
+        s.len() == 8
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    // What precedes the stamp, and whether a stamp ends `rest`: <time> or <time>-<tag>.
+    fn before_stamp(rest: &str) -> Option<&str> {
+        let (head, last) = rest.rsplit_once('-').unwrap_or(("", rest));
+        if time(last) {
+            return Some(head);
+        }
+        let (head, t) = head.rsplit_once('-').unwrap_or(("", head));
+        (tag(last) && time(t)).then_some(head)
+    }
+    if let Some(rest) = name.strip_prefix(BASE_PREFIX) {
+        return before_stamp(rest) == Some("");
+    }
+    let Some(rest) = name.strip_prefix(SNAP_PREFIX) else {
+        return false;
+    };
+    let Some(project) = before_stamp(rest) else {
+        return false;
+    };
+    (1..=95).contains(&project.len())
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// `e` with `note` after what it says.
 fn with_note(e: SandboxError, note: String) -> SandboxError {
     match e {
@@ -263,6 +300,15 @@ state=${AMP_ORBS_STATE_DIR:-/var/lib/amp-orbs}
 sudo -n install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 "$state"
 exec 9>"$state/install.lock"
 flock -w 480 9 || { echo "Another install of Amp orbs still runs on the provider" >&2; exit 1; }
+# A removal (`amp-orbs stop`) marked the provider: change nothing, for 30 minutes.
+since=$(cat "$state/removing" 2>/dev/null || true)
+case "$since" in
+  ''|*[!0-9]*) ;;
+  *) if [ $(( $(date +%s) - since )) -lt 1800 ]; then
+       echo "Amp orbs are being removed from this workspace. Remove them again to finish, or click Repair after 30 minutes." >&2
+       exit 1
+     fi ;;
+esac
 # The provider keeps the newest key (`orbs::key_rank`): with an older one, change nothing.
 used=$(sed -n 's/^AMP_ORBS_KEY_RANK=//p' "${AMP_ORBS_ENV_FILE:-/etc/amp-orbs/env}" 2>/dev/null || true)
 if [ -n "$used" ] && [ "$used" != "$AMP_ORBS_KEY_RANK" ] \
@@ -658,10 +704,7 @@ async fn purge(
         .snapshots()
         .await?
         .into_iter()
-        .filter(|s| {
-            s.org_id.as_deref() == Some(org)
-                && (s.name.starts_with(BASE_PREFIX) || s.name.starts_with(SNAP_PREFIX))
-        })
+        .filter(|s| s.org_id.as_deref() == Some(org) && orb_snapshot(&s.name))
         .collect();
     for s in &snapshots {
         if let Err(e) = client.delete_snapshot(&s.id, &new_key()).await {
@@ -679,10 +722,12 @@ async fn purge(
 }
 
 /// Removes Amp orbs from `org`. Each step must succeed before the next one starts:
-/// 1. Stops dispatch, so Amp can start no orb, then reads the sandboxes from the API. With an
-///    orb left it starts dispatch again and refuses: Amp still has its thread.
+/// 1. Stops dispatch, so Amp can start no orb, and marks the provider as being removed, so no
+///    install in another InstaADE starts it again (`amp-orbs stop`). Then reads the sandboxes
+///    from the API. With an orb left it starts dispatch again and refuses: Amp still has its
+///    thread.
 /// 2. Deletes the orb snapshots and the import builder (`purge`).
-/// 3. Revokes every key of Amp orbs.
+/// 3. Revokes every key of Amp orbs, listed after the stop.
 /// 4. Deletes the provider.
 ///
 /// Each step uses the user's sign-in, and the stop only needs the provider to run, so a second
@@ -692,11 +737,8 @@ pub async fn remove(client: &Client, org: &str, provider: &Machine) -> Result<()
     if n > 0 {
         return Err(orbs_left(n));
     }
-    let keys: Vec<String> = our_keys(client, org, "remove")
-        .await?
-        .into_iter()
-        .map(|k| k.id)
-        .collect();
+    // Only managers go on: the keys are listed again below.
+    our_keys(client, org, "remove").await?;
     ensure_running(client, &provider.id).await?;
     exec(client, &provider.id, &program("stop", STATUS_TIMEOUT_SECS)).await?;
     // An orb that Amp started before the stop is listed by now.
@@ -712,6 +754,13 @@ pub async fn remove(client: &Client, org: &str, provider: &Machine) -> Result<()
         let _ = exec(client, &provider.id, &program("start", STATUS_TIMEOUT_SECS)).await;
         return Err(orbs_left(n));
     }
+    // Listed after the stop: no install puts a key in place from now on, so a key that a setup
+    // in another InstaADE made meanwhile is in the list, or that setup revokes it itself.
+    let keys: Vec<String> = our_keys(client, org, "remove")
+        .await?
+        .into_iter()
+        .map(|k| k.id)
+        .collect();
     purge(client, org, &machines, &builder_name(&provider.id)).await?;
     revoke_all(client, org, &keys).await?;
     crate::sandbox::lifecycle::delete(client, &provider.id).await
@@ -935,6 +984,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(done.provider_id, "p1");
+    }
+
+    #[test]
+    fn only_the_names_amp_orbs_gives_are_orb_snapshots() {
+        for ours in [
+            "amp-orb-base-1800000000",
+            "amp-orb-base-1800000000123",
+            "amp-orb-snap-repo-1800000001",
+            "amp-orb-snap-repo-1800000001-0a1b2c3d",
+            "amp-orb-snap-owner-repo.git_x-1800000001-0a1b2c3d",
+            "amp-orb-snap-2024-1800000001",
+        ] {
+            assert!(orb_snapshot(ours), "{ours}");
+        }
+        for not in [
+            "amp-orb-base-my-backup",
+            "amp-orb-base-",
+            "amp-orb-base-180000000",
+            "amp-orb-base-repo-1800000000",
+            "amp-orb-snap-important",
+            "amp-orb-snap-1800000001",
+            "amp-orb-snap--1800000001",
+            "amp-orb-snap-repo-1800000001-ZZZZZZZZ",
+            "amp-orb-snap-repo-1800000001-0a1b2c3",
+            "amp-orb-snap-re po-1800000001",
+            "my-amp-orb-base-1800000000",
+        ] {
+            assert!(!orb_snapshot(not), "{not}");
+        }
+        let long = format!("amp-orb-snap-{}-1800000001", "p".repeat(96));
+        assert!(!orb_snapshot(&long));
     }
 
     #[test]
@@ -1375,23 +1455,40 @@ mod tests {
             ],
         )
         .await;
-        keys(
-            &server,
-            &[
-                ("wkey_1", KEY_NAME),
-                ("wkey_0", KEY_NAME),
-                ("wkey_ci", "ci"),
-            ],
-        )
-        .await;
+        // A setup in another InstaADE made wkey_repair while the removal stopped the provider.
+        let listed = |ids: &[&str]| {
+            let keys: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let name = if *id == "wkey_ci" { "ci" } else { KEY_NAME };
+                    serde_json::json!({"id": id, "name": name, "expiresAt": null})
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": keys}))
+        };
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs/o1/keys"))
+            .respond_with(listed(&["wkey_1", "wkey_0", "wkey_ci"]))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs/o1/keys"))
+            .respond_with(listed(&["wkey_1", "wkey_0", "wkey_ci", "wkey_repair"]))
+            .mount(&server)
+            .await;
         provider_get(&server).await;
         snapshots(
             &server,
             vec![
                 snapshot_json("sn_b", "amp-orb-base-1800000000", "o1"),
-                snapshot_json("sn_p", "amp-orb-snap-repo-1800000001", "o1"),
+                snapshot_json("sn_p", "amp-orb-snap-repo-1800000001-0a1b2c3d", "o1"),
                 snapshot_json("sn_other_org", "amp-orb-base-1800000000", "o2"),
                 snapshot_json("sn_mine", "my-own", "o1"),
+                // The user's, named alike but not as amp-orbs names its own.
+                snapshot_json("sn_backup", "amp-orb-base-my-backup", "o1"),
+                snapshot_json("sn_important", "amp-orb-snap-important", "o1"),
             ],
         )
         .await;
@@ -1401,6 +1498,8 @@ mod tests {
         snapshot_delete(&server, "sn_p", 1).await;
         snapshot_delete(&server, "sn_other_org", 0).await;
         snapshot_delete(&server, "sn_mine", 0).await;
+        snapshot_delete(&server, "sn_backup", 0).await;
+        snapshot_delete(&server, "sn_important", 0).await;
         Mock::given(method("DELETE"))
             .and(path("/v1/machines/b1"))
             .respond_with(deleted("b1", &builder_name("p1")))
@@ -1415,9 +1514,10 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        // Both keys go, also one the provider no longer knows.
+        // Every key goes, also one the provider no longer knows, and one made meanwhile.
         revoke(&server, "wkey_1", 1).await;
         revoke(&server, "wkey_0", 1).await;
+        revoke(&server, "wkey_repair", 1).await;
         revoke(&server, "wkey_ci", 0).await;
         provider_delete(&server, 1).await;
         remove(&client(&server), "o1", &the_provider())
@@ -1478,7 +1578,8 @@ mod tests {
     async fn a_second_removal_finishes_after_the_provider_delete_failed() {
         let server = MockServer::start().await;
         list(&server, vec![provider_json("running")]).await;
-        // The first removal revokes the key and deletes the snapshot; the API then lists neither.
+        // The first removal, which lists the keys twice, revokes the key and deletes the
+        // snapshot; the API then lists neither.
         Mock::given(method("GET"))
             .and(path("/v1/orgs/o1/keys"))
             .respond_with(
@@ -1486,7 +1587,7 @@ mod tests {
                     serde_json::json!({"keys": [{"id": "wkey_1", "name": KEY_NAME}]}),
                 ),
             )
-            .up_to_n_times(1)
+            .up_to_n_times(2)
             .mount(&server)
             .await;
         keys(&server, &[]).await;
@@ -1799,6 +1900,9 @@ exit "${FAKE_SYSTEMCTL_EXIT:-0}"
 
     const FAKE_SUDO: &str = "#!/bin/bash\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n";
 
+    /// Logs the lock it takes. macOS has no `flock`.
+    const FAKE_FLOCK: &str = "#!/bin/sh\nprintf 'flock %s\\n' \"$*\" >> \"$FAKE/log\"\n";
+
     /// `date +%s` says FAKE_EPOCH when it is set, so two pauses can fall in one second.
     const FAKE_DATE: &str = r#"#!/bin/bash
 if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exec /bin/date "$@"; fi
@@ -1820,6 +1924,7 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
                 ("amp", FAKE_AMP),
                 ("systemctl", FAKE_SYSTEMCTL),
                 ("sudo", FAKE_SUDO),
+                ("flock", FAKE_FLOCK),
                 ("date", FAKE_DATE),
                 ("amp-orbs", PROGRAM),
             ] {
@@ -2604,13 +2709,17 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
     fn stop_turns_dispatch_and_image_builds_off() {
         let fake = Fake::new(serde_json::json!([]));
         ok(&fake.run(&["stop"], &[]));
+        // Under the install lock, and marked first: no install starts dispatch again.
         assert_eq!(
             fake.log(),
             vec![
+                "flock -w 30 9",
                 "systemctl disable --now amp-orb-provider amp-orb-image.timer",
                 "systemctl stop amp-orb-image",
             ]
         );
+        let mark = std::fs::read_to_string(fake.path().join("state/removing")).unwrap();
+        assert!(mark.trim().parse::<u64>().is_ok(), "{mark}");
         let out = fake.run(&["stop"], &[("FAKE_SYSTEMCTL_EXIT", "1")]);
         assert!(!out.status.success());
     }
@@ -2624,6 +2733,7 @@ if [ "$1" = +%s ] && [ -n "${FAKE_EPOCH:-}" ]; then echo "$FAKE_EPOCH"; else exe
             fake.log().last().unwrap(),
             "systemctl enable --now amp-orb-provider amp-orb-image.timer"
         );
+        assert!(!fake.path().join("state/removing").exists());
     }
 }
 
@@ -2690,6 +2800,16 @@ esac
         known: &str,
         used: Option<&str>,
     ) -> (tempfile::TempDir, Output, Vec<String>) {
+        install_while(tarball, known, used, None)
+    }
+
+    /// `install_over` on a provider that a removal marked `removing` seconds ago.
+    fn install_while(
+        tarball: &str,
+        known: &str,
+        used: Option<&str>,
+        removing: Option<u64>,
+    ) -> (tempfile::TempDir, Output, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path();
         let bin = fake.join("bin");
@@ -2707,6 +2827,13 @@ esac
         }
         std::fs::write(fake.join("log"), "").unwrap();
         std::fs::create_dir_all(fake.join("state")).unwrap();
+        if let Some(ago) = removing {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            std::fs::write(fake.join("state/removing"), format!("{}\n", now - ago)).unwrap();
+        }
         if let Some(used) = used {
             let env = format!("AMP_ORBS_KEY_ID=wkey_0\nAMP_ORBS_KEY_RANK={used}\n");
             std::fs::write(fake.join("installed-env"), env).unwrap();
@@ -2798,6 +2925,28 @@ esac
         assert!(!log.iter().any(|l| l.contains("key.new")), "{log:?}");
         assert!(!log.iter().any(|l| l.starts_with("npm ")), "{log:?}");
         assert!(!dir.path().join("env-file").exists());
+    }
+
+    #[test]
+    fn an_install_on_a_provider_being_removed_changes_nothing() {
+        let (dir, out, log) = install_while("tarball", &hash(b"tarball"), None, Some(60));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("being removed"), "{stderr}");
+        assert!(!dir.path().join("root-stdin").exists(), "no key is written");
+        assert!(!log.iter().any(|l| l.starts_with("npm ")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("systemctl")), "{log:?}");
+    }
+
+    #[test]
+    fn a_removal_mark_older_than_30_minutes_does_not_stop_an_install() {
+        if !has_node() {
+            return;
+        }
+        let (_dir, out, log) = install_while("tarball", &hash(b"tarball"), None, Some(1801));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("being removed"), "{stderr}");
+        assert!(log.contains(&"sudo mv -f /etc/amp-orbs/key.new /etc/amp-orbs/key".to_string()));
     }
 
     #[test]

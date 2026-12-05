@@ -431,13 +431,27 @@ image_build() {
     done
 }
 
-# Stops dispatch, so Amp can start no orb, and the image builds. `start` undoes it.
+# lock takes the lock an install holds (`orbs::install_script`), so no install runs meanwhile.
+lock() {
+  mkdir -p "$STATE_DIR" || die "Cannot make $STATE_DIR"
+  exec 9>>"$STATE_DIR/install.lock" || die "Cannot open the install lock"
+  flock -w 30 9 || die "An install of Amp orbs runs on the provider. Try again in a few minutes."
+}
+
+# Stops dispatch, so Amp can start no orb, and the image builds. It marks the provider as being
+# removed first: an install that waits for the lock then sees the mark and changes nothing, so
+# no setup or renewal in another InstaADE starts dispatch again or puts a new key in place. The
+# mark counts for 30 minutes. `start` undoes both.
 stop() {
+  lock
+  date +%s >"$STATE_DIR/removing" || die "Cannot mark the provider as being removed"
   sudo -n systemctl disable --now amp-orb-provider amp-orb-image.timer >/dev/null || die "Cannot stop the provider"
   sudo -n systemctl stop amp-orb-image >/dev/null || die "Cannot stop the image build"
 }
 
 start() {
+  lock
+  rm -f "$STATE_DIR/removing" || die "Cannot clear the removal mark"
   sudo -n systemctl enable --now amp-orb-provider amp-orb-image.timer >/dev/null || die "Cannot start the provider"
 }
 
