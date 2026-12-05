@@ -1,0 +1,200 @@
+//! Codync, persistent coding-agent bots you message from a phone, a desktop app or a terminal
+//! (codync.dev). Its host, `codync-host`, runs on the machine the bots work on and drives the
+//! agents there (Claude Code, Codex and others) over ACP. Like Amp, it has no app here that
+//! InstaADE opens: InstaADE installs the host on the sandbox with Codync's own install script,
+//! runs it as a systemd user service, and opens the user's terminal with an SSH session that
+//! starts Codync's terminal UI there. The terminal UI pairs a phone (**Pair phone…**), and the
+//! bots keep running after the terminal closes.
+//! On this computer: the OpenSSH client that the terminal runs, found as for Herdr.
+
+use crate::ade::{Platform, Terminal};
+
+pub use crate::ade::herdr::{DOWNLOAD_URL, locate, version};
+
+pub const ID: &str = "codync";
+pub const NAME: &str = "Codync";
+pub const SHORT_NAME: &str = "Codync";
+/// Where InstaADE opens a terminal (`ssh::open_in_terminal`).
+pub const PLATFORMS: &[Platform] = &[Platform::MacOs, Platform::Windows];
+/// Codync takes no links from InstaADE, so the app opens none for it.
+pub const URL_SCHEME: &str = "";
+
+/// Codync has no app of its own that InstaADE opens: it always opens in the terminal. The SSH
+/// session runs one plain word (`ssh::terminal_args`), so the setup puts `codync-tui`, which
+/// runs `codync-host tui`, on an SSH command's PATH.
+pub const TERMINAL: Terminal = Terminal {
+    command: "codync-tui",
+    app: None,
+};
+
+/// What the app says when this computer has no OpenSSH client.
+pub const MISSING: &str = "Codync opens in a terminal over SSH, and this computer has no OpenSSH client. Install it first.";
+
+// ---- the sandbox ----
+
+/// Prints the host's version on the sandbox, such as `codync-host 2.56.0`, or nothing when it
+/// is not installed.
+pub const VERSION_SCRIPT: &str = "codync-host --version 2>/dev/null || true";
+
+/// Installs Codync's host on the sandbox when an SSH command cannot find it, runs it as a
+/// service, then prints its version. Codync's install script puts `codync-host` in
+/// `~/.local/bin` and checks its SHA-256; `--host-only` leaves out the desktop app. An SSH
+/// command runs with sshd's PATH, which lacks that folder, so the script links it as
+/// `/usr/local/bin/codync-host`, and writes `/usr/local/bin/codync-tui` for the terminal.
+/// `codync-host install` writes and starts a systemd user service, from a login shell so the
+/// service gets the PATH where the agents are; a sandbox that has the service only starts it,
+/// so a Reconnect never restarts the bots. Lingering keeps the service up from boot, with no
+/// login. The host updates itself in place. The download stops after 60 s, the install script
+/// after 5 minutes, and the host must answer on its port within 30 s. A failure prints the
+/// last lines of what failed and one short line.
+pub const SETUP_SCRIPT: &str = r#"set -eu
+export PATH=/usr/local/bin:/usr/bin:/bin
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+if ! command -v codync-host >/dev/null 2>&1; then
+  if [ ! -x "$HOME/.local/bin/codync-host" ]; then
+    if ! curl -fsSL --max-time 60 https://raw.githubusercontent.com/leepokai/Codync/main/packaging/install.sh -o "$tmp/install.sh"; then
+      echo "Could not download Codync's install script." >&2
+      exit 1
+    fi
+    rc=0
+    CODYNC_BIN_DIR="$HOME/.local/bin" timeout 300 sh "$tmp/install.sh" --host-only </dev/null >"$tmp/log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      tail -n 3 "$tmp/log" >&2
+      if [ "$rc" -eq 124 ]; then
+        echo "Codync's install script did not finish in 5 minutes." >&2
+      else
+        echo "Codync's install script failed." >&2
+      fi
+      exit 1
+    fi
+  fi
+  sudo -n ln -sfn "$HOME/.local/bin/codync-host" /usr/local/bin/codync-host
+fi
+if [ ! -x /usr/local/bin/codync-tui ]; then
+  printf '#!/bin/sh\nexec codync-host tui "$@"\n' >"$tmp/codync-tui"
+  sudo -n install -m 0755 "$tmp/codync-tui" /usr/local/bin/codync-tui
+fi
+sudo -n loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
+rc=0
+if [ -f "$HOME/.config/systemd/user/codync-host.service" ]; then
+  timeout -k 10 60 systemctl --user start codync-host </dev/null >"$tmp/log" 2>&1 || rc=$?
+else
+  timeout -k 10 60 bash -lc 'exec codync-host install' </dev/null >"$tmp/log" 2>&1 || rc=$?
+fi
+if [ "$rc" -ne 0 ]; then
+  tail -n 3 "$tmp/log" >&2
+  echo "Codync could not start its host." >&2
+  exit 1
+fi
+end=$(( $(date +%s) + 30 ))
+until curl -fsS --max-time 2 http://127.0.0.1:19222/health >/dev/null 2>&1; do
+  if [ "$(date +%s)" -ge "$end" ]; then
+    echo "The Codync host did not start." >&2
+    exit 1
+  fi
+  sleep 1
+done
+codync-host --version 2>/dev/null || true
+"#;
+
+/// Parses `codync-host 2.56.0` into `2.56.0`: the version on the last line that has one.
+pub fn parse_version(out: &str) -> Option<String> {
+    out.lines().rev().find_map(|line| {
+        let v = line.trim().strip_prefix("codync-host ")?.trim();
+        let ok = v.starts_with(|c: char| c.is_ascii_digit())
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+        ok.then(|| v.to_string())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_version_codync_prints() {
+        assert_eq!(
+            parse_version("codync-host 2.56.0\n").as_deref(),
+            Some("2.56.0")
+        );
+        assert_eq!(
+            parse_version("codync-host 2.57.0-dev.1\r\n").as_deref(),
+            Some("2.57.0-dev.1")
+        );
+        assert_eq!(
+            parse_version("codync-host 2.55.0\ncodync-host 2.56.0\n").as_deref(),
+            Some("2.56.0"),
+            "the last line"
+        );
+        for bad in [
+            "",
+            "codync-host\n",
+            "bash: codync-host: command not found",
+            "codync-host v2.56.0",
+            "codync-host 2.56.0;rm",
+            "herdr 0.9.5",
+            "2.56.0",
+        ] {
+            assert_eq!(parse_version(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn setup_installs_only_when_an_ssh_command_cannot_find_the_host() {
+        let s = SETUP_SCRIPT;
+        assert!(s.starts_with("set -eu\nexport PATH=/usr/local/bin:/usr/bin:/bin\n"));
+        let check = s.find("if ! command -v codync-host").unwrap();
+        let installed = s
+            .find("if [ ! -x \"$HOME/.local/bin/codync-host\" ]")
+            .unwrap();
+        let download = s
+            .find("curl -fsSL --max-time 60 https://raw.githubusercontent.com/leepokai/Codync/main/packaging/install.sh -o")
+            .unwrap();
+        let install = s
+            .find("timeout 300 sh \"$tmp/install.sh\" --host-only")
+            .unwrap();
+        let link = s
+            .find("sudo -n ln -sfn \"$HOME/.local/bin/codync-host\" /usr/local/bin/codync-host")
+            .unwrap();
+        let tui = s
+            .find("sudo -n install -m 0755 \"$tmp/codync-tui\" /usr/local/bin/codync-tui")
+            .unwrap();
+        let service = s.find("bash -lc 'exec codync-host install'").unwrap();
+        let health = s.find("http://127.0.0.1:19222/health").unwrap();
+        assert!(
+            check < installed
+                && installed < download
+                && download < install
+                && install < link
+                && link < tui
+                && tui < service
+                && service < health
+        );
+        // The script's output stays out of what the version is read from, and asks nothing.
+        assert!(s.contains("</dev/null >\"$tmp/log\" 2>&1"));
+        // A failure says so in one plain line, after the script's last lines.
+        assert!(s.contains("tail -n 3 \"$tmp/log\" >&2"));
+        assert!(s.contains("echo \"Codync's install script failed.\" >&2"));
+        assert!(s.contains("echo \"The Codync host did not start.\" >&2"));
+        // A sandbox with the service only starts it, so a Reconnect never restarts the bots.
+        assert!(s.contains("systemctl --user start codync-host"));
+        // The last line prints the version.
+        assert!(s.ends_with(&format!("{VERSION_SCRIPT}\n")));
+    }
+
+    #[test]
+    fn the_terminal_runs_the_tui_and_needs_only_the_ssh_client_here() {
+        assert_eq!(TERMINAL.command, "codync-tui");
+        assert!(TERMINAL.app.is_none());
+        assert!(SETUP_SCRIPT.contains("exec codync-host tui"));
+        assert_eq!(DOWNLOAD_URL, crate::ade::herdr::DOWNLOAD_URL);
+        assert!(MISSING.contains("no OpenSSH client"));
+        assert!(version(std::path::Path::new("/nonexistent/ssh")).is_err());
+        if cfg!(target_os = "macos") {
+            assert_eq!(locate(), crate::ade::herdr::locate());
+        }
+    }
+}

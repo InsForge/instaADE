@@ -40,7 +40,7 @@ For Orca, Paseo, Rex, a first Paradev setup that Paradev's CLI does not do, and 
 InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each token lasts 30 days. InstaADE uses the stored one while it has more than a day left, else it makes a new one.
 
 - The **background token** is for an app that stays connected by itself and checks the connection every few seconds: cmux, Orca, Paseo, Herdr Desktop and Rex. When instabox applies background tokens to the sandbox, the connections of this token do not wake the sandbox and do not count as activity. So an idle app does not keep the sandbox awake. An agent at work still keeps it awake, through the ADE's activity probe and the sandbox's terminals and CPU. InstaADE asks for this token with `background: true`. An instabox that does not know background tokens makes an ordinary token. InstaADE then uses that token in its place, and writes this to its log once.
-- The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Amp, Paradev's host setup (its CLI and its SSH address) and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
+- The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Amp, Codync, Paradev's host setup (its CLI and its SSH address) and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
 
 The SSH host that Orca, Paseo, Herdr Desktop and Rex use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
 
@@ -377,6 +377,40 @@ InstaADE never updates or restarts a Rex the sandbox already has: its server may
 Rex reads the host, which holds an SSH token, so InstaADE starts only the real Rex app: Rex in `/Applications` or `~/Applications`. Its bundle identifier must be `com.superlogical.rex`, and `codesign` must find it signed with Superlogical's Developer ID (team `AG92C3PT77`). InstaADE checks this when it looks for Rex, again before it wakes, creates or marks a sandbox for Rex, and again after the wake, right before it makes or loads the token. Rex's app is for macOS 15 and later on Apple silicon. So InstaADE lists Rex only on a Mac with Apple silicon and macOS 15 or later, also when InstaADE's Intel build runs there under Rosetta. It does not list Rex on an Intel Mac, on an older macOS or on Windows.
 
 Rex has no idle probe. Its agents run in terminals of the Rex server on the sandbox, so the sandbox sleeps by its terminals and CPU, as with Herdr. A Rex that stays connected, with idle sessions, does not keep the sandbox awake.
+
+## Codync
+
+[Codync](https://codync.dev) runs coding agents (Claude Code, Codex and others) as persistent, named bots that you message from a phone, a desktop app or a terminal. Its host, `codync-host`, runs on the machine the bots work on and drives the agents there over ACP. Like Amp, it runs on the sandbox, and InstaADE opens it in your terminal over SSH. Nothing of Codync has to run on your computer, and no app gets an SSH token.
+
+**Install Codync** wakes the sandbox and runs one command on it:
+
+- When an SSH command cannot find `codync-host`, the command runs Codync's install script, `https://raw.githubusercontent.com/leepokai/Codync/main/packaging/install.sh`, with `--host-only`. It puts the latest host in `~/.local/bin/codync-host` and checks its SHA-256. The host is one static binary. An SSH command's PATH lacks `~/.local/bin`, so InstaADE links it as `/usr/local/bin/codync-host`. A host the sandbox already has stays as it is.
+- It writes `/usr/local/bin/codync-tui`, which runs `codync-host tui`, since the SSH session runs one plain word.
+- It turns on lingering for the sandbox's user, so the host starts at boot with no login. When the sandbox has no `codync-host` service yet, it runs `codync-host install` from a login shell, which writes and starts a systemd user service that keeps the login PATH, where the agents are. When the service is there, it only starts it, so a **Reconnect** never restarts bots at work.
+- The host must answer on `127.0.0.1:19222` within 30 seconds. Then it prints `codync-host --version`. When the command fails or prints no version, the sandbox does not get `codync` in its mark.
+- The download stops after 60 seconds and the install script after 5 minutes. When the download fails, the error ends with "Could not download Codync's install script." When the script fails or runs out of time, the error shows its last 3 lines and one line that says which. When the service does not start, the error ends with "Codync could not start its host." or "The Codync host did not start."
+
+Then Codync opens, as with **Open in Codync**. **Reconnect** runs the same command again, which installs nothing while the host is there, and opens Codync.
+
+**Open in Codync** opens your terminal as **Open in Amp** does, with the same checks and the same [ordinary token](#ssh-tokens). The SSH session runs `codync-tui`:
+
+```
+<OpenSSH client> -t -o StrictHostKeyChecking=accept-new -p 2222 <SSH token>@ssh.instabox.sh codync-tui
+```
+
+The first time:
+
+1. Sign in to the agents your bots will use, on the sandbox, as you would for any terminal use: for example `claude` or `codex login` in **Open in Terminal**, or **Sign in to Claude Code or Codex** in the sandbox's details. Claude Code and Codex run through ACP adapters fetched with `npx`, so they need Node.js on the sandbox. Without it, Codync offers to add its own copy.
+2. In Codync's terminal UI, make a bot and message it.
+3. To message the bots from your phone, open **Pair phone…** in the terminal UI and scan the QR code with the Codync app (iPhone or Android). Away from the sandbox's network, the phone reaches the host through Codync's end-to-end encrypted relay, which needs the host and the phone signed in to the same Codync account.
+
+- Codync keeps its data on the sandbox, in `~/.codync` under `/data/home`, which a pause or a stop keeps.
+- Closing the terminal ends only the terminal UI. The host and its bots keep running on the sandbox.
+- The host updates itself in place, so the link follows. InstaADE never updates it.
+
+On your computer, InstaADE needs only the OpenSSH client, as for Herdr and Amp. Settings shows its version next to Codync. Without it, nothing wakes or changes, and InstaADE asks you to install the OpenSSH client.
+
+Codync has no idle probe yet, so the sandbox sleeps by its terminals and CPU. A bot that works with no terminal open can have the sandbox pause under it, and a phone cannot reach a sandbox that sleeps until something wakes it, such as **Open in Codync**.
 
 ## Several ADEs on one sandbox
 

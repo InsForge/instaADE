@@ -4,6 +4,7 @@
 
 pub mod amp;
 pub mod cmux;
+pub mod codync;
 pub mod herdr;
 pub mod herdr_desktop;
 pub mod orca;
@@ -31,6 +32,7 @@ pub const ALL: &[Ade] = &[
     Ade::Herdr,
     Ade::Amp,
     Ade::Rex,
+    Ade::Codync,
 ];
 
 /// Exit code of every ADE's setup script when the ADE is busy and its update waits.
@@ -39,7 +41,7 @@ pub const SETUP_EXIT_BUSY: i32 = 3;
 /// Where an ADE's setup puts its idle probe. instabox-guest-agent runs every file here.
 pub const ACTIVITY_DIR: &str = "/usr/local/lib/instabox/activity.d";
 
-/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`) is its JSON form and an entry of a connected sandbox's mark.
+/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`, `codync`) is its JSON form and an entry of a connected sandbox's mark.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Ade {
@@ -52,6 +54,7 @@ pub enum Ade {
     Herdr,
     Amp,
     Rex,
+    Codync,
 }
 
 /// A platform the desktop side of an ADE runs on.
@@ -445,6 +448,7 @@ impl Ade {
             Ade::Paseo => paseo::ID,
             Ade::Herdr => herdr::ID,
             Ade::Amp => amp::ID,
+            Ade::Codync => codync::ID,
             Ade::Rex => rex::ID,
         }
     }
@@ -459,6 +463,7 @@ impl Ade {
             Ade::Paseo => paseo::NAME,
             Ade::Herdr => herdr::NAME,
             Ade::Amp => amp::NAME,
+            Ade::Codync => codync::NAME,
             Ade::Rex => rex::NAME,
         }
     }
@@ -473,6 +478,7 @@ impl Ade {
             Ade::Paseo => paseo::SHORT_NAME,
             Ade::Herdr => herdr::SHORT_NAME,
             Ade::Amp => amp::SHORT_NAME,
+            Ade::Codync => codync::SHORT_NAME,
             Ade::Rex => rex::SHORT_NAME,
         }
     }
@@ -486,6 +492,7 @@ impl Ade {
             Ade::Paseo => paseo::PLATFORMS,
             Ade::Herdr => herdr::PLATFORMS,
             Ade::Amp => amp::PLATFORMS,
+            Ade::Codync => codync::PLATFORMS,
             Ade::Rex => rex::PLATFORMS,
         }
     }
@@ -507,6 +514,7 @@ impl Ade {
             Ade::Paseo => paseo::DOWNLOAD_URL,
             Ade::Herdr => herdr::DOWNLOAD_URL,
             Ade::Amp => amp::DOWNLOAD_URL,
+            Ade::Codync => codync::DOWNLOAD_URL,
             Ade::Rex => rex::DOWNLOAD_URL,
         }
     }
@@ -521,6 +529,7 @@ impl Ade {
             Ade::Paseo => paseo::URL_SCHEME,
             Ade::Herdr => herdr::URL_SCHEME,
             Ade::Amp => amp::URL_SCHEME,
+            Ade::Codync => codync::URL_SCHEME,
             Ade::Rex => rex::URL_SCHEME,
         }
     }
@@ -538,6 +547,7 @@ impl Ade {
             Ade::Paseo => paseo::locate(),
             Ade::Herdr => herdr::locate(),
             Ade::Amp => amp::locate(),
+            Ade::Codync => codync::locate(),
             Ade::Rex => rex::locate(),
         }
     }
@@ -553,6 +563,7 @@ impl Ade {
             Ade::Paseo => paseo::version(path),
             Ade::Herdr => herdr::version(path),
             Ade::Amp => amp::version(path),
+            Ade::Codync => codync::version(path),
             Ade::Rex => rex::version(path),
         }
     }
@@ -576,6 +587,7 @@ impl Ade {
             Ade::Paseo => paseo::verify(path),
             Ade::Herdr => true,
             Ade::Amp => true,
+            Ade::Codync => true,
             Ade::Rex => rex::verify(path),
         }
     }
@@ -586,6 +598,7 @@ impl Ade {
         match self {
             Ade::Herdr => herdr::MISSING.to_string(),
             Ade::Amp => amp::MISSING.to_string(),
+            Ade::Codync => codync::MISSING.to_string(),
             _ => format!("{} is not installed. Install it first.", self.name()),
         }
     }
@@ -608,6 +621,7 @@ impl Ade {
             Ade::Paseo => None,
             Ade::Herdr => herdr::parse_version(out),
             Ade::Amp => amp::parse_version(out),
+            Ade::Codync => codync::parse_version(out),
             Ade::Rex => None,
         }
     }
@@ -623,6 +637,7 @@ impl Ade {
             Ade::Paseo => false,
             Ade::Herdr => false,
             Ade::Amp => false,
+            Ade::Codync => false,
             Ade::Rex => false,
         }
     }
@@ -642,6 +657,7 @@ impl Ade {
             Ade::Paseo => None,
             Ade::Herdr => Some(herdr::VERSION_SCRIPT),
             Ade::Amp => Some(amp::VERSION_SCRIPT),
+            Ade::Codync => Some(codync::VERSION_SCRIPT),
             Ade::Rex => None,
         }
     }
@@ -663,6 +679,7 @@ impl Ade {
             Ade::Paseo => paseo::setup_script(version),
             Ade::Herdr => herdr::SETUP_SCRIPT.to_string(),
             Ade::Amp => amp::SETUP_SCRIPT.to_string(),
+            Ade::Codync => codync::SETUP_SCRIPT.to_string(),
             Ade::Rex => rex::setup_script(version),
         }
     }
@@ -680,6 +697,7 @@ impl Ade {
             Ade::Paseo => None,
             Ade::Herdr => None,
             Ade::Amp => None,
+            Ade::Codync => None,
             Ade::Rex => None,
         }
     }
@@ -695,6 +713,7 @@ impl Ade {
             Ade::Paseo => true,
             Ade::Herdr => true,
             Ade::Amp => true,
+            Ade::Codync => true,
             Ade::Rex => true,
         }
     }
@@ -710,6 +729,7 @@ impl Ade {
             Ade::Paseo => false,
             Ade::Herdr => false,
             Ade::Amp => false,
+            Ade::Codync => false,
             Ade::Rex => false,
         }
     }
@@ -724,6 +744,7 @@ impl Ade {
             Ade::Paseo => None,
             Ade::Herdr => None,
             Ade::Amp => None,
+            Ade::Codync => None,
             Ade::Rex => None,
         }
     }
@@ -739,6 +760,7 @@ impl Ade {
             Ade::Paseo => Some(paseo::PROBE),
             Ade::Herdr => None,
             Ade::Amp => None,
+            Ade::Codync => None,
             Ade::Rex => None,
         }
     }
@@ -755,6 +777,7 @@ impl Ade {
             Ade::Paseo => Some(paseo::OPEN_PROBE),
             Ade::Herdr => None,
             Ade::Amp => None,
+            Ade::Codync => None,
             Ade::Rex => None,
         }
     }
@@ -771,6 +794,7 @@ impl Ade {
             Ade::Paseo => false,
             Ade::Herdr => true,
             Ade::Amp => false,
+            Ade::Codync => false,
             Ade::Rex => true,
         }
     }
@@ -790,6 +814,7 @@ impl Ade {
             Ade::Paseo => Open::SshHost(paseo::SSH_HOST),
             Ade::Herdr => Open::Terminal(herdr::TERMINAL),
             Ade::Amp => Open::Terminal(amp::TERMINAL),
+            Ade::Codync => Open::Terminal(codync::TERMINAL),
             Ade::Rex => Open::SshHost(rex::SSH_HOST),
         }
     }
@@ -809,6 +834,7 @@ impl Ade {
             Ade::Paseo => Some(Kind::Background),
             Ade::Herdr => Some(Kind::Ordinary),
             Ade::Amp => Some(Kind::Ordinary),
+            Ade::Codync => Some(Kind::Ordinary),
             Ade::Rex => Some(Kind::Background),
         }
     }
@@ -923,7 +949,8 @@ mod tests {
                 Ade::Paseo,
                 Ade::Herdr,
                 Ade::Amp,
-                Ade::Rex
+                Ade::Rex,
+                Ade::Codync
             ]
         );
         assert_eq!(Ade::default(), Ade::T3);
@@ -934,6 +961,7 @@ mod tests {
         assert_eq!(Ade::from_id("paseo"), Some(Ade::Paseo));
         assert_eq!(Ade::from_id("herdr"), Some(Ade::Herdr));
         assert_eq!(Ade::from_id("amp"), Some(Ade::Amp));
+        assert_eq!(Ade::from_id("codync"), Some(Ade::Codync));
         assert_eq!(Ade::from_id("rex"), Some(Ade::Rex));
         assert_eq!(Ade::from_id("superset"), None, "one entry, by its new name");
         assert_eq!(Ade::from_id("other"), None);
@@ -1280,6 +1308,48 @@ mod tests {
     }
 
     #[test]
+    fn codync_parts() {
+        let a = Ade::Codync;
+        assert_eq!(
+            (a.id(), a.name(), a.short_name()),
+            ("codync", "Codync", "Codync")
+        );
+        assert_eq!(a.url_scheme(), "", "Codync takes no links");
+        // Like Amp: its host updates itself, and InstaADE pins no version and has no probe, so
+        // there is nothing to keep in step or reinstall. Reconnect runs the setup again, which
+        // only starts the host when its service is there.
+        assert!(!a.pins_local_version());
+        assert!(!a.reinstalls());
+        assert_eq!(a.port(), None);
+        assert_eq!(a.version_script(), Some(codync::VERSION_SCRIPT));
+        assert_eq!(a.stop_script(), None);
+        assert_eq!(a.probe(), None);
+        assert_eq!(a.probe_on_open(), None);
+        assert_eq!(a.refresh_script(), None);
+        assert!(a.setup_current(""));
+        assert!(!a.pairing_needs_setup("0.1.12", Some("0.1.12")));
+        assert_eq!(a.setup_script("ignored"), codync::SETUP_SCRIPT);
+        assert_eq!(
+            a.parse_version("codync-host 2.56.0\n").as_deref(),
+            Some("2.56.0")
+        );
+        let Open::Terminal(t) = a.open() else {
+            panic!("Codync opens in a terminal")
+        };
+        assert_eq!(t.command, "codync-tui");
+        // The terminal runs Codync's own UI, not a shell where the user starts Claude Code.
+        assert!(!a.agents_in_terminal());
+        // The token goes to the OpenSSH client, not to an app to check, as for Herdr and Amp.
+        assert!(a.verify(Path::new("/nonexistent")));
+        assert_eq!(a.ssh_token(), Some(Kind::Ordinary));
+        assert_eq!(a.download_url(), Ade::Herdr.download_url());
+        assert_eq!(a.platforms(), Ade::Herdr.platforms());
+        assert_eq!(a.runs_here(), cfg!(any(target_os = "macos", windows)));
+        assert_eq!(a.missing(), codync::MISSING);
+        assert!(a.missing().starts_with("Codync opens in a terminal"));
+    }
+
+    #[test]
     fn t3_runs_on_every_platform_the_app_ships_for_and_cmux_on_macos_only() {
         for p in [Platform::MacOs, Platform::Windows] {
             assert!(Ade::T3.platforms().contains(&p), "{p:?}");
@@ -1301,13 +1371,21 @@ mod tests {
             if rex::this_mac_runs_rex() {
                 all.push(Ade::Rex);
             }
+            all.push(Ade::Codync);
             assert_eq!(local(), all);
         }
         if cfg!(windows) {
             assert!(Ade::T3.runs_here() && !Ade::Cmux.runs_here() && !Ade::Paradev.runs_here());
             assert_eq!(
                 local(),
-                vec![Ade::T3, Ade::Orca, Ade::Paseo, Ade::Herdr, Ade::Amp],
+                vec![
+                    Ade::T3,
+                    Ade::Orca,
+                    Ade::Paseo,
+                    Ade::Herdr,
+                    Ade::Amp,
+                    Ade::Codync
+                ],
                 "no cmux, Paradev or Rex on Windows"
             );
         }
@@ -1488,7 +1566,7 @@ mod tests {
         );
         assert_eq!(
             of(Some(Kind::Ordinary)),
-            [Ade::Paradev, Ade::Herdr, Ade::Amp]
+            [Ade::Paradev, Ade::Herdr, Ade::Amp, Ade::Codync]
         );
         assert_eq!(of(None), [Ade::T3]);
         for a in ALL {

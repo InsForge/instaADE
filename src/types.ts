@@ -11,7 +11,7 @@ export type ViewState =
   | "deleting";
 
 /** An ADE's id. */
-export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp" | "rex";
+export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp" | "rex" | "codync";
 
 export type ErrorKind =
   | "freeLimit"
@@ -45,7 +45,7 @@ export interface SandboxView {
   name: string;
   state: ViewState;
   size: string;
-  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr, Amp and Rex never set it. */
+  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr, Amp, Rex and Codync never set it. */
   connected: boolean;
   /** The ADEs set up on the sandbox (its mark), in the order they were added. */
   ades: AdeId[];
@@ -76,7 +76,7 @@ export interface AdeView {
   id: AdeId;
   name: string;
   shortName: string;
-  /** The desktop app's version; null when it is not found on this computer. For Herdr and Amp,
+  /** The desktop app's version; null when it is not found on this computer. For Herdr, Amp and Codync,
    * which run on the sandbox, the OpenSSH client's, such as "OpenSSH 10.3p1". */
   version: string | null;
   downloadUrl: string;
