@@ -61,6 +61,8 @@ const REFRESH_RETRY: Duration = if cfg!(test) {
 };
 /// The longest a quit waits to clear a copied secret.
 const QUIT_WAIT: Duration = Duration::from_secs(1);
+/// Why Amp orbs refuse a workspace on the Free plan.
+const ORBS_NEED_PAID: &str = "Amp orbs need a paid plan: the provider sandbox runs all the time.";
 /// The longest the probe install an Open starts may run on the sandbox (`Core::refresh_probe`).
 const PROBE_TIMEOUT_SECS: u32 = 60;
 
@@ -5300,9 +5302,18 @@ impl Core {
 
     // ---- Amp orbs ----
 
-    /// What an Amp orbs flow starts from: the client, the account, the selected workspace and
-    /// the sizes it allows. Fails on a plan without always-on sandboxes.
-    fn orbs_context(&self) -> Res<(Client, u64, String, Vec<crate::api::MachineSpec>)> {
+    /// The selected workspace as Amp orbs see it now: the client, the account, the workspace,
+    /// whether its plan has always-on sandboxes, and the sizes it allows.
+    #[allow(clippy::type_complexity)]
+    fn orbs_selection(
+        &self,
+    ) -> Res<(
+        Client,
+        u64,
+        Option<String>,
+        bool,
+        Vec<crate::api::MachineSpec>,
+    )> {
         let (client, account, (org, allowed, sizes)) = self.signed_in_with(|i| {
             let sizes = i
                 .state
@@ -5315,10 +5326,15 @@ impl Core {
                 .collect::<Vec<_>>();
             (i.state.org_id.clone(), i.state.orbs.allowed, sizes)
         })?;
+        Ok((client, account, org, allowed, sizes))
+    }
+
+    /// What an Amp orbs flow starts from: the client, the account, the selected workspace and
+    /// the sizes it allows. Fails on a plan without always-on sandboxes.
+    fn orbs_context(&self) -> Res<(Client, u64, String, Vec<crate::api::MachineSpec>)> {
+        let (client, account, org, allowed, sizes) = self.orbs_selection()?;
         if !allowed {
-            return Err(ErrorView::other(
-                "Amp orbs need a paid plan: the provider sandbox runs all the time.",
-            ));
+            return Err(ErrorView::other(ORBS_NEED_PAID));
         }
         let org = org.ok_or_else(|| ErrorView::other("Pick a workspace first"))?;
         Ok((client, account, org, sizes))
@@ -5400,7 +5416,9 @@ impl Core {
     /// Reads the provider's status into the state. A provider that is not running has none.
     /// A key that expires within a month is renewed (`orbs::renew_due`).
     pub async fn orbs_refresh(self: &Arc<Self>) -> Res<()> {
-        let (client, account, org) = self.signed_in_with(|i| i.state.org_id.clone())?;
+        // The workspace, its plan and its sizes as they are when the read starts: the user may
+        // pick another workspace while the provider answers.
+        let (client, account, org, allowed, sizes) = self.orbs_selection()?;
         let Some(org) = org else { return Ok(()) };
         let Some(provider) = self.orbs_provider(account, &org) else {
             self.update_in(account, |i| {
@@ -5419,24 +5437,22 @@ impl Core {
         let renew = status
             .as_ref()
             .is_some_and(|s| crate::orbs::renew_due(s, Utc::now()));
-        // The user may have picked another workspace while the provider answered: then this
-        // status is not that workspace's, and its key is renewed at a later refresh.
-        let here = self.update_in(account, |i| {
-            let here = i.selects(&org);
-            if here {
+        // After a switch to another workspace, this status is not that workspace's view.
+        self.update_in(account, |i| {
+            if i.selects(&org) {
                 i.state.orbs.provider_id = Some(provider.id.clone());
                 i.state.orbs.status = status;
             }
-            here
         });
-        if renew && here == Some(true) {
-            // orbs_context reads the selected workspace and its sizes: renew only in `org`.
-            let (client, account, selected, sizes) = self.orbs_context()?;
-            if selected != org {
-                return Ok(());
+        if renew {
+            if !allowed {
+                return Err(ErrorView::other(ORBS_NEED_PAID));
             }
+            // The key is `org`'s: it renews in `org` also after a switch, or it could expire
+            // before the user picks `org` again. Its steps and the status it ends with show
+            // only while `org` is selected (`orbs_step`, `orbs_install`).
             let free = self.update_in(account, |i| {
-                let free = i.data.orbs_flow.is_none() && i.selects(&org);
+                let free = i.data.orbs_flow.is_none();
                 if free {
                     i.orbs_step(&org, Some(crate::orbs::OrbsStep::Installing));
                 }
@@ -12743,7 +12759,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refresh_that_ends_in_another_workspace_renews_and_shows_nothing_there() {
+    async fn a_due_key_renews_in_its_workspace_after_a_switch_and_shows_nothing_in_the_other() {
         let (server, base) = orbs_renew_server(std::time::Duration::from_millis(400)).await;
         let (core, _) = amp_core(&base, true);
         core.update(|i| i.data.me = None);
@@ -12758,10 +12774,10 @@ mod tests {
         refresh.await.unwrap().unwrap();
         let r = requests(&server).await;
         assert!(
-            !r.iter()
-                .any(|x| x.contains("/keys") && x.starts_with("POST")),
-            "no key is minted: {r:?}"
+            r.iter().any(|x| x == "POST /v1/orgs/org-me/keys"),
+            "org-me's key renews: {r:?}"
         );
+        assert!(!r.iter().any(|x| x.contains("org-team")), "{r:?}");
         let installs = server
             .received_requests()
             .await
@@ -12769,12 +12785,16 @@ mod tests {
             .iter()
             .filter(|q| String::from_utf8_lossy(&q.body).contains("set -eu"))
             .count();
-        assert_eq!(installs, 0, "nothing is installed");
+        assert_eq!(installs, 1, "the new key is installed on org-me's provider");
         let s = core.state();
         assert_eq!(s.org_id.as_deref(), Some("org-team"));
         assert_eq!(s.orbs.status, None, "org-me's status stays out of org-team");
         assert_eq!(s.orbs.provider_id, None);
         assert_eq!(s.orbs.step, None);
+        assert!(
+            core.update(|i| i.data.orbs_flow.is_none()),
+            "the renewal ended"
+        );
     }
 
     #[tokio::test]
