@@ -61,6 +61,8 @@ const REFRESH_RETRY: Duration = if cfg!(test) {
 };
 /// The longest a quit waits to clear a copied secret.
 const QUIT_WAIT: Duration = Duration::from_secs(1);
+/// Why Amp orbs refuse a workspace on the Free plan.
+const ORBS_NEED_PAID: &str = "Amp orbs need a paid plan: the provider sandbox runs all the time.";
 /// The longest the probe install an Open starts may run on the sandbox (`Core::refresh_probe`).
 const PROBE_TIMEOUT_SECS: u32 = 60;
 
@@ -553,6 +555,8 @@ pub struct AppState {
     pub next_steps: Vec<NextStepView>,
     /// GitHub on the sandboxes the list shows, for those the app checked or signs in.
     pub github: Vec<GithubView>,
+    /// Amp orbs in the selected workspace (`orbs`).
+    pub orbs: crate::orbs::OrbsView,
     pub error: Option<ErrorView>,
     pub start_at_login: bool,
     /// This build's version and its updates (see `updater`). Set once the app starts.
@@ -628,6 +632,9 @@ pub struct Data {
     /// that ended meanwhile, such as a setup whose connection the delete cut, shows no error
     /// (`Core::deleted_here`).
     pub deleted: HashSet<String>,
+    /// The Amp orbs setup or removal that runs now: its workspace and its step. One runs at a
+    /// time, in any workspace; the view shows its step only while that workspace is selected.
+    pub orbs_flow: Option<(String, crate::orbs::OrbsStep)>,
 }
 
 impl Data {
@@ -783,10 +790,14 @@ pub fn sizes_for(orgs: &[Org], org_id: Option<&str>, me: &Me) -> Vec<SizeChoice>
 /// The ADEs an action may use on a machine when none was asked for: the ones its mark lists,
 /// in the order they were added, else the default when it has no mark at all. Empty when the
 /// mark names only ADEs this build does not know, such as one a newer app connected: such a
-/// sandbox never counts as the default. Only for picking an ADE to act with (connect, pair
-/// again, reinstall, resume, sync). What a sandbox has is its mark alone (`Data::ades_of`).
+/// sandbox never counts as the default, and neither does a sandbox of Amp orbs (`orbs::role`).
+/// Only for picking an ADE to act with (connect, pair again, reinstall, resume, sync). What a
+/// sandbox has is its mark alone (`Data::ades_of`).
 fn action_ades(m: &Machine) -> Vec<Ade> {
-    if view::has_mark(&m.metadata) {
+    if crate::orbs::role(&m.metadata).is_some() {
+        // Amp orbs' sandboxes: Amp runs them, no ADE does.
+        Vec::new()
+    } else if view::has_mark(&m.metadata) {
         view::marked_ades(&m.metadata)
     } else {
         vec![Ade::default()]
@@ -994,6 +1005,17 @@ impl AppState {
             .collect();
         self.sizes = sizes_for(&orgs, org_id.as_deref(), me);
         self.sleep_choices = view::sleep_choices(me, tier == "free");
+        self.orbs.allowed = tier != "free" && self.sleep_choices.iter().any(|c| c.seconds == 0);
+        if self.org_id != org_id {
+            // They were the other workspace's: its refresh reads this one's.
+            self.orbs.provider_id = None;
+            self.orbs.status = None;
+        }
+        self.orbs.step = d
+            .orbs_flow
+            .as_ref()
+            .filter(|(o, _)| Some(o) == org_id.as_ref())
+            .map(|(_, step)| *step);
         self.sandboxes = sandbox_views(d, org_id.as_deref(), now);
         self.snapshots = snapshot_views(&d.snapshots, &d.templates, org_id.as_deref());
         self.tier = tier;
@@ -1084,6 +1106,20 @@ impl StepsShown {
 }
 
 impl Inner {
+    /// Whether `org` is the selected workspace.
+    fn selects(&self, org: &str) -> bool {
+        self.state.org_id.as_deref() == Some(org)
+    }
+
+    /// Sets, or with `None` ends, the step of the Amp orbs flow in workspace `org`. The view
+    /// shows it while `org` is selected (`AppState::apply`).
+    fn orbs_step(&mut self, org: &str, step: Option<crate::orbs::OrbsStep>) {
+        self.data.orbs_flow = step.map(|s| (org.to_string(), s));
+        if self.selects(org) {
+            self.state.orbs.step = step;
+        }
+    }
+
     fn rebuild(&mut self) {
         self.state.apply(&self.data, Utc::now());
         // A step whose sandbox left the list, such as after a workspace switch, holds the
@@ -3192,6 +3228,7 @@ impl Core {
             let req = crate::api::ExecRequest {
                 cmd: probe.script(),
                 timeout_seconds: Some(PROBE_TIMEOUT_SECS),
+                ..Default::default()
             };
             let failed = match client.exec(&key.0, &req).await {
                 Ok(r) if r.exit_code == 0 && !r.timed_out => {
@@ -5263,6 +5300,263 @@ impl Core {
         .await
     }
 
+    // ---- Amp orbs ----
+
+    /// The selected workspace as Amp orbs see it now: the client, the account, the workspace,
+    /// whether its plan has always-on sandboxes, and the sizes it allows.
+    #[allow(clippy::type_complexity)]
+    fn orbs_selection(
+        &self,
+    ) -> Res<(
+        Client,
+        u64,
+        Option<String>,
+        bool,
+        Vec<crate::api::MachineSpec>,
+    )> {
+        let (client, account, (org, allowed, sizes)) = self.signed_in_with(|i| {
+            let sizes = i
+                .state
+                .sizes
+                .iter()
+                .map(|s| crate::api::MachineSpec {
+                    vcpus: s.vcpus,
+                    mem_mib: s.mem_mib,
+                })
+                .collect::<Vec<_>>();
+            (i.state.org_id.clone(), i.state.orbs.allowed, sizes)
+        })?;
+        Ok((client, account, org, allowed, sizes))
+    }
+
+    /// What an Amp orbs flow starts from: the client, the account, the selected workspace and
+    /// the sizes it allows. Fails on a plan without always-on sandboxes.
+    fn orbs_context(&self) -> Res<(Client, u64, String, Vec<crate::api::MachineSpec>)> {
+        let (client, account, org, allowed, sizes) = self.orbs_selection()?;
+        if !allowed {
+            return Err(ErrorView::other(ORBS_NEED_PAID));
+        }
+        let org = org.ok_or_else(|| ErrorView::other("Pick a workspace first"))?;
+        Ok((client, account, org, sizes))
+    }
+
+    /// The provider sandbox of workspace `org`, as the last refresh read it.
+    fn orbs_provider(&self, account: u64, org: &str) -> Option<Machine> {
+        self.read_in(account, |i| {
+            crate::orbs::find_provider(&i.data.machines, org)
+                .ok()
+                .flatten()
+                .cloned()
+        })
+        .flatten()
+    }
+
+    /// Sets Amp orbs up in the selected workspace, or repairs them (`orbs::set_up`), then opens
+    /// the sign-in terminal on the provider when it is not connected to Amp yet.
+    pub async fn orbs_set_up(self: &Arc<Self>) -> Res<()> {
+        let (client, account, org, sizes) = match self.orbs_context() {
+            Ok(c) => c,
+            Err(e) => return self.settle(Err(e)),
+        };
+        let first = if self.orbs_provider(account, &org).is_some() {
+            crate::orbs::OrbsStep::Installing
+        } else {
+            crate::orbs::OrbsStep::Creating
+        };
+        let busy = self.update_in(account, |i| {
+            let busy = i.data.orbs_flow.is_some();
+            if !busy {
+                i.orbs_step(&org, Some(first));
+            }
+            busy
+        });
+        if busy != Some(false) {
+            return Err(ErrorView::other("Amp orbs are being set up already"));
+        }
+        let r = self.orbs_install(&client, account, &org, &sizes).await;
+        let r = match r {
+            Ok((id, connected)) if !connected => {
+                self.open_terminal_command(&id, crate::orbs::CONNECT_COMMAND, account)
+                    .await
+            }
+            other => other.map(drop),
+        };
+        self.act(account, std::future::ready(r)).await
+    }
+
+    /// Runs `orbs::set_up` with its steps in the state, and keeps the status it ends with.
+    /// Returns the provider's id and whether it is connected to Amp.
+    async fn orbs_install(
+        self: &Arc<Self>,
+        client: &Client,
+        account: u64,
+        org: &str,
+        sizes: &[crate::api::MachineSpec],
+    ) -> Res<(String, bool)> {
+        let progress = |s| {
+            self.update_in(account, |i| i.orbs_step(org, Some(s)));
+        };
+        let r = crate::orbs::set_up(client, org, self.base.as_str(), sizes, progress).await;
+        self.update_in(account, |i| {
+            i.orbs_step(org, None);
+            // After a switch to another workspace, its view keeps out of this one's.
+            if let (Ok(done), true) = (&r, i.selects(org)) {
+                i.state.orbs.provider_id = Some(done.provider_id.clone());
+                i.state.orbs.status = done.status.clone();
+            }
+        });
+        let done = r.map_err(ErrorView::from)?;
+        let connected = done
+            .status
+            .as_ref()
+            .is_some_and(|s| s.signed_in && s.token_saved);
+        Ok((done.provider_id, connected))
+    }
+
+    /// Reads the provider's status into the state. A provider that is not running has none.
+    /// A key that expires within a month is renewed (`orbs::renew_due`).
+    pub async fn orbs_refresh(self: &Arc<Self>) -> Res<()> {
+        // The workspace, its plan and its sizes as they are when the read starts: the user may
+        // pick another workspace while the provider answers.
+        let (client, account, org, allowed, sizes) = self.orbs_selection()?;
+        let Some(org) = org else { return Ok(()) };
+        let Some(provider) = self.orbs_provider(account, &org) else {
+            self.update_in(account, |i| {
+                i.state.orbs.provider_id = None;
+                i.state.orbs.status = None;
+            });
+            return Ok(());
+        };
+        let status = if provider.state == "running" {
+            crate::orbs::status(&client, &provider.id)
+                .await
+                .map_err(ErrorView::from)?
+        } else {
+            None
+        };
+        let renew = status
+            .as_ref()
+            .is_some_and(|s| crate::orbs::renew_due(s, Utc::now()));
+        // After a switch to another workspace, this status is not that workspace's view.
+        self.update_in(account, |i| {
+            if i.selects(&org) {
+                i.state.orbs.provider_id = Some(provider.id.clone());
+                i.state.orbs.status = status;
+            }
+        });
+        if renew {
+            if !allowed {
+                return Err(ErrorView::other(ORBS_NEED_PAID));
+            }
+            // The key is `org`'s: it renews in `org` also after a switch, or it could expire
+            // before the user picks `org` again. Its steps and the status it ends with show
+            // only while `org` is selected (`orbs_step`, `orbs_install`).
+            let free = self.update_in(account, |i| {
+                let free = i.data.orbs_flow.is_none();
+                if free {
+                    i.orbs_step(&org, Some(crate::orbs::OrbsStep::Installing));
+                }
+                free
+            });
+            if free == Some(true) {
+                self.orbs_install(&client, account, &org, &sizes).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the sign-in terminal on the provider: it signs in to Amp and adds the provider.
+    pub async fn orbs_sign_in(self: &Arc<Self>) -> Res<()> {
+        let (_, account, org) = self.signed_in_with(|i| i.state.org_id.clone())?;
+        let provider = org.and_then(|o| self.orbs_provider(account, &o));
+        let r = match provider {
+            Some(p) => {
+                self.open_terminal_command(&p.id, crate::orbs::CONNECT_COMMAND, account)
+                    .await
+            }
+            None => Err(ErrorView::other("Set up Amp orbs first")),
+        };
+        self.act(account, std::future::ready(r)).await
+    }
+
+    /// Imports Amp's orb image again now, on the provider.
+    pub async fn orbs_rebuild_image(self: &Arc<Self>) -> Res<()> {
+        let (client, account, org) = self.signed_in_with(|i| i.state.org_id.clone())?;
+        let provider = org.and_then(|o| self.orbs_provider(account, &o));
+        let r = match provider {
+            Some(p) => crate::orbs::rebuild_image(&client, &p.id)
+                .await
+                .map_err(ErrorView::from),
+            None => Err(ErrorView::other("Set up Amp orbs first")),
+        };
+        let r = self.settle_in(account, r);
+        if r.is_ok() {
+            let _ = self.orbs_refresh().await;
+        }
+        r
+    }
+
+    /// Removes Amp orbs from the selected workspace (`orbs::remove`).
+    pub async fn orbs_remove(self: &Arc<Self>) -> Res<()> {
+        let (client, account, org) = self.signed_in_with(|i| i.state.org_id.clone())?;
+        let Some(org) = org else {
+            return self.settle(Err(ErrorView::other("Pick a workspace first")));
+        };
+        let Some(provider) = self.orbs_provider(account, &org) else {
+            return self.settle(Err(ErrorView::other("Amp orbs are not set up here")));
+        };
+        let busy = self.update_in(account, |i| {
+            let busy = i.data.orbs_flow.is_some();
+            if !busy {
+                i.orbs_step(&org, Some(crate::orbs::OrbsStep::Removing));
+            }
+            busy
+        });
+        if busy != Some(false) {
+            return Err(ErrorView::other(
+                "Amp orbs are busy. Try again in a moment.",
+            ));
+        }
+        let r = crate::orbs::remove(&client, &org, &provider)
+            .await
+            .map_err(ErrorView::from);
+        self.update_in(account, |i| {
+            i.orbs_step(&org, None);
+            if r.is_ok() && i.selects(&org) {
+                i.state.orbs.provider_id = None;
+                i.state.orbs.status = None;
+            }
+        });
+        self.act(account, std::future::ready(r)).await
+    }
+
+    /// Opens a terminal on sandbox `id` that runs `remote`, a plain command there, with the
+    /// sandbox's ordinary SSH token, as a terminal ADE opens (`open_terminal_login`). The
+    /// sandbox wakes first.
+    async fn open_terminal_command(
+        self: &Arc<Self>,
+        id: &str,
+        remote: &'static str,
+        account: u64,
+    ) -> Res<()> {
+        // Amp is a terminal ADE: its check finds the OpenSSH client.
+        let ade = Ade::Amp;
+        self.check_app_first(ade).await?;
+        let client = self
+            .read_in(account, |i| i.client.clone())
+            .flatten()
+            .ok_or_else(account_changed)?;
+        sandbox::ensure_running(&client, id)
+            .await
+            .map_err(ErrorView::from)?;
+        let ssh_client = self.checked_app(ade).await?;
+        let tok = self.ade_token(ade, &client, id, account).await?;
+        let args = ssh::terminal_args(&tok, remote).map_err(ErrorView::other)?;
+        guarded(&self.gate(account), || (self.terminal)(&ssh_client, &args))
+            .ok_or_else(account_changed)?
+            .map_err(ErrorView::other)
+    }
+
     /// Sets the ADE up again on the sandbox at the desktop version.
     pub async fn reinstall(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
         let account = self.account();
@@ -6128,6 +6422,7 @@ mod tests {
             repos: HashMap::new(),
             deleting: HashMap::new(),
             deleted: HashSet::new(),
+            orbs_flow: None,
         }
     }
 
@@ -6283,6 +6578,7 @@ mod tests {
             "t3Switch",
             "nextSteps",
             "github",
+            "orbs",
             "error",
             "startAtLogin",
             "update",
@@ -7322,6 +7618,22 @@ mod tests {
         let ades: Vec<Vec<Ade>> = views.iter().map(|v| v.ades.clone()).collect();
         assert_eq!(ids(&views), ["a", "e", "f", "g"]);
         assert_eq!(ades, [vec![Ade::T3], vec![Ade::T3], vec![], vec![]]);
+    }
+
+    #[test]
+    fn a_sandbox_of_amp_orbs_never_defaults_to_an_ade() {
+        let mut d = data();
+        // f has no mark, so it would default to T3; as an orb it has no ADE at all.
+        let f = d.machines.iter_mut().find(|m| m.id == "f").unwrap();
+        f.metadata
+            .insert(crate::orbs::ROLE_KEY.into(), crate::orbs::ROLE_ORB.into());
+        assert_eq!(d.ade_of("f"), None);
+        assert_eq!(d.pinned_ade_of("f"), None);
+        assert!(d.ades_of("f").is_empty());
+        let views = sandbox_views(&d, Some("org-me"), now());
+        let f = views.iter().find(|v| v.id == "f").unwrap();
+        assert_eq!(f.role, Some(crate::orbs::Role::Orb));
+        assert!(!f.connected);
     }
 
     #[test]
@@ -12222,6 +12534,290 @@ mod tests {
             core.update(|i| i.state.set_desktop(Ade::Amp, Some("OpenSSH 10.3p1".into())));
         }
         (core, opened)
+    }
+
+    /// `cmux_server` on a plan with always-on sandboxes, whose exec answers the Amp orbs install
+    /// and status with `status`, and which mints a workspace key.
+    async fn orbs_server(
+        metadata: serde_json::Value,
+        tier: &str,
+        status: &str,
+    ) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = cmux_server(metadata).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "userId": 7, "login": "alex", "alwaysOnAllowed": tier != "free",
+                "idleChoicesSeconds": [300, 1800],
+                "allowedSpecs": [{"vcpus": 2, "memMiB": 4096}, {"vcpus": 4, "memMiB": 8192}],
+                "org": {"id": "org-me", "tier": tier, "kind": "personal"}
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs/org-me/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/orgs/org-me/keys"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "apiKey": {"id": "wkey_1", "expiresAt": "2027-12-03T00:00:00Z"}, "key": "ibk_orbs"
+            })))
+            .mount(&server)
+            .await;
+        for marker in ["set -eu", "amp-orbs status; fi"] {
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains(marker))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "stdout": format!("{status}\n"), "stderr": "", "exitCode": 0
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        (server, base)
+    }
+
+    const ORBS_NOT_SIGNED_IN: &str = r#"{"version":1,"signedIn":false,"tokenSaved":false,"service":"active","image":{"status":"building"},"keyId":"wkey_1","keyExpires":"2027-12-03T00:00:00Z"}"#;
+
+    #[tokio::test]
+    async fn setting_up_orbs_installs_and_opens_the_sign_in_terminal() {
+        let (server, base) = orbs_server(serde_json::json!({}), "pro", ORBS_NOT_SIGNED_IN).await;
+        let (core, opened) = amp_core(&base, true);
+        core.update(|i| i.data.me = None);
+        core.refresh(false).await;
+        assert!(core.state().orbs.allowed);
+        assert_eq!(core.orbs_set_up().await, Ok(()));
+        let opened = opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(
+            opened[0].ends_with("ibssh_new@ssh.example.test amp-orbs-connect"),
+            "{opened:?}"
+        );
+        let s = core.state();
+        assert_eq!(s.orbs.step, None);
+        assert_eq!(s.orbs.provider_id.as_deref(), Some("m1"));
+        assert_eq!(s.orbs.status.unwrap().image.status, "building");
+        assert_eq!(s.error, None);
+        let reqs = server.received_requests().await.unwrap();
+        let create = reqs
+            .iter()
+            .find(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/machines")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["templateId"], "minimal");
+        assert_eq!(body["autoSuspendAfterSeconds"], 0);
+        assert_eq!(
+            (body["vcpus"].clone(), body["memMiB"].clone()),
+            (2.into(), 4096.into())
+        );
+        assert_eq!(body["metadata"]["instabox-role"], "amp-orb-provider");
+        let install = reqs
+            .iter()
+            .find(|r| {
+                r.url.path().ends_with("/exec")
+                    && String::from_utf8_lossy(&r.body).contains("set -eu")
+            })
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&install.body).unwrap();
+        assert_eq!(body["envs"]["AMP_ORBS_KEY"], "ibk_orbs");
+        assert!(body["cmd"].as_str().unwrap().contains(&format!(
+            "INSTABOX_API_URL={}",
+            base.as_str().trim_end_matches('/')
+        )));
+    }
+
+    #[tokio::test]
+    async fn orbs_refuse_on_free() {
+        let (server, base) = orbs_server(serde_json::json!({}), "free", ORBS_NOT_SIGNED_IN).await;
+        let (core, opened) = amp_core(&base, true);
+        core.update(|i| i.data.me = None);
+        core.refresh(false).await;
+        assert_eq!(core.state().tier, "free");
+        assert!(!core.state().orbs.allowed);
+        let e = core.orbs_set_up().await.unwrap_err();
+        assert!(e.message.contains("paid plan"), "{e:?}");
+        assert_eq!(core.state().error, Some(e));
+        assert!(opened.lock().unwrap().is_empty());
+        let r = requests(&server).await;
+        assert!(
+            !r.iter()
+                .any(|x| x.contains("/keys") || x == "POST /v1/machines"),
+            "{r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_reads_the_orbs_status() {
+        let md = serde_json::json!({"instabox-role": "amp-orb-provider"});
+        let (_server, base) = orbs_server(md, "pro", ORBS_NOT_SIGNED_IN).await;
+        let (core, _) = amp_core(&base, true);
+        core.refresh(false).await;
+        assert_eq!(
+            core.state().sandboxes[0].role,
+            Some(crate::orbs::Role::Provider)
+        );
+        core.orbs_refresh().await.unwrap();
+        let s = core.state().orbs;
+        assert_eq!(s.provider_id.as_deref(), Some("m1"));
+        let status = s.status.unwrap();
+        assert_eq!(status.key_id.as_deref(), Some("wkey_1"));
+        assert!(!status.connected());
+    }
+
+    /// `orbs_server` for a provider whose key renews now, in workspace org-me of a user who
+    /// also has the paid workspace org-team. The provider answers its status after `delay`.
+    async fn orbs_renew_server(delay: std::time::Duration) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let md = serde_json::json!({"instabox-role": "amp-orb-provider"});
+        let (server, base) = cmux_server(md).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "userId": 7, "login": "alex", "alwaysOnAllowed": true,
+                "idleChoicesSeconds": [300, 1800],
+                "allowedSpecs": [{"vcpus": 2, "memMiB": 4096}, {"vcpus": 4, "memMiB": 8192}],
+                "org": {"id": "org-me", "tier": "pro", "kind": "personal"}
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for org in ["org-me", "org-team"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v1/orgs/{org}/keys")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": []})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(format!("/v1/orgs/{org}/keys")))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "apiKey": {"id": "wkey_2", "expiresAt": "2027-12-03T00:00:00Z"}, "key": "ibk_new"
+                })))
+                .mount(&server)
+                .await;
+        }
+        let soon = (Utc::now() + chrono::Duration::days(5)).to_rfc3339();
+        let due = format!(
+            r#"{{"version":1,"signedIn":true,"tokenSaved":true,"service":"active","image":{{"status":"ready"}},"keyId":"wkey_1","keyExpires":"{soon}"}}"#
+        );
+        for (marker, wait) in [
+            ("amp-orbs status; fi", delay),
+            ("set -eu", std::time::Duration::ZERO),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains(marker))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({
+                            "stdout": format!("{due}\n"), "stderr": "", "exitCode": 0
+                        }))
+                        .set_delay(wait),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        (server, base)
+    }
+
+    /// The user's workspaces: org-me with the provider, and the paid org-team.
+    fn two_workspaces(core: &Arc<Core>) {
+        core.update(|i| {
+            i.data.orgs = ["org-me", "org-team"]
+                .iter()
+                .map(|id| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "name": id, "tier": "pro", "personal": *id == "org-me"
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            i.rebuild();
+        });
+    }
+
+    #[tokio::test]
+    async fn a_due_key_renews_in_its_own_workspace() {
+        let (server, base) = orbs_renew_server(std::time::Duration::ZERO).await;
+        let (core, _) = amp_core(&base, true);
+        core.update(|i| i.data.me = None);
+        core.refresh(false).await;
+        two_workspaces(&core);
+        core.orbs_refresh().await.unwrap();
+        let r = requests(&server).await;
+        assert!(r.iter().any(|x| x == "POST /v1/orgs/org-me/keys"), "{r:?}");
+        assert!(!r.iter().any(|x| x.contains("org-team")), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_due_key_renews_in_its_workspace_after_a_switch_and_shows_nothing_in_the_other() {
+        let (server, base) = orbs_renew_server(std::time::Duration::from_millis(400)).await;
+        let (core, _) = amp_core(&base, true);
+        core.update(|i| i.data.me = None);
+        core.refresh(false).await;
+        two_workspaces(&core);
+        let refresh = tokio::spawn({
+            let core = core.clone();
+            async move { core.orbs_refresh().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        core.switch_org("org-team").unwrap();
+        refresh.await.unwrap().unwrap();
+        let r = requests(&server).await;
+        assert!(
+            r.iter().any(|x| x == "POST /v1/orgs/org-me/keys"),
+            "org-me's key renews: {r:?}"
+        );
+        assert!(!r.iter().any(|x| x.contains("org-team")), "{r:?}");
+        let installs = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|q| String::from_utf8_lossy(&q.body).contains("set -eu"))
+            .count();
+        assert_eq!(installs, 1, "the new key is installed on org-me's provider");
+        let s = core.state();
+        assert_eq!(s.org_id.as_deref(), Some("org-team"));
+        assert_eq!(s.orbs.status, None, "org-me's status stays out of org-team");
+        assert_eq!(s.orbs.provider_id, None);
+        assert_eq!(s.orbs.step, None);
+        assert!(
+            core.update(|i| i.data.orbs_flow.is_none()),
+            "the renewal ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_setup_shows_its_steps_only_in_its_workspace() {
+        let (_server, base) = orbs_server(serde_json::json!({}), "pro", ORBS_NOT_SIGNED_IN).await;
+        let (core, _) = amp_core(&base, true);
+        core.update(|i| i.data.me = None);
+        core.refresh(false).await;
+        two_workspaces(&core);
+        core.update(|i| i.orbs_step("org-me", Some(crate::orbs::OrbsStep::Installing)));
+        assert_eq!(
+            core.state().orbs.step,
+            Some(crate::orbs::OrbsStep::Installing)
+        );
+        core.switch_org("org-team").unwrap();
+        assert_eq!(core.state().orbs.step, None);
+        let e = core.orbs_set_up().await.unwrap_err();
+        assert!(e.message.contains("already"), "one flow at a time: {e:?}");
+        core.switch_org("org-me").unwrap();
+        assert_eq!(
+            core.state().orbs.step,
+            Some(crate::orbs::OrbsStep::Installing)
+        );
     }
 
     #[tokio::test]

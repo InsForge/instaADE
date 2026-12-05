@@ -78,6 +78,7 @@ async fn sh(client: &Client, id: &str, cmd: &str) -> Result<(i32, String), Strin
             &ExecRequest {
                 cmd: cmd.to_string(),
                 timeout_seconds: Some(60),
+                ..Default::default()
             },
         )
         .await

@@ -13,6 +13,7 @@ import pauseIcon from "./assets/machine-card/pause.svg";
 import dotsIcon from "./assets/machine-card/dots.svg";
 import runningIcon from "./assets/machine-card/status.svg";
 import AdeLogo from "./AdeLogo";
+import { OrbsCard, RoleLine } from "./AmpOrbs";
 import playIcon from "./assets/main-view/play.svg";
 import unfold from "./assets/main-view/unfold.svg";
 import NextSteps from "./NextSteps";
@@ -42,6 +43,8 @@ export type RowLine =
 /** Plain Instabox shows no ADE line; an ADE mode shows Open or Install on every row. */
 export function rowLine(s: SandboxView, state: AppState, agents: AgentCache, mode: Mode): RowLine {
   if (state.progress && state.progress.machineId === s.id) return { kind: "progress" };
+  // Amp runs the sandboxes of Amp orbs: no ADE line, update or agent sign-in.
+  if (s.role) return null;
   // Updates belong to the installed ADE, independently of the selected mode.
   if (s.updatePending && !s.desktopBehind) return { kind: "update" };
   if (s.desktopBehind) return { kind: "desktopBehind" };
@@ -64,6 +67,8 @@ export interface ListActions {
   onChooseRepo: (id: string) => void;
   onMenu: (id: string, anchor: HTMLElement) => void;
   onAgentStatus: OnAgentStatus;
+  /** Opens the Amp orbs page. */
+  onOrbs: () => void;
 }
 
 interface RowProps extends ListActions {
@@ -75,7 +80,7 @@ interface RowProps extends ListActions {
   menuOpen: boolean;
 }
 
-function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onChooseRepo, onMenu, onAgentStatus }: RowProps) {
+function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onChooseRepo, onMenu, onAgentStatus, onOrbs }: RowProps) {
   const line = rowLine(s, state, agents, mode);
   const busy = BUSY.includes(s.state);
   const adeNeedsUpdate = s.updatePending || s.desktopBehind;
@@ -104,7 +109,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           </span>
         </button>
         <div className="row-controls">
-          {(s.state === "running" || isAsleep(s)) && (
+          {!s.role && (s.state === "running" || isAsleep(s)) && (
             <button className="icon-btn" aria-label={`${powerLabel} ${s.name}`} title={powerLabel} disabled={powerPending} onClick={changePower}>
               <img src={s.state === "running" ? pauseIcon : playIcon} alt="" />
             </button>
@@ -120,7 +125,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           </button>
         </div>
       </div>
-      <div className="machine-ade-row">
+      {s.role ? <RoleLine s={s} onOrbs={onOrbs} /> : <div className="machine-ade-row">
         <div className="machine-ade-summary" role="group" aria-label="Connected development environments">
           {s.ades.map((id) => <AdeLogo key={id} ade={id} />)}
           <span className={adeNeedsUpdate ? "machine-ade-status needs-update" : "machine-ade-status"}>
@@ -144,7 +149,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
             <AdeLogo ade={line.ade} decorative />Connect
           </button>
         ) : null}
-      </div>
+      </div>}
       {line?.kind === "progress" && <Progress state={state} run={run} mode={mode} onConnect={onConnect} />}
       <NextSteps state={state} id={s.id} run={run} mode={mode} connect={line?.kind === "install" ? line.ade : undefined} onChooseRepo={onChooseRepo} />
       <GitHubStep state={state} id={s.id} run={run} mode={mode} />
@@ -288,12 +293,15 @@ export default function SandboxList(props: Props) {
           // Until the account is known, its sandboxes are too: nothing is said about none.
           state.login !== null && <FirstSandbox state={state} mode={mode} onNew={onNew} />
         ) : (
+          <>
+          <OrbsCard state={state} mode={mode} onOrbs={props.onOrbs} />
           <ul className="rows">
             {showPending && <PendingRow state={state} run={run} mode={mode} pending={pending} onConnect={onConnect} />}
             {state.sandboxes.map((s) => (
               <Row key={s.id} {...props} s={s} agents={agents} menuOpen={menuFor === s.id} />
             ))}
           </ul>
+          </>
         )}
       </div>
       {mode !== "instabox" && missing && (

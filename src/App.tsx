@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { adeSwitched, connectSandbox, createSandbox, deleteSandbox, getState, hidePopover, onState, openInAde, openRepo, setScreen, toErrorView } from "./api";
+import { adeSwitched, connectSandbox, createSandbox, deleteSandbox, getState, hidePopover, onState, openInAde, openRepo, orbsRefresh, setScreen, toErrorView } from "./api";
 import AdePicker from "./AdePicker";
+import AmpOrbs, { OrbSandboxDetails, orbsProvider } from "./AmpOrbs";
 import type { Mode } from "./ades";
 import { agentKey } from "./common";
 import type { AgentCache, OnAgentStatus } from "./common";
@@ -28,6 +29,7 @@ type View =
   | { name: "list" }
   | { name: "new" }
   | { name: "settings" }
+  | { name: "orbs" }
   | { name: "details"; id: string }
   | { name: "repos"; id: string; from: "list" | "details" };
 type Menu = { id: string; anchor: HTMLElement } | null;
@@ -36,6 +38,8 @@ const sameError = (a: ErrorView | null | undefined, b: ErrorView | null | undefi
   !!a && !!b && a.kind === b.kind && a.message === b.message;
 
 export const SSH_COPIED = "SSH command copied";
+/** How often the app reads the Amp orbs provider's status while it runs: twice a day. */
+const ORBS_CHECK_MS = 12 * 3_600_000;
 /** T3 Code keeps a deleted sandbox it paired with, and has no way for InstaADE to remove it. */
 export const t3Leftover = (name: string) => `T3 Code still lists ${name}. In T3 Code, open Settings → Environments and remove it.`;
 
@@ -80,6 +84,17 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
   }, [escapeTaken]);
+
+  // Read the Amp orbs provider's status when it shows up, and twice a day. A read in the last
+  // 30 days of its instabox key renews the key, so the key renews while InstaADE runs.
+  const orbsProviderId = state ? orbsProvider(state)?.id : undefined;
+  useEffect(() => {
+    if (!orbsProviderId) return;
+    const check = () => void orbsRefresh().catch(() => {});
+    check();
+    const t = setInterval(check, ORBS_CHECK_MS);
+    return () => clearInterval(t);
+  }, [orbsProviderId]);
 
   // A new step holds the popover open only while the screen shows it: the list every step, a
   // sandbox's details its own, other screens none, and each only in the picked ADE or the one
@@ -288,6 +303,8 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         ? "New sandbox"
         : current.name === "settings"
           ? "Settings"
+          : current.name === "orbs"
+            ? "Amp orbs"
           : current.name === "repos"
             ? `Choose a repo for ${sandbox?.name ?? ""}`
             : (sandbox?.name ?? "");
@@ -322,9 +339,13 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   } else if (current.name === "new") {
     body = <NewSandbox state={state} run={run} mode={mode} onConnect={connect} onCreate={create} onBack={back} />;
   } else if (current.name === "settings") {
-    body = <Settings state={state} run={run} />;
+    body = <Settings state={state} run={run} onOrbs={() => go({ name: "orbs" })} />;
+  } else if (current.name === "orbs") {
+    body = <AmpOrbs state={state} run={run} />;
   } else if (current.name === "repos" && sandbox) {
     body = <RepoPicker key={sandbox.id} state={state} id={sandbox.id} onPick={(repo) => pickRepo(sandbox.id, repo)} />;
+  } else if (sandbox?.role) {
+    body = <OrbSandboxDetails key={sandbox.id} sandbox={sandbox} run={run} onOrbs={() => go({ name: "orbs" })} />;
   } else if (sandbox) {
     body = (
       <Details
@@ -354,6 +375,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         menuFor={menu?.id ?? null}
         onNew={() => go({ name: "new" })}
         onSettings={() => go({ name: "settings" })}
+        onOrbs={() => go({ name: "orbs" })}
         onOpen={open}
         onConnect={connect}
         onDetails={(id) => go({ name: "details", id })}
@@ -391,6 +413,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
           onConnect={connect}
           onCopied={() => setNotice(SSH_COPIED)}
           onDelete={remove}
+          onOrbs={() => go({ name: "orbs" })}
           onClose={closeMenu}
         />
       )}

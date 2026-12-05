@@ -58,6 +58,11 @@ export const resume = (id: string) => invoke<void>("resume", { id });
 export const deleteSandbox = (id: string) => invoke<void>("delete", { id });
 export const resize = (id: string, vcpus: number, memMiB: number) => invoke<void>("resize", { id, vcpus, memMiB });
 export const setAutoSleep = (id: string, seconds: number) => invoke<void>("set_auto_sleep", { id, seconds });
+export const orbsSetUp = () => invoke<void>("orbs_set_up");
+export const orbsRefresh = () => invoke<void>("orbs_refresh");
+export const orbsSignIn = () => invoke<void>("orbs_sign_in");
+export const orbsRebuildImage = () => invoke<void>("orbs_rebuild_image");
+export const orbsRemove = () => invoke<void>("orbs_remove");
 /** Sets T3 up again at this computer's version: Reinstall and Update. */
 export const reinstallT3 = (id: string) => invoke<void>("reinstall_t3", { id, ade: "t3" });
 export const agentSignIn = (id: string, agent: Agent) => invoke<void>("agent_sign_in", { id, agent });

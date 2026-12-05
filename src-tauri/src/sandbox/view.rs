@@ -122,6 +122,8 @@ pub struct SandboxView {
     pub update_pending: bool,
     /// The sandbox's T3 is newer than the desktop's: T3 Code on this computer is behind.
     pub desktop_behind: bool,
+    /// Amp orbs' provider or one of its orbs. Such a sandbox is never an ADE's.
+    pub role: Option<crate::orbs::Role>,
 }
 
 pub fn view_state(state: &str) -> ViewState {
@@ -202,6 +204,7 @@ pub fn view(m: &Machine, now: DateTime<Utc>) -> SandboxView {
         cooldown_minutes,
         update_pending: false,
         desktop_behind: false,
+        role: crate::orbs::role(&m.metadata),
     }
 }
 
@@ -292,6 +295,20 @@ mod tests {
 
     fn secs(v: &[SleepChoice]) -> Vec<i64> {
         v.iter().map(|c| c.seconds).collect()
+    }
+
+    #[test]
+    fn a_sandbox_of_amp_orbs_shows_its_role() {
+        let mut m = machine("running");
+        assert_eq!(view(&m, now()).role, None);
+        m.metadata.insert(
+            crate::orbs::ROLE_KEY.into(),
+            crate::orbs::ROLE_PROVIDER.into(),
+        );
+        let v = view(&m, now());
+        assert_eq!(v.role, Some(crate::orbs::Role::Provider));
+        assert_eq!(serde_json::to_value(&v).unwrap()["role"], "ampOrbProvider");
+        assert!(v.ades.is_empty() && !v.connected);
     }
 
     #[test]

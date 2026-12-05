@@ -43,6 +43,7 @@ const sample: AppState = {
   t3Switch: null,
   nextSteps: [],
   github: [],
+  orbs: { allowed: false, step: null, providerId: null, status: null },
   error: null,
   startAtLogin: false,
   update: null,
@@ -62,6 +63,7 @@ const box: SandboxView = {
   cooldownMinutes: null,
   updatePending: false,
   desktopBehind: false,
+  role: null,
 };
 
 type Answer = (args: Record<string, unknown>) => unknown;
@@ -2775,4 +2777,168 @@ test("old app: the notice shows on the other screens too, sign-in included", asy
   show({ oldApp, signedIn: false });
   await screen.findByRole("button", { name: "Sign in with GitHub" });
   expect(screen.getByText(oldAppText)).toBeTruthy();
+});
+
+// ---- Amp orbs ----
+
+const PRO_ORBS = {
+  tier: "pro",
+  sizes: [
+    { vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" },
+    { vcpus: 4, memMiB: 8192, label: "4 vCPU / 8 GB" },
+  ],
+  sleepChoices: [{ seconds: 1800, label: "After 30 min" }, { seconds: 0, label: "Never" }],
+  orbs: { allowed: true, step: null, providerId: null, status: null },
+} satisfies Partial<AppState>;
+
+const ORB_STATUS = {
+  version: 1,
+  signedIn: true,
+  tokenSaved: true,
+  service: "active",
+  image: { status: "ready" as const, snapshot: "amp-orb-base-1", finishedAt: "2026-12-01T00:00:00Z", error: null },
+  keyId: "wkey_1",
+  keyExpires: "2099-01-01T00:00:00Z",
+};
+
+const PROVIDER: Partial<SandboxView> = { id: "p", name: "amp-orb-provider", role: "ampOrbProvider", ades: [], connected: false, size: "2 vCPU / 4 GB" };
+const ORB: Partial<SandboxView> = { id: "o", name: "amp-3f2a9c00-0000-4000-8000-000000000001", role: "ampOrb", ades: [], connected: false };
+
+test("the list offers Amp orbs in Amp mode, and Later puts the offer away", async () => {
+  picked("amp");
+  show({ ades: [t3Ade, ampAde], ...PRO_ORBS }, [{}]);
+  const card = await screen.findByRole("region", { name: "Amp orbs" });
+  expect(within(card).getByText("Run Amp threads on instabox")).toBeTruthy();
+  await userEvent.click(within(card).getByRole("button", { name: "Later" }));
+  expect(screen.queryByRole("region", { name: "Amp orbs" })).toBeNull();
+  cleanup();
+  show({ ades: [t3Ade, ampAde], ...PRO_ORBS }, [{}]);
+  await screen.findByText("dev-1");
+  expect(screen.queryByRole("region", { name: "Amp orbs" })).toBeNull();
+});
+
+test("the offer is only in Amp mode and only while there is no provider", async () => {
+  picked("t3");
+  show({ ...PRO_ORBS }, [{}]);
+  await screen.findByText("dev-1");
+  expect(screen.queryByRole("region", { name: "Amp orbs" })).toBeNull();
+  cleanup();
+  picked("amp");
+  show({ ades: [t3Ade, ampAde], ...PRO_ORBS }, [{}, PROVIDER]);
+  await screen.findByText("dev-1");
+  expect(screen.queryByRole("region", { name: "Amp orbs" })).toBeNull();
+});
+
+test("setting Amp orbs up lists its steps and costs, then runs orbs_set_up", async () => {
+  picked("amp");
+  show({ ades: [t3Ade, ampAde], ...PRO_ORBS }, [{}]);
+  const card = await screen.findByRole("region", { name: "Amp orbs" });
+  await userEvent.click(within(card).getByRole("button", { name: "Set up Amp orbs" }));
+  expect(screen.getByText("Amp orbs", { selector: ".top-title" })).toBeTruthy();
+  const steps = screen.getByRole("list", { name: "Setup steps" });
+  expect(within(steps).getAllByRole("listitem").map((li) => li.querySelector(".orbs-step-title")?.textContent)).toEqual([
+    "Paid plan",
+    "Provider sandbox",
+    "Sign in to Amp",
+    "Add instabox to Amp",
+    "Build the orb image",
+    "Connect to Amp",
+  ]);
+  expect(screen.getByText(/runs all the time: about \$12 a month/)).toBeTruthy();
+  expect(screen.getByText(/4 vCPU \/ 8 GB orb is \$0\.034 an hour/)).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Set up Amp orbs" }));
+  expect(calls("orbs_set_up")).toHaveLength(1);
+});
+
+test("the Amp orbs page asks for a paid plan on Free", async () => {
+  picked("instabox");
+  show({}, [{}]);
+  await screen.findByText("dev-1");
+  await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const row = screen.getByText("Run Amp threads on instabox").closest(".group-row") as HTMLElement;
+  expect(within(row).getByText("Needs a paid plan")).toBeTruthy();
+  await userEvent.click(within(row).getByRole("button", { name: "Set up" }));
+  expect(screen.getByText("Amp orbs need a paid plan")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "See plans" }));
+  expect(invoke).toHaveBeenCalledWith("open_url", { url: "https://instabox.sh/pricing" });
+  expect(calls("orbs_set_up")).toHaveLength(0);
+});
+
+test("a provider not signed in to Amp yet offers the sign-in terminal", async () => {
+  picked("instabox");
+  const status = { ...ORB_STATUS, signedIn: false, tokenSaved: false, image: { ...ORB_STATUS.image, status: "building" as const } };
+  show({ ...PRO_ORBS, orbs: { ...PRO_ORBS.orbs, providerId: "p", status } }, [PROVIDER]);
+  await userEvent.click(await screen.findByRole("button", { name: "Status" }));
+  expect(calls("orbs_refresh").length).toBeGreaterThan(0);
+  await userEvent.click(screen.getByRole("button", { name: "Open sign-in terminal" }));
+  expect(calls("orbs_sign_in")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Repair" })).toBeTruthy();
+});
+
+test("a connected provider shows its orbs and removes only after a confirm", async () => {
+  picked("instabox");
+  show({ ...PRO_ORBS, orbs: { ...PRO_ORBS.orbs, providerId: "p", status: ORB_STATUS } }, [
+    PROVIDER,
+    ORB,
+    { ...ORB, id: "o2", name: "amp-81d07e00-0000-4000-8000-000000000002", state: "paused" },
+    { ...ORB, id: "o3", name: "amp-0c3e9a00-0000-4000-8000-000000000003", state: "creating" },
+    { ...ORB, id: "o4", name: "amp-5d1b7f00-0000-4000-8000-000000000004", state: "error" },
+  ]);
+  await userEvent.click(await screen.findByRole("button", { name: "Status" }));
+  expect(screen.getByText("Connected to Amp")).toBeTruthy();
+  // An orb that is not running is not always paused.
+  expect(screen.getByText("1 running · 1 paused · 1 creating · 1 error")).toBeTruthy();
+  expect(screen.getByText("Never · about $12 a month")).toBeTruthy();
+  expect(screen.getByText("Renews by itself")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Open Amp" }));
+  expect(invoke).toHaveBeenCalledWith("open_url", { url: "https://ampcode.com" });
+  await userEvent.click(screen.getByRole("button", { name: "Rebuild image" }));
+  expect(calls("orbs_rebuild_image")).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: "Remove Amp orbs" }));
+  expect(calls("orbs_remove")).toHaveLength(0);
+  await userEvent.click(screen.getByRole("button", { name: "Confirm remove" }));
+  expect(calls("orbs_remove")).toHaveLength(1);
+});
+
+test("the app reads the provider's status once it lists it, so its key renews", async () => {
+  picked("instabox");
+  show({ ...PRO_ORBS }, [{}]);
+  await screen.findByText("dev-1");
+  expect(calls("orbs_refresh")).toHaveLength(0);
+  cleanup();
+  invoke.mockClear();
+  show({ ...PRO_ORBS }, [{}, PROVIDER]);
+  await screen.findByText("dev-1");
+  await waitFor(() => expect(calls("orbs_refresh")).toHaveLength(1));
+});
+
+test("orb rows open their thread and offer no ADE, power or delete", async () => {
+  picked("amp");
+  show({ ades: [t3Ade, ampAde], ...PRO_ORBS }, [PROVIDER, ORB]);
+  const orb = within(await screen.findByText(ORB.name!).then(() => rowOf(ORB.name!)));
+  expect(orb.getByText("Amp orb")).toBeTruthy();
+  expect(orb.getByText("working on a thread")).toBeTruthy();
+  expect(orb.queryByRole("button", { name: "Connect" })).toBeNull();
+  expect(orb.queryByRole("button", { name: /^(Pause|Resume) / })).toBeNull();
+  await userEvent.click(orb.getByRole("button", { name: "Open thread" }));
+  expect(invoke).toHaveBeenCalledWith("open_url", { url: "https://ampcode.com/threads/T-3f2a9c00-0000-4000-8000-000000000001" });
+  const provider = within(rowOf("amp-orb-provider"));
+  expect(provider.getByText("Amp orbs provider")).toBeTruthy();
+  expect(provider.queryByRole("button", { name: "Connect" })).toBeNull();
+
+  // One line between the two groups: the power items between them are not there.
+  const separators = () => within(screen.getByRole("menu")).getAllByRole("separator");
+  await openMenu(ORB.name!);
+  expect(menuItems()).toEqual(["Open thread in Amp", "Copy SSH command", "Open in Terminal"]);
+  expect(separators()).toHaveLength(1);
+  await userEvent.keyboard("{Escape}");
+  await openMenu("amp-orb-provider");
+  expect(menuItems()).toEqual(["Amp orbs status", "Copy SSH command", "Open in Terminal"]);
+  expect(separators()).toHaveLength(1);
+  await userEvent.keyboard("{Escape}");
+
+  await userEvent.click(screen.getByText(ORB.name!));
+  expect(screen.getByText("Amp manages this sandbox")).toBeTruthy();
+  expect(screen.getByText("Amp decides")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Delete sandbox|Install Amp/ })).toBeNull();
 });

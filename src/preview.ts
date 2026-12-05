@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, ProgressView, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -213,6 +213,93 @@ function connected(id: string, ade: AdeId) {
   if (ade === "paseo" || ade === "rex") showStep({ sandboxId: id, ade, alias, address: `ssh://${alias}`, seen: null, kind: null, repo: null });
 }
 
+// ---- Amp orbs: `?orbs=setup`, `signin` or `connected` on a paid plan, `free` on the Free plan ----
+
+const ORBS_PROVIDER = "preview-amp-orb-provider";
+const ORBS_STATUS: ProviderStatus = {
+  version: 1, signedIn: false, tokenSaved: false, service: "activating",
+  image: { status: "building", snapshot: null, finishedAt: null, error: null },
+  keyId: "wkey_preview", keyExpires: "2027-12-04T00:00:00Z",
+};
+const ORBS_CONNECTED: ProviderStatus = {
+  ...ORBS_STATUS, signedIn: true, tokenSaved: true, service: "active",
+  image: { status: "ready", snapshot: "amp-orb-base-1796054441", finishedAt: new Date().toISOString(), error: null },
+};
+
+function orbSandbox(id: string, name: string, sandboxState: SandboxView["state"], role: SandboxView["role"], size: string): SandboxView {
+  return { ...(fixture.sandboxes[2] as SandboxView), id, name, state: sandboxState, size, role, connected: false, ades: [], t3Version: null,
+    autoSleep: { seconds: 0, label: "Never" } };
+}
+
+function seededOrbs(s: AppState): AppState {
+  const asked = query?.get("orbs");
+  if (!asked || asked === "free") return s;
+  const paid: AppState = {
+    ...s, tier: "pro",
+    sleepChoices: [...s.sleepChoices, { seconds: 0, label: "Never" }],
+    sizes: [{ vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" }, { vcpus: 4, memMiB: 8192, label: "4 vCPU / 8 GB" }, { vcpus: 8, memMiB: 16384, label: "8 vCPU / 16 GB" }],
+    orbs: { allowed: true, step: null, providerId: null, status: null },
+  };
+  if (asked === "setup") return paid;
+  const provider = orbSandbox(ORBS_PROVIDER, "amp-orb-provider", "running", "ampOrbProvider", "2 vCPU / 4 GB");
+  const orbs = asked === "connected"
+    ? [
+      orbSandbox("preview-orb-1", "amp-3f2a9c00-0000-4000-8000-000000000001", "running", "ampOrb", "4 vCPU / 8 GB"),
+      orbSandbox("preview-orb-2", "amp-81d07e00-0000-4000-8000-000000000002", "paused", "ampOrb", "8 vCPU / 16 GB"),
+    ]
+    : [];
+  return {
+    ...paid,
+    sandboxes: [provider, ...orbs, ...paid.sandboxes],
+    orbs: { ...paid.orbs, providerId: ORBS_PROVIDER, status: asked === "connected" ? ORBS_CONNECTED : ORBS_STATUS },
+  };
+}
+
+function setOrbs(patch: Partial<OrbsView>) {
+  state = { ...state, orbs: { ...state.orbs, ...patch } };
+  emitPreview();
+}
+
+const orbsWait = (ms = 1500) => new Promise((r) => setTimeout(r, ms));
+
+async function previewOrbsSetUp() {
+  const had = state.sandboxes.some((s) => s.role === "ampOrbProvider");
+  setOrbs({ step: had ? "installing" : "creating" });
+  await orbsWait();
+  if (!had) {
+    state = { ...state, sandboxes: [orbSandbox(ORBS_PROVIDER, "amp-orb-provider", "running", "ampOrbProvider", "2 vCPU / 4 GB"), ...state.sandboxes] };
+    setOrbs({ step: "installing" });
+    await orbsWait();
+  }
+  setOrbs({ step: null, providerId: ORBS_PROVIDER, status: state.orbs.status ?? ORBS_STATUS });
+}
+
+async function previewOrbsSignIn() {
+  await orbsWait(2500);
+  setOrbs({ status: { ...(state.orbs.status ?? ORBS_STATUS), signedIn: true, tokenSaved: true, service: "active" } });
+  await orbsWait(2500);
+  setOrbs({ status: ORBS_CONNECTED });
+}
+
+async function previewOrbsRebuild() {
+  setOrbs({ status: { ...(state.orbs.status ?? ORBS_CONNECTED), image: { ...ORBS_STATUS.image } } });
+  await orbsWait(4000);
+  setOrbs({ status: { ...(state.orbs.status ?? ORBS_CONNECTED), image: ORBS_CONNECTED.image } });
+}
+
+async function previewOrbsRemove() {
+  if (state.sandboxes.some((s) => s.role === "ampOrb")) {
+    throw { kind: "other", message: "Orb sandboxes are left. Delete their threads in Amp first, so Amp deletes their sandboxes too." };
+  }
+  setOrbs({ step: "removing" });
+  await orbsWait();
+  state = { ...state, sandboxes: state.sandboxes.filter((s) => s.role !== "ampOrbProvider") };
+  setOrbs({ step: null, providerId: null, status: null });
+}
+
+// After the constants above: the sample state needs them.
+state = seededOrbs(state);
+
 // ---- a fake create: as the API lists them, the new sandbox comes last ----
 
 /** How long each step of the fake create takes. */
@@ -349,6 +436,11 @@ export async function invokePreview(command: string, args: Record<string, unknow
     // Nothing is copied: there is no T3 proxy here.
     case "copy_t3_switch_url": return undefined;
     case "close_t3_switch": state = { ...state, t3Switch: null }; break;
+    case "orbs_set_up": return previewOrbsSetUp();
+    case "orbs_refresh": return undefined;
+    case "orbs_sign_in": void previewOrbsSignIn(); return undefined;
+    case "orbs_rebuild_image": void previewOrbsRebuild(); return undefined;
+    case "orbs_remove": return previewOrbsRemove();
     default:
       throw { kind: "other", message: "This is a browser preview. Use the InstaADE menu bar app for this action." };
   }

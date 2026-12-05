@@ -12,6 +12,7 @@ pub mod github;
 pub mod login;
 pub mod mcp;
 pub mod old_app;
+pub mod orbs;
 pub mod process;
 pub mod repos;
 pub mod sandbox;
@@ -289,6 +290,11 @@ pub fn run() {
             commands::delete,
             commands::resize,
             commands::set_auto_sleep,
+            commands::orbs_set_up,
+            commands::orbs_refresh,
+            commands::orbs_sign_in,
+            commands::orbs_rebuild_image,
+            commands::orbs_remove,
             commands::reinstall_t3,
             commands::agent_sign_in,
             commands::agent_status,

@@ -199,12 +199,19 @@ pub struct UpdateMachineRequest {
     pub apply: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecRequest {
     pub cmd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u32>,
+    /// Environment of the command. Values never appear in `cmd`, so a secret sent here
+    /// stays out of the command text the sandbox keeps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envs: Option<BTreeMap<String, String>>,
+    /// Keeps the command out of the sandbox's exec history.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_history: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -244,6 +251,30 @@ pub struct SshToken {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CreatedApiKey {
     pub key: String,
+}
+
+/// Answer to `POST /v1/orgs/{id}/keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedOrgKey {
+    pub key: String,
+    pub api_key: OrgKeyInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgKeyInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// Answer to `GET /v1/orgs/{id}/keys`: the org's keys that are not revoked.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OrgKeyList {
+    pub keys: Vec<OrgKeyInfo>,
 }
 
 /// Sign-in session tokens. Stored in the keychain as JSON.
