@@ -109,6 +109,18 @@ Two InstaADE apps can renew or repair at the same time, for example two admins o
 
 If InstaADE does not run in those 30 days, the key expires and Amp cannot start orbs. Open the Amp orbs page and click **Repair**.
 
+## In a team workspace
+
+Every member of a team workspace can open a shell on each of its sandboxes, as on any sandbox there. The provider and the orbs are no exception. So every member can read:
+
+- the provider's instabox key,
+- the Amp sign-in of the person who connected the provider, and the provider's Amp token,
+- the work of each thread on its orb.
+
+Set up Amp orbs in a team workspace only if you trust its members with that.
+
+A member who leaves the workspace keeps what they read. When someone leaves, click **Repair** on the Amp orbs page: InstaADE makes a new instabox key and revokes the old ones. InstaADE cannot replace the Amp sign-in or the Amp token for you.
+
 ## Remove it
 
 1. Delete the threads of the orbs in Amp first. Amp then deletes their sandboxes.
