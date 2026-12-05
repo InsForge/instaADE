@@ -2926,11 +2926,15 @@ test("orb rows open their thread and offer no ADE, power or delete", async () =>
   expect(provider.getByText("Amp orbs provider")).toBeTruthy();
   expect(provider.queryByRole("button", { name: "Connect" })).toBeNull();
 
+  // One line between the two groups: the power items between them are not there.
+  const separators = () => within(screen.getByRole("menu")).getAllByRole("separator");
   await openMenu(ORB.name!);
   expect(menuItems()).toEqual(["Open thread in Amp", "Copy SSH command", "Open in Terminal"]);
+  expect(separators()).toHaveLength(1);
   await userEvent.keyboard("{Escape}");
   await openMenu("amp-orb-provider");
   expect(menuItems()).toEqual(["Amp orbs status", "Copy SSH command", "Open in Terminal"]);
+  expect(separators()).toHaveLength(1);
   await userEvent.keyboard("{Escape}");
 
   await userEvent.click(screen.getByText(ORB.name!));

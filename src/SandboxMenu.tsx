@@ -198,7 +198,9 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           Open thread in Amp
         </Item>
       )}
-      {(ade || s.role) && <Sep />}
+      {/* Before the power items, which a sandbox of Amp orbs does not have: the line before
+          Copy SSH command then parts its items alone. */}
+      {ade && !s.role && <Sep />}
       {!s.role && s.state === "running" && <Item onClick={() => act(() => pause(s.id))}>Pause</Item>}
       {!s.role && isAsleep(s) && <Item onClick={() => act(() => resume(s.id))}>Resume</Item>}
       {!s.role && subItem("size", "Resize", s.size)}
