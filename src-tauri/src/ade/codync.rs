@@ -36,43 +36,52 @@ pub const MISSING: &str = "Codync opens in a terminal over SSH, and this compute
 /// is not installed.
 pub const VERSION_SCRIPT: &str = "codync-host --version 2>/dev/null || true";
 
-/// Installs Codync's host on the sandbox when an SSH command cannot find it, runs it as a
-/// service, then prints its version. Codync's install script puts `codync-host` in
-/// `~/.local/bin` and checks its SHA-256; `--host-only` leaves out the desktop app. An SSH
+/// Installs Codync's host on the sandbox when it has none, or updates it when it is older than
+/// Codync's latest release, runs it as a service, then prints its version. The latest release's
+/// version comes from its `codync-host-compat.json`; when that cannot be read, a host the sandbox
+/// has stays as it is. A host newer than the release, such as a dev build, stays too. Codync's
+/// install script puts `codync-host` in `~/.local/bin` and checks its SHA-256; `--host-only`
+/// leaves out the desktop app; updating, it restarts a service that runs that file. An SSH
 /// command runs with sshd's PATH, which lacks that folder, so the script links it as
-/// `/usr/local/bin/codync-host`, and writes `/usr/local/bin/codync-tui` for the terminal.
+/// `/usr/local/bin/codync-host` when nothing is there, and writes
+/// `/usr/local/bin/codync-tui` for the terminal.
 /// `codync-host install` writes and starts a systemd user service, from a login shell so the
-/// service gets the PATH where the agents are; a sandbox that has the service only starts it,
-/// so a Reconnect never restarts the bots. Lingering keeps the service up from boot, with no
+/// service gets the PATH where the agents are; a sandbox that has the service and a current host
+/// only starts it, so a Reconnect restarts the bots only to update the host. Lingering keeps the
+/// service up from boot, with no
 /// login. Another user's Codync host can already hold port 19222 (a Codync cloud computer runs
 /// one as `codync-agent`): then the service is installed on the next free port, `codync-tui`
 /// reads the port from the service, and the host counts as started only once it takes this
-/// user's token, not when anything answers on the port. The host updates itself in place. The
-/// download stops after 60 s, the install script after 5 minutes, and the host must answer
+/// user's token, not when anything answers on the port. The version check stops after 20 s, the
+/// download after 60 s, the install script after 5 minutes, and the host must answer
 /// within 30 s. A failure prints the last lines of what failed and one short line.
 pub const SETUP_SCRIPT: &str = r#"set -eu
 export PATH=/usr/local/bin:/usr/bin:/bin
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-if ! command -v codync-host >/dev/null 2>&1; then
-  if [ ! -x "$HOME/.local/bin/codync-host" ]; then
-    if ! curl -fsSL --max-time 60 https://raw.githubusercontent.com/leepokai/Codync/main/packaging/install.sh -o "$tmp/install.sh"; then
-      echo "Could not download Codync's install script." >&2
-      exit 1
-    fi
-    rc=0
-    CODYNC_BIN_DIR="$HOME/.local/bin" timeout 300 sh "$tmp/install.sh" --host-only </dev/null >"$tmp/log" 2>&1 || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      tail -n 3 "$tmp/log" >&2
-      if [ "$rc" -eq 124 ]; then
-        echo "Codync's install script did not finish in 5 minutes." >&2
-      else
-        echo "Codync's install script failed." >&2
-      fi
-      exit 1
-    fi
+older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }
+have="$("$HOME/.local/bin/codync-host" --version 2>/dev/null || codync-host --version 2>/dev/null || true)"
+have="${have##* }"
+latest="$(curl -fsSL --max-time 20 https://github.com/leepokai/Codync/releases/latest/download/codync-host-compat.json 2>/dev/null | sed -n 's/.*"version" *: *"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' || true)"
+if [ -z "$have" ] || { [ -n "$latest" ] && older "$have" "$latest"; }; then
+  if ! curl -fsSL --max-time 60 https://raw.githubusercontent.com/leepokai/Codync/main/packaging/install.sh -o "$tmp/install.sh"; then
+    echo "Could not download Codync's install script." >&2
+    exit 1
   fi
+  rc=0
+  CODYNC_VERSION="${latest:+v$latest}" CODYNC_BIN_DIR="$HOME/.local/bin" timeout 300 sh "$tmp/install.sh" --host-only </dev/null >"$tmp/log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    tail -n 3 "$tmp/log" >&2
+    if [ "$rc" -eq 124 ]; then
+      echo "Codync's install script did not finish in 5 minutes." >&2
+    else
+      echo "Codync's install script failed." >&2
+    fi
+    exit 1
+  fi
+fi
+if [ -x "$HOME/.local/bin/codync-host" ] && [ ! -e /usr/local/bin/codync-host ]; then
   sudo -n ln -sfn "$HOME/.local/bin/codync-host" /usr/local/bin/codync-host
 fi
 cat >"$tmp/codync-tui" <<'TUI'
@@ -165,21 +174,28 @@ mod tests {
     }
 
     #[test]
-    fn setup_installs_only_when_an_ssh_command_cannot_find_the_host() {
+    fn setup_installs_the_host_when_it_is_missing_or_older_than_the_release() {
         let s = SETUP_SCRIPT;
         assert!(s.starts_with("set -eu\nexport PATH=/usr/local/bin:/usr/bin:/bin\n"));
-        let check = s.find("if ! command -v codync-host").unwrap();
-        let installed = s
-            .find("if [ ! -x \"$HOME/.local/bin/codync-host\" ]")
+        let have = s
+            .find("have=\"$(\"$HOME/.local/bin/codync-host\" --version 2>/dev/null || codync-host --version")
+            .unwrap();
+        let latest = s
+            .find("curl -fsSL --max-time 20 https://github.com/leepokai/Codync/releases/latest/download/codync-host-compat.json")
+            .unwrap();
+        let check = s
+            .find("if [ -z \"$have\" ] || { [ -n \"$latest\" ] && older \"$have\" \"$latest\"; }; then")
             .unwrap();
         let download = s
             .find("curl -fsSL --max-time 60 https://raw.githubusercontent.com/leepokai/Codync/main/packaging/install.sh -o")
             .unwrap();
+        // The release it read is the one installed, not whatever is latest a moment later.
         let install = s
-            .find("timeout 300 sh \"$tmp/install.sh\" --host-only")
+            .find("CODYNC_VERSION=\"${latest:+v$latest}\" CODYNC_BIN_DIR=\"$HOME/.local/bin\" timeout 300 sh \"$tmp/install.sh\" --host-only")
             .unwrap();
+        // The link never replaces another file there.
         let link = s
-            .find("sudo -n ln -sfn \"$HOME/.local/bin/codync-host\" /usr/local/bin/codync-host")
+            .find("if [ -x \"$HOME/.local/bin/codync-host\" ] && [ ! -e /usr/local/bin/codync-host ]; then\n  sudo -n ln -sfn \"$HOME/.local/bin/codync-host\" /usr/local/bin/codync-host")
             .unwrap();
         let tui = s
             .find("sudo -n install -m 0755 \"$tmp/codync-tui\" /usr/local/bin/codync-tui")
@@ -190,8 +206,9 @@ mod tests {
             .unwrap();
         let ready = s.find("\"http://127.0.0.1:$port/api/hello\"").unwrap();
         assert!(
-            check < installed
-                && installed < download
+            have < latest
+                && latest < check
+                && check < download
                 && download < install
                 && install < link
                 && link < tui
@@ -205,7 +222,7 @@ mod tests {
         assert!(s.contains("tail -n 3 \"$tmp/log\" >&2"));
         assert!(s.contains("echo \"Codync's install script failed.\" >&2"));
         assert!(s.contains("echo \"The Codync host did not start.\" >&2"));
-        // A sandbox with the service only starts it, so a Reconnect never restarts the bots.
+        // A sandbox with the service and a current host only starts it.
         assert!(s.contains("systemctl --user start codync-host"));
         // Another user's Codync host can hold 19222 (a Codync cloud computer runs one): the
         // service moves to a free port, the terminal UI reads it from the service, and the host
@@ -216,6 +233,44 @@ mod tests {
         assert!(!s.contains("/health"));
         // The last line prints the version.
         assert!(s.ends_with(&format!("{VERSION_SCRIPT}\n")));
+    }
+
+    /// Runs the setup's own version check and release parsing: an older host is updated, the
+    /// same or a newer one (a dev build) is kept, and versions compare by number.
+    #[test]
+    fn setup_updates_only_a_host_older_than_the_release() {
+        let line = |start: &str| {
+            SETUP_SCRIPT
+                .lines()
+                .find(|l| l.starts_with(start))
+                .unwrap()
+                .to_string()
+        };
+        let older = line("older() ");
+        for (have, latest, want) in [
+            ("2.24.0", "2.57.2", true),
+            ("2.9.0", "2.10.0", true),
+            ("2.57.2", "2.57.2", false),
+            ("2.58.1", "2.57.2", false),
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{older}\nolder \"$1\" \"$2\""))
+                .args(["sh", have, latest])
+                .status()
+                .unwrap();
+            assert_eq!(out.success(), want, "{have} older than {latest}");
+        }
+        let read = line("latest=");
+        let sed = &read[read.find("sed -n").unwrap()..read.rfind(" || true").unwrap()];
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "printf '%s' '{{\"version\":\"2.57.2\",\"minApp\":\"2.57.0\"}}' | {sed}"
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2.57.2");
     }
 
     #[test]
