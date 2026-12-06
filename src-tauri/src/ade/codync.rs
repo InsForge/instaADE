@@ -34,34 +34,39 @@ pub const MISSING: &str = "Codync opens in a terminal over SSH, and this compute
 
 /// Prints the host's version on the sandbox, such as `codync-host 2.56.0`, or nothing when it
 /// is not installed.
-pub const VERSION_SCRIPT: &str = "codync-host --version 2>/dev/null || true";
+pub const VERSION_SCRIPT: &str = "\"$HOME/.local/bin/codync-host\" --version 2>/dev/null || codync-host --version 2>/dev/null || true";
 
 /// Installs Codync's host on the sandbox when it has none, or updates it when it is older than
 /// Codync's latest release, runs it as a service, then prints its version. The latest release's
 /// version comes from its `codync-host-compat.json`; when that cannot be read, a host the sandbox
-/// has stays as it is. A host newer than the release, such as a dev build, stays too. Codync's
-/// install script puts `codync-host` in `~/.local/bin` and checks its SHA-256; `--host-only`
-/// leaves out the desktop app; updating, it restarts a service that runs that file. An SSH
-/// command runs with sshd's PATH, which lacks that folder, so the script links it as
-/// `/usr/local/bin/codync-host` when nothing is there, and writes
-/// `/usr/local/bin/codync-tui` for the terminal.
-/// `codync-host install` writes and starts a systemd user service, from a login shell so the
-/// service gets the PATH where the agents are; a sandbox that has the service and a current host
-/// only starts it, so a Reconnect restarts the bots only to update the host. Lingering keeps the
-/// service up from boot, with no
-/// login. Another user's Codync host can already hold port 19222 (a Codync cloud computer runs
-/// one as `codync-agent`): then the service is installed on the next free port, `codync-tui`
-/// reads the port from the service, and the host counts as started only once it takes this
-/// user's token, not when anything answers on the port. The version check stops after 20 s, the
-/// download after 60 s, the install script after 5 minutes, and the host must answer
-/// within 30 s. A failure prints the last lines of what failed and one short line.
+/// has stays as it is. A host newer than the release, such as a dev build, stays too. The setup
+/// then uses that one host throughout (the one in `~/.local/bin`, else the one on the PATH): for
+/// the service, which it installs again when the service runs another file, for `codync-tui` and
+/// for the version it prints. The port comes from the unit as systemd reports it, wherever it is.
+/// Codync's install script puts `codync-host` in `~/.local/bin` and checks its SHA-256;
+/// `--host-only` leaves out the desktop app; updating, it restarts a service that runs that file.
+/// An SSH command runs with sshd's PATH, which lacks that folder, so the script links it as
+/// `/usr/local/bin/codync-host` when nothing is there, and writes `/usr/local/bin/codync-tui` for
+/// the terminal. `codync-host install` writes and starts a systemd user service, from a login
+/// shell so the service gets the PATH where the agents are; a sandbox whose service runs a current
+/// host only starts it, so a Reconnect restarts the bots only to update the host. Lingering keeps
+/// the service up from boot, with no login. Another user's Codync host can already hold port 19222
+/// (a Codync cloud computer runs one as `codync-agent`): then the service is installed on the next
+/// free port, `codync-tui` reads the port from the service, and the host counts as started only
+/// once it takes this user's token, not when anything answers on the port. Reading the host's
+/// version stops after 10 s, the release's version after 20 s, the download after 60 s, the
+/// install script after 5 minutes, and the host must answer within 30 s. A failure prints the last
+/// lines of what failed and one short line.
 pub const SETUP_SCRIPT: &str = r#"set -eu
 export PATH=/usr/local/bin:/usr/bin:/bin
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }
-have="$("$HOME/.local/bin/codync-host" --version 2>/dev/null || codync-host --version 2>/dev/null || true)"
+host="$HOME/.local/bin/codync-host"
+[ -x "$host" ] || host="$(command -v codync-host || true)"
+have=""
+[ -z "$host" ] || have="$(timeout 10 "$host" --version 2>/dev/null || true)"
 have="${have##* }"
 latest="$(curl -fsSL --max-time 20 https://github.com/leepokai/Codync/releases/latest/download/codync-host-compat.json 2>/dev/null | sed -n 's/.*"version" *: *"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' || true)"
 if [ -z "$have" ] || { [ -n "$latest" ] && older "$have" "$latest"; }; then
@@ -80,21 +85,26 @@ if [ -z "$have" ] || { [ -n "$latest" ] && older "$have" "$latest"; }; then
     fi
     exit 1
   fi
+  host="$HOME/.local/bin/codync-host"
 fi
 if [ -x "$HOME/.local/bin/codync-host" ] && [ ! -e /usr/local/bin/codync-host ]; then
   sudo -n ln -sfn "$HOME/.local/bin/codync-host" /usr/local/bin/codync-host
 fi
 cat >"$tmp/codync-tui" <<'TUI'
 #!/bin/sh
-port="$(sed -n 's/.* --port \([0-9][0-9]*\).*/\1/p' "$HOME/.config/systemd/user/codync-host.service" 2>/dev/null)"
-exec codync-host tui --port "${port:-19222}" "$@"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+port="$(systemctl --user cat codync-host 2>/dev/null | sed -n 's/.* --port \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+host="$HOME/.local/bin/codync-host"
+[ -x "$host" ] || host=codync-host
+exec "$host" tui --port "${port:-19222}" "$@"
 TUI
 if ! cmp -s "$tmp/codync-tui" /usr/local/bin/codync-tui; then
   sudo -n install -m 0755 "$tmp/codync-tui" /usr/local/bin/codync-tui
 fi
 sudo -n loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
-unit="$HOME/.config/systemd/user/codync-host.service"
-had="$(sed -n 's/.* --port \([0-9][0-9]*\).*/\1/p' "$unit" 2>/dev/null || true)"
+unit="$(systemctl --user cat codync-host 2>/dev/null || true)"
+had="$(printf '%s\n' "$unit" | sed -n 's/.* --port \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+real="$(readlink -f "$host")"
 port="${had:-19222}"
 if ! systemctl --user is-active --quiet codync-host; then
   while :; do
@@ -109,10 +119,10 @@ if ! systemctl --user is-active --quiet codync-host; then
   done
 fi
 rc=0
-if [ -n "$had" ] && [ "$port" = "$had" ]; then
+if [ -n "$had" ] && [ "$port" = "$had" ] && printf '%s' "$unit" | grep -qF -e "$host" -e "$real"; then
   timeout -k 10 60 systemctl --user start codync-host </dev/null >"$tmp/log" 2>&1 || rc=$?
 else
-  timeout -k 10 60 bash -lc "exec codync-host install --port $port" </dev/null >"$tmp/log" 2>&1 || rc=$?
+  timeout -k 10 60 bash -lc "exec '$host' install --port $port" </dev/null >"$tmp/log" 2>&1 || rc=$?
 fi
 if [ "$rc" -ne 0 ]; then
   tail -n 3 "$tmp/log" >&2
@@ -127,7 +137,7 @@ until curl -fsS --max-time 2 -X POST -H "Authorization: Bearer $(cat "$HOME/.cod
   fi
   sleep 1
 done
-codync-host --version 2>/dev/null || true
+"$HOME/.local/bin/codync-host" --version 2>/dev/null || codync-host --version 2>/dev/null || true
 "#;
 
 /// Parses `codync-host 2.56.0` into `2.56.0`: the version on the last line that has one.
@@ -177,9 +187,12 @@ mod tests {
     fn setup_installs_the_host_when_it_is_missing_or_older_than_the_release() {
         let s = SETUP_SCRIPT;
         assert!(s.starts_with("set -eu\nexport PATH=/usr/local/bin:/usr/bin:/bin\n"));
+        // One host is used throughout: the one in ~/.local/bin, else the one on the PATH. A
+        // host that hangs holds the setup up for 10 s at most.
         let have = s
-            .find("have=\"$(\"$HOME/.local/bin/codync-host\" --version 2>/dev/null || codync-host --version")
+            .find("host=\"$HOME/.local/bin/codync-host\"\n[ -x \"$host\" ] || host=\"$(command -v codync-host || true)\"")
             .unwrap();
+        assert!(s.contains("have=\"$(timeout 10 \"$host\" --version 2>/dev/null || true)\""));
         let latest = s
             .find("curl -fsSL --max-time 20 https://github.com/leepokai/Codync/releases/latest/download/codync-host-compat.json")
             .unwrap();
@@ -202,7 +215,7 @@ mod tests {
             .unwrap();
         let free = s.find("[ \"$rc\" -eq 7 ] && break").unwrap();
         let service = s
-            .find("bash -lc \"exec codync-host install --port $port\"")
+            .find("bash -lc \"exec '$host' install --port $port\"")
             .unwrap();
         let ready = s.find("\"http://127.0.0.1:$port/api/hello\"").unwrap();
         assert!(
@@ -222,13 +235,19 @@ mod tests {
         assert!(s.contains("tail -n 3 \"$tmp/log\" >&2"));
         assert!(s.contains("echo \"Codync's install script failed.\" >&2"));
         assert!(s.contains("echo \"The Codync host did not start.\" >&2"));
-        // A sandbox with the service and a current host only starts it.
-        assert!(s.contains("systemctl --user start codync-host"));
+        // After an update the setup uses the new host, and a service that runs another file is
+        // installed again; a sandbox whose service runs this host only starts it.
+        assert!(s.contains("  host=\"$HOME/.local/bin/codync-host\"\nfi\n"));
+        assert!(s.contains("&& printf '%s' \"$unit\" | grep -qF -e \"$host\" -e \"$real\"; then\n  timeout -k 10 60 systemctl --user start codync-host"));
+        // systemd says where the service is, so a custom XDG_CONFIG_HOME does not hide its port.
+        assert!(s.contains("unit=\"$(systemctl --user cat codync-host 2>/dev/null || true)\""));
+        assert!(!s.contains(".config/systemd"));
         // Another user's Codync host can hold 19222 (a Codync cloud computer runs one): the
         // service moves to a free port, the terminal UI reads it from the service, and the host
         // counts as started only once it takes this user's token.
         assert!(s.contains("if ! systemctl --user is-active --quiet codync-host; then"));
-        assert!(s.contains("exec codync-host tui --port \"${port:-19222}\""));
+        assert!(s.contains("port=\"$(systemctl --user cat codync-host 2>/dev/null | sed"));
+        assert!(s.contains("exec \"$host\" tui --port \"${port:-19222}\""));
         assert!(s.contains("Authorization: Bearer $(cat \"$HOME/.codync/token\""));
         assert!(!s.contains("/health"));
         // The last line prints the version.
@@ -273,11 +292,57 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2.57.2");
     }
 
+    /// Runs the `codync-tui` the setup writes, with a fake `systemctl` and host: it takes the
+    /// port from the unit systemd reports and runs the host in ~/.local/bin, and falls back to
+    /// 19222 when there is no unit.
+    #[test]
+    fn the_terminal_ui_runs_the_setups_host_on_the_services_port() {
+        let tui = SETUP_SCRIPT
+            .split("<<'TUI'\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\nTUI\n").next())
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("codync-tui-{}", std::process::id()));
+        let bin = dir.join("bin");
+        let local = dir.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let write = |path: std::path::PathBuf, body: &str| {
+            std::fs::write(&path, body).unwrap();
+            let status = std::process::Command::new("chmod")
+                .arg("+x")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        write(dir.join("codync-tui"), tui);
+        write(local.join("codync-host"), "#!/bin/sh\necho \"local $*\"\n");
+        let run = |unit: &str| {
+            write(
+                bin.join("systemctl"),
+                &format!("#!/bin/sh\n[ -n '{unit}' ] || exit 1\nprintf '%s\\n' '{unit}'\n"),
+            );
+            let out = std::process::Command::new(dir.join("codync-tui"))
+                .env("HOME", &dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(
+            run("ExecStart=\"/data/home/.local/bin/codync-host\" serve --port 19223"),
+            "local tui --port 19223"
+        );
+        assert_eq!(run(""), "local tui --port 19222");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_terminal_runs_the_tui_and_needs_only_the_ssh_client_here() {
         assert_eq!(TERMINAL.command, "codync-tui");
         assert!(TERMINAL.app.is_none());
-        assert!(SETUP_SCRIPT.contains("exec codync-host tui"));
+        assert!(SETUP_SCRIPT.contains("exec \"$host\" tui"));
         assert_eq!(DOWNLOAD_URL, crate::ade::herdr::DOWNLOAD_URL);
         assert!(MISSING.contains("no OpenSSH client"));
         assert!(version(std::path::Path::new("/nonexistent/ssh")).is_err());

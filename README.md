@@ -86,7 +86,7 @@ Every **Open in** wakes the sandbox first.
 - **[Codync](docs/ades.md#codync)** · no app needed here, runs in your terminal
   - Installs Codync's host on the sandbox as a service and opens Codync's terminal UI in your terminal over SSH.
   - First time: sign in to the agents your bots use on the sandbox (such as `claude` or `codex login` in **Open in Terminal**). To message the bots from your phone, open **Pair phone…** in Codync's terminal UI and scan the code with the Codync app.
-  - Closing the terminal leaves the host and its bots running on the sandbox.
+  - Closing the terminal leaves the host and its bots on the sandbox, but the sandbox may sleep when idle and pause them. A sleeping sandbox cannot reach your phone until something wakes it, such as **Open in Codync**.
 
 > [!NOTE]
 > If a sandbox stays awake while cmux, Orca, Paseo or T3 Code is open, update InstaADE to 0.1.14 or later, then open the sandbox from InstaADE again.
