@@ -388,12 +388,56 @@ fn linux_terminal_command(
     Some((term, argv))
 }
 
+/// Moves the `<token>@<host>` login user out of `args` into an OpenSSH config snippet
+/// (`User <token>\n`) passed via `-F <config_path>`, so the reusable SSH token never appears
+/// in `/proc/<pid>/cmdline` on Linux. Leaves `args` untouched when no `<user>@<host>` arg is
+/// present.
+#[cfg(any(target_os = "linux", test))]
+fn linux_ssh_config_args(args: &[String], config_path: &str) -> (Option<String>, Vec<String>) {
+    let mut user: Option<String> = None;
+    let mut out = Vec::with_capacity(args.len() + 2);
+    for arg in args {
+        if user.is_none()
+            && !arg.starts_with('-')
+            && let Some((u, host)) = arg.split_once('@')
+            && plain_field(u)
+            && plain_field(host)
+        {
+            user = Some(u.to_string());
+            out.push(host.to_string());
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    match user {
+        Some(u) => {
+            let mut with_cfg = Vec::with_capacity(out.len() + 2);
+            with_cfg.push("-F".to_string());
+            with_cfg.push(config_path.to_string());
+            with_cfg.extend(out);
+            (Some(format!("User {u}\n")), with_cfg)
+        }
+        None => (None, out),
+    }
+}
+
+/// Directory for a short-lived `0600` SSH config file on Linux: `$XDG_RUNTIME_DIR` (owner-only
+/// `0700` tmpfs on systemd systems) when available, else `std::env::temp_dir()`.
+#[cfg(target_os = "linux")]
+fn linux_private_temp_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 /// Open the login, `program` with `args`, in a terminal: Terminal on macOS; Windows Terminal,
 /// else a console window, on Windows; `$TERMINAL` or a standard terminal emulator on Linux.
 /// `program` is the ssh client to run, such as the one `Ade::locate` found. The login is
 /// checked first (`check_login`), so nothing the API sent can run as a command on this
-/// computer. The token goes on the command line, never into a file on Windows or Linux; on
-/// macOS into a launcher only you can read, removed 10 s later.
+/// computer. On Windows the token goes on the command line, never into a file; on macOS into
+/// a `0700` launcher removed 10 s later; on Linux into a `0600` OpenSSH `-F` config file
+/// removed 10 s later, so neither the terminal nor `ssh` exposes the token in `/proc`.
 pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<(), String> {
     let program = program.to_str().ok_or(NOT_PLAIN)?;
     #[cfg(target_os = "macos")]
@@ -451,26 +495,68 @@ pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<
     }
     #[cfg(target_os = "linux")]
     {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         use std::process::Stdio;
         check_login(program, args, plain_unix_program)?;
+        let cfg_path =
+            linux_private_temp_dir().join(format!("instabox-ssh-{}.conf", uuid::Uuid::new_v4()));
+        let cfg_str = cfg_path
+            .to_str()
+            .ok_or_else(|| "Temporary SSH config path is not valid UTF-8".to_string())?;
+        let (cfg_content, ssh_args) = linux_ssh_config_args(args, cfg_str);
         let terminal_env = std::env::var("TERMINAL").ok();
         let (term, argv) = linux_terminal_command(
             terminal_env.as_deref(),
             |name| which::which(name).ok(),
             program,
-            args,
+            &ssh_args,
         )
         .ok_or_else(|| {
             "No terminal emulator found. Install one (or set TERMINAL) and try again.".to_string()
         })?;
-        std::process::Command::new(term)
+        let wrote_cfg = if let Some(content) = cfg_content {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&cfg_path)
+                .map_err(|e| e.to_string())?;
+            if let Err(e) = f.write_all(content.as_bytes()) {
+                drop(f);
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err(e.to_string());
+            }
+            drop(f);
+            true
+        } else {
+            false
+        };
+        let spawned = std::process::Command::new(term)
             .args(argv)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .map(drop)
-            .map_err(|e| e.to_string())
+            .spawn();
+        match spawned {
+            Ok(_) => {
+                if wrote_cfg {
+                    // The file holds the token: remove it shortly after ssh has read it.
+                    let cleanup = cfg_path.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        let _ = std::fs::remove_file(cleanup);
+                    });
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if wrote_cfg {
+                    let _ = std::fs::remove_file(&cfg_path);
+                }
+                Err(e.to_string())
+            }
+        }
     }
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
@@ -722,6 +808,45 @@ mod tests {
             linux_terminal_command(None, has(&[]), "/usr/bin/ssh", &args),
             None
         );
+    }
+
+    #[test]
+    fn linux_ssh_config_args_keeps_the_token_out_of_process_argv() {
+        let t = tok("ibssh_secret_30d", Duration::days(30));
+        let args = terminal_args(&t, "herdr").unwrap();
+        let (cfg, safe_args) = linux_ssh_config_args(&args, "/run/user/1000/instabox.conf");
+        assert_eq!(cfg.as_deref(), Some("User ibssh_secret_30d\n"));
+        assert_eq!(
+            safe_args,
+            [
+                "-F",
+                "/run/user/1000/instabox.conf",
+                "-t",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-p",
+                "2222",
+                "ssh.example.test",
+                "herdr",
+            ]
+        );
+        assert!(
+            safe_args.iter().all(|a| !a.contains("ibssh_secret_30d")),
+            "token must never appear in ssh argv"
+        );
+        // Plain login_args without a remote command works the same way.
+        let login = login_args(&t).unwrap();
+        let (cfg, safe_login) = linux_ssh_config_args(&login, "/tmp/cfg");
+        assert_eq!(cfg.as_deref(), Some("User ibssh_secret_30d\n"));
+        assert_eq!(
+            safe_login,
+            ["-F", "/tmp/cfg", "-p", "2222", "ssh.example.test"]
+        );
+        // Without a user@host argument, nothing is written and args stay intact.
+        let no_user: Vec<String> = ["-p", "2222", "ssh.example.test"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(linux_ssh_config_args(&no_user, "/tmp/cfg"), (None, no_user));
     }
 
     #[test]
