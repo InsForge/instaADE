@@ -415,7 +415,15 @@ fn linux_ssh_config_args(args: &[String], config_path: &str) -> (Option<String>,
             with_cfg.push("-F".to_string());
             with_cfg.push(config_path.to_string());
             with_cfg.extend(out);
-            (Some(format!("User {u}\n")), with_cfg)
+            // OpenSSH uses the first value of each option, so `User` wins while
+            // `Include` keeps user (`~/.ssh/config`) and system (`/etc/ssh/ssh_config`)
+            // settings such as ProxyJump. Missing included files are ignored by ssh.
+            (
+                Some(format!(
+                    "User {u}\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n"
+                )),
+                with_cfg,
+            )
         }
         None => (None, out),
     }
@@ -815,7 +823,10 @@ mod tests {
         let t = tok("ibssh_secret_30d", Duration::days(30));
         let args = terminal_args(&t, "herdr").unwrap();
         let (cfg, safe_args) = linux_ssh_config_args(&args, "/run/user/1000/instabox.conf");
-        assert_eq!(cfg.as_deref(), Some("User ibssh_secret_30d\n"));
+        assert_eq!(
+            cfg.as_deref(),
+            Some("User ibssh_secret_30d\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n")
+        );
         assert_eq!(
             safe_args,
             [
@@ -837,7 +848,10 @@ mod tests {
         // Plain login_args without a remote command works the same way.
         let login = login_args(&t).unwrap();
         let (cfg, safe_login) = linux_ssh_config_args(&login, "/tmp/cfg");
-        assert_eq!(cfg.as_deref(), Some("User ibssh_secret_30d\n"));
+        assert_eq!(
+            cfg.as_deref(),
+            Some("User ibssh_secret_30d\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n")
+        );
         assert_eq!(
             safe_login,
             ["-F", "/tmp/cfg", "-p", "2222", "ssh.example.test"]
