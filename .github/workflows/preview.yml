@@ -44,6 +44,8 @@ jobs:
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -58,6 +60,16 @@ jobs:
         with:
           workspaces: src-tauri
           key: preview-${{ matrix.target }}
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
       - run: bun install --frozen-lockfile
       - name: Build the unsigned app
         if: runner.os == 'macOS'
@@ -76,9 +88,25 @@ jobs:
             exit 1
           fi
           cp "${files[0]}" "$RUNNER_TEMP/preview.exe"
+      - name: Build the Linux bundles
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bun tauri build --target ${{ matrix.target }} --bundles appimage,deb --no-sign --config src-tauri/tauri.preview.conf.json
+          mkdir -p "$RUNNER_TEMP/preview-linux"
+          appimages=(src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage)
+          debs=(src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb)
+          if [ ${#appimages[@]} -ne 1 ] || [ ${#debs[@]} -ne 1 ]; then
+            echo "expected one AppImage and one .deb, found ${#appimages[@]} and ${#debs[@]}" >&2
+            exit 1
+          fi
+          cp "${appimages[0]}" "$RUNNER_TEMP/preview-linux/preview.AppImage"
+          cp "${debs[0]}" "$RUNNER_TEMP/preview-linux/preview.deb"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: preview-${{ matrix.target }}
-          path: ${{ runner.temp }}/${{ runner.os == 'Windows' && 'preview.exe' || 'preview.zip' }}
+          path: ${{ runner.temp }}/${{ runner.os == 'Windows' && 'preview.exe' || (runner.os == 'Linux' && 'preview-linux' || 'preview.zip') }}
           if-no-files-found: error
           retention-days: 1

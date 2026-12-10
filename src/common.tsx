@@ -23,8 +23,13 @@ export const stateLabel = (s: ViewState) => STATE_LABEL[s] ?? s;
 
 export const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-/** What the UI calls the computer it runs on: "this PC" on Windows, else "this Mac". */
-export const thisComputer = () => (navigator.userAgent.includes("Windows") ? "this PC" : "this Mac");
+/** What the UI calls the computer it runs on: "this PC" on Windows, "this computer" on Linux, else "this Mac". */
+export const thisComputer = () => {
+  const ua = navigator.userAgent;
+  if (ua.includes("Windows")) return "this PC";
+  if (ua.includes("Linux")) return "this computer";
+  return "this Mac";
+};
 
 export const isAsleep = (s: SandboxView) => s.state === "paused" || s.state === "stopped";
 

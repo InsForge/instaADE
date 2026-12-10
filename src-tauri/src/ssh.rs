@@ -276,9 +276,9 @@ fn plain_arg(a: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.@:=/+,".contains(c))
 }
 
-/// True when the ssh client's path can go into the macOS launcher as it is: ASCII letters,
+/// True when the ssh client's path can go into a Unix launcher as it is: ASCII letters,
 /// digits and `/._-`, such as `/usr/bin/ssh` or `ssh`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn plain_unix_program(p: &str) -> bool {
     !p.is_empty()
         && p.chars()
@@ -324,11 +324,76 @@ fn cmd_line(program: &str, args: &[String]) -> String {
     format!("/k \"\"{program}\" {}\"", args.join(" "))
 }
 
+/// Linux terminal emulators tried when `$TERMINAL` is unset or not found, each with the
+/// flags that precede `<program> <args...>` directly as argv (never through a shell).
+#[cfg(any(target_os = "linux", test))]
+const LINUX_TERMINALS: &[(&str, &[&str])] = &[
+    ("x-terminal-emulator", &["-e"]),
+    ("xdg-terminal-exec", &["--"]),
+    ("gnome-terminal", &["--"]),
+    ("kgx", &["--"]),
+    ("konsole", &["-e"]),
+    ("xfce4-terminal", &["-x"]),
+    ("kitty", &["--"]),
+    ("alacritty", &["-e"]),
+    ("wezterm", &["start", "--"]),
+    ("ghostty", &["-e"]),
+    ("foot", &["--"]),
+    ("xterm", &["-e"]),
+];
+
+/// Flags that tell the Linux terminal emulator `name` (its file name) to run the remaining
+/// argv directly without a shell. Unknown terminals take `-e`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_terminal_flags(name: &str) -> &'static [&'static str] {
+    LINUX_TERMINALS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(&["-e"], |(_, flags)| *flags)
+}
+
+/// Picks the Linux terminal emulator and builds its argv for `program` and `args`: `$TERMINAL`
+/// when set to a single plain executable that exists, else the first emulator in
+/// [`LINUX_TERMINALS`] that `resolve` finds.
+#[cfg(any(target_os = "linux", test))]
+fn linux_terminal_command(
+    terminal_env: Option<&str>,
+    resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
+    program: &str,
+    args: &[String],
+) -> Option<(std::path::PathBuf, Vec<String>)> {
+    let custom = terminal_env
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .and_then(|t| {
+            let p = Path::new(t);
+            if p.components().count() > 1 {
+                p.is_file().then(|| p.to_path_buf())
+            } else {
+                resolve(t)
+            }
+        });
+    let (term, flags) = if let Some(path) = custom {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let flags = linux_terminal_flags(name);
+        (path, flags)
+    } else {
+        LINUX_TERMINALS
+            .iter()
+            .find_map(|(name, flags)| resolve(name).map(|path| (path, *flags)))?
+    };
+    let mut argv: Vec<String> = flags.iter().map(|s| (*s).to_string()).collect();
+    argv.push(program.to_string());
+    argv.extend(args.iter().cloned());
+    Some((term, argv))
+}
+
 /// Open the login, `program` with `args`, in a terminal: Terminal on macOS; Windows Terminal,
-/// else a console window, on Windows. `program` is the ssh client to run, such as the one
-/// `Ade::locate` found. The login is checked first (`check_login`), so nothing the API sent
-/// can run as a command on this computer. The token goes on the command line, never into a
-/// file on Windows; on macOS into a launcher only you can read, removed 10 s later.
+/// else a console window, on Windows; `$TERMINAL` or a standard terminal emulator on Linux.
+/// `program` is the ssh client to run, such as the one `Ade::locate` found. The login is
+/// checked first (`check_login`), so nothing the API sent can run as a command on this
+/// computer. The token goes on the command line, never into a file on Windows or Linux; on
+/// macOS into a launcher only you can read, removed 10 s later.
 pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<(), String> {
     let program = program.to_str().ok_or(NOT_PLAIN)?;
     #[cfg(target_os = "macos")]
@@ -384,10 +449,33 @@ pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<
             .map(drop)
             .map_err(|e| e.to_string())
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Stdio;
+        check_login(program, args, plain_unix_program)?;
+        let terminal_env = std::env::var("TERMINAL").ok();
+        let (term, argv) = linux_terminal_command(
+            terminal_env.as_deref(),
+            |name| which::which(name).ok(),
+            program,
+            args,
+        )
+        .ok_or_else(|| {
+            "No terminal emulator found. Install one (or set TERMINAL) and try again.".to_string()
+        })?;
+        std::process::Command::new(term)
+            .args(argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = (program, args);
-        Err("Open in Terminal is only on macOS and Windows for now".to_string())
+        Err("Open in Terminal is only on macOS, Windows and Linux".to_string())
     }
 }
 
@@ -526,6 +614,113 @@ mod tests {
             command_file_content("/usr/bin/ssh", &args),
             "#!/bin/sh\nexec /usr/bin/ssh -t -o StrictHostKeyChecking=accept-new -p 2222 \
              ibssh_a-B9@ssh.example.test herdr\n"
+        );
+    }
+
+    #[test]
+    fn linux_terminal_picks_custom_terminal_or_falls_back_in_order() {
+        use std::path::PathBuf;
+        let args: Vec<String> = ["-p", "2222", "ibssh_x@ssh.example.test"]
+            .map(String::from)
+            .to_vec();
+        let has = |names: &'static [&'static str]| {
+            move |name: &str| {
+                names
+                    .contains(&name)
+                    .then(|| PathBuf::from(format!("/usr/bin/{name}")))
+            }
+        };
+        // $TERMINAL wins over defaults and gets its emulator-specific exec flag.
+        assert_eq!(
+            linux_terminal_command(
+                Some("xfce4-terminal"),
+                has(&["x-terminal-emulator", "xfce4-terminal"]),
+                "/usr/bin/ssh",
+                &args
+            ),
+            Some((
+                PathBuf::from("/usr/bin/xfce4-terminal"),
+                vec![
+                    "-x".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        // wezterm takes `start --`.
+        assert_eq!(
+            linux_terminal_command(Some("wezterm"), has(&["wezterm"]), "/usr/bin/ssh", &args),
+            Some((
+                PathBuf::from("/usr/bin/wezterm"),
+                vec![
+                    "start".into(),
+                    "--".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        // Unknown $TERMINAL name falls back to `-e`; a value with spaces is ignored.
+        assert_eq!(
+            linux_terminal_command(
+                Some("urxvt"),
+                has(&["urxvt", "xterm"]),
+                "/usr/bin/ssh",
+                &args
+            ),
+            Some((
+                PathBuf::from("/usr/bin/urxvt"),
+                vec![
+                    "-e".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        assert_eq!(
+            linux_terminal_command(
+                Some("xterm -e evil"),
+                has(&["gnome-terminal"]),
+                "/usr/bin/ssh",
+                &args
+            ),
+            Some((
+                PathBuf::from("/usr/bin/gnome-terminal"),
+                vec![
+                    "--".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        // Explicit path in $TERMINAL works only when it exists.
+        let dir = tempfile::tempdir().unwrap();
+        let kitty = dir.path().join("kitty");
+        std::fs::write(&kitty, b"").unwrap();
+        assert_eq!(
+            linux_terminal_command(kitty.to_str(), has(&[]), "/usr/bin/ssh", &args),
+            Some((
+                kitty,
+                vec![
+                    "--".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        assert_eq!(
+            linux_terminal_command(None, has(&[]), "/usr/bin/ssh", &args),
+            None
         );
     }
 

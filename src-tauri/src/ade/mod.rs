@@ -1234,8 +1234,14 @@ mod tests {
         }
         // The token goes to the OpenSSH client, not to an app to check.
         assert!(h.verify(Path::new("/nonexistent")));
-        assert_eq!(h.platforms(), &[Platform::MacOs, Platform::Windows]);
-        assert_eq!(h.runs_here(), cfg!(any(target_os = "macos", windows)));
+        assert_eq!(
+            h.platforms(),
+            &[Platform::MacOs, Platform::Windows, Platform::Linux]
+        );
+        assert_eq!(
+            h.runs_here(),
+            cfg!(any(target_os = "macos", windows, target_os = "linux"))
+        );
         assert!(h.missing().contains("no OpenSSH client"));
         assert_eq!(
             Ade::Orca.missing(),
@@ -1274,14 +1280,17 @@ mod tests {
         assert!(a.verify(Path::new("/nonexistent")));
         assert_eq!(a.download_url(), Ade::Herdr.download_url());
         assert_eq!(a.platforms(), Ade::Herdr.platforms());
-        assert_eq!(a.runs_here(), cfg!(any(target_os = "macos", windows)));
+        assert_eq!(
+            a.runs_here(),
+            cfg!(any(target_os = "macos", windows, target_os = "linux"))
+        );
         assert_eq!(a.missing(), amp::MISSING);
         assert!(a.missing().starts_with("Amp opens in a terminal"));
     }
 
     #[test]
     fn t3_runs_on_every_platform_the_app_ships_for_and_cmux_on_macos_only() {
-        for p in [Platform::MacOs, Platform::Windows] {
+        for p in [Platform::MacOs, Platform::Windows, Platform::Linux] {
             assert!(Ade::T3.platforms().contains(&p), "{p:?}");
         }
         assert_eq!(Ade::Cmux.platforms(), &[Platform::MacOs]);
@@ -1309,6 +1318,14 @@ mod tests {
                 local(),
                 vec![Ade::T3, Ade::Orca, Ade::Paseo, Ade::Herdr, Ade::Amp],
                 "no cmux, Paradev or Rex on Windows"
+            );
+        }
+        if cfg!(target_os = "linux") {
+            assert!(Ade::T3.runs_here() && !Ade::Cmux.runs_here() && !Ade::Paradev.runs_here());
+            assert_eq!(
+                local(),
+                vec![Ade::T3, Ade::Herdr, Ade::Amp],
+                "T3, Herdr and Amp on Linux"
             );
         }
     }

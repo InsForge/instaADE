@@ -12,7 +12,7 @@ use crate::process::{RunError, command, run_bounded};
 pub const ID: &str = "t3";
 pub const NAME: &str = "T3 Code";
 pub const SHORT_NAME: &str = "T3";
-pub const PLATFORMS: &[Platform] = &[Platform::MacOs, Platform::Windows];
+pub const PLATFORMS: &[Platform] = &[Platform::MacOs, Platform::Windows, Platform::Linux];
 pub const DOWNLOAD_URL: &str = "https://github.com/pingdotgg/t3code/releases/latest";
 pub const URL_SCHEME: &str = "t3code";
 
@@ -21,15 +21,43 @@ pub const URL_SCHEME: &str = "t3code";
 /// A stuck `t3 --version` counts as not found after this long, so it cannot hang startup.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Path of the T3 CLI, if it exists.
+/// Path of the T3 CLI, if it exists: `~/.t3/bin/t3` (`t3.cmd`/`t3.exe` on Windows), and on
+/// Linux also the newest runtime binary under `~/.t3/runtime/versions/*/t3` when the bin shim
+/// is absent.
 pub fn locate() -> Option<PathBuf> {
-    let bin = dirs::home_dir()?.join(".t3").join("bin");
-    let names: &[&str] = if cfg!(windows) {
+    let home = dirs::home_dir()?;
+    locate_in_home(&home, cfg!(windows), cfg!(target_os = "linux"))
+}
+
+fn locate_in_home(home: &Path, is_windows: bool, is_linux: bool) -> Option<PathBuf> {
+    let bin = home.join(".t3").join("bin");
+    let names: &[&str] = if is_windows {
         &["t3.cmd", "t3.exe"]
     } else {
         &["t3"]
     };
-    names.iter().map(|n| bin.join(n)).find(|p| p.is_file())
+    if let Some(cli) = names.iter().map(|n| bin.join(n)).find(|p| p.is_file()) {
+        return Some(cli);
+    }
+    if is_linux {
+        let versions = home.join(".t3").join("runtime").join("versions");
+        let entries = std::fs::read_dir(versions).ok()?;
+        let binaries = entries.flatten().filter_map(|e| {
+            let cli = e.path().join("t3");
+            cli.is_file().then_some(cli)
+        });
+        return crate::ade::newest_app(
+            binaries,
+            |p| {
+                p.parent()?
+                    .file_name()?
+                    .to_str()
+                    .map(|s| s.strip_prefix('v').unwrap_or(s).to_string())
+            },
+            |_| true,
+        );
+    }
+    None
 }
 
 /// Parse `t3 v0.1.10` into `0.1.10`.
@@ -355,6 +383,29 @@ mod tests {
     #[test]
     fn version_errors_on_missing_binary() {
         assert!(version(Path::new("/nonexistent/t3")).is_err());
+    }
+
+    #[test]
+    fn locate_in_home_finds_bin_shim_first_then_newest_linux_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let versions = home.join(".t3").join("runtime").join("versions");
+        let old = versions.join("0.1.6-nightly.20261031.3977").join("t3");
+        let mid = versions.join("0.1.14-nightly.20261201.5564").join("t3");
+        let new = versions.join("0.1.16-nightly.20261209.5967").join("t3");
+        for p in [&old, &mid, &new] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        }
+        assert_eq!(locate_in_home(home, false, true), Some(new));
+        // macOS and Windows keep using ~/.t3/bin only.
+        assert_eq!(locate_in_home(home, false, false), None);
+        assert_eq!(locate_in_home(home, true, false), None);
+        // Once ~/.t3/bin/t3 exists, it wins on Linux too.
+        let shim = home.join(".t3").join("bin").join("t3");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(&shim, b"").unwrap();
+        assert_eq!(locate_in_home(home, false, true), Some(shim));
     }
 
     #[cfg(unix)]

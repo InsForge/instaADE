@@ -2501,6 +2501,22 @@ test("on Windows the picker says this PC", async () => {
   }
 });
 
+test("on Linux the picker says this computer", async () => {
+  const ua = vi
+    .spyOn(navigator, "userAgent", "get")
+    .mockReturnValue("Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)");
+  try {
+    show({ ades: [t3Ade, { ...herdrAde, version: null }] });
+    await screen.findByRole("radiogroup", { name: "Where do you code?" });
+    const labels = [...picker()!.querySelectorAll(".ade-menu-label")].map((l) => l.textContent);
+    expect(labels).toEqual(["On this computer", "Not on this computer"]);
+    expect(radios()[0].textContent).toBe("T3 Code" + "On this computer");
+    expect(document.body.textContent).not.toMatch(/this Mac|this PC/);
+  } finally {
+    ua.mockRestore();
+  }
+});
+
 test("the tip shows once under the switcher, and Got it ends it for good", async () => {
   show({}, [{}]);
   await screen.findByText("dev-1");

@@ -462,11 +462,16 @@ pub fn build(app: &AppHandle, core: Arc<Core>) -> tauri::Result<()> {
         });
     // Template image: macOS tints it for light and dark menu bars.
     #[cfg(target_os = "macos")]
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+    {
+        let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+        builder = builder.icon(icon).icon_as_template(true);
+    }
     // Elsewhere nothing tints it, and the black template would vanish on a dark taskbar.
     #[cfg(not(target_os = "macos"))]
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
-    builder = builder.icon(icon).icon_as_template(true);
+    {
+        let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
+        builder = builder.icon(icon);
+    }
     builder.build(app)?;
     Ok(())
 }
