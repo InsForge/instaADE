@@ -23,8 +23,10 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $TAG exists"
           else
-            # The notes start with which file to download, before GitHub's list of changes.
+            # The notes start with a link to the website and which file to download, before GitHub's list of changes.
             notes=$(cat <<'EOF' | sed "s/__VERSION__/${TAG#v}/g"
+          New to InstaADE? See what it does at [instaade.com](https://instaade.com).
+
           **Download**
 
           - macOS, Apple silicon: `InstaADE___VERSION___aarch64.dmg`
