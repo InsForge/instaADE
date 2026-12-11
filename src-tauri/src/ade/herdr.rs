@@ -62,13 +62,14 @@ pub fn locate() -> Option<PathBuf> {
     }
 }
 
-/// `system` (`/usr/bin/ssh`) when it exists, else the first `ssh` in `dirs` (for Linux systems
-/// such as NixOS that keep `ssh` elsewhere on PATH).
+/// `system` (`/usr/bin/ssh`) when it exists, else the first `ssh` in an absolute directory in
+/// `dirs` (for Linux systems such as NixOS that keep `ssh` elsewhere on PATH).
 pub fn ssh_unix_in(system: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     if system.is_file() {
         return Some(system.to_path_buf());
     }
     dirs.into_iter()
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("ssh"))
         .find(|p| p.is_file())
 }
@@ -260,11 +261,21 @@ mod tests {
         let on_path = nix.join("ssh");
         std::fs::create_dir_all(&nix).unwrap();
         std::fs::write(&on_path, b"").unwrap();
-        assert_eq!(ssh_unix_in(&system, [nix.clone()]), Some(on_path));
+        // Empty and relative PATH entries are skipped so cwd is never searched.
+        assert_eq!(
+            ssh_unix_in(&system, [PathBuf::new(), PathBuf::from("."), nix.clone()]),
+            Some(on_path)
+        );
         std::fs::create_dir_all(system.parent().unwrap()).unwrap();
         std::fs::write(&system, b"").unwrap();
         assert_eq!(ssh_unix_in(&system, [nix]), Some(system));
-        assert_eq!(ssh_unix_in(&d.path().join("missing"), []), None);
+        assert_eq!(
+            ssh_unix_in(
+                &d.path().join("missing"),
+                [PathBuf::new(), PathBuf::from(".")]
+            ),
+            None
+        );
     }
 
     #[test]

@@ -352,6 +352,22 @@ fn linux_terminal_flags(name: &str) -> &'static [&'static str] {
         .map_or(&["-e"], |(_, flags)| *flags)
 }
 
+/// True when `path` is a regular file that can be executed (has any execute bit on Unix).
+#[cfg(any(target_os = "linux", test))]
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 /// Picks the Linux terminal emulator and builds its argv for `program` and `args`: `$TERMINAL`
 /// when set to a single plain executable that exists, else the first emulator in
 /// [`LINUX_TERMINALS`] that `resolve` finds.
@@ -368,7 +384,7 @@ fn linux_terminal_command(
         .and_then(|t| {
             let p = Path::new(t);
             if p.components().count() > 1 {
-                p.is_file().then(|| p.to_path_buf())
+                is_executable_file(p).then(|| p.to_path_buf())
             } else {
                 resolve(t)
             }
@@ -429,6 +445,29 @@ fn linux_ssh_config_args(args: &[String], config_path: &str) -> (Option<String>,
     }
 }
 
+/// Wraps `program` and `ssh_args` in `/bin/sh -c` with positional parameters (no shell
+/// interpolation) so `cfg_path` is removed only after the terminal has actually started `ssh`:
+/// immediately on exit/signal via `trap`, or 5 s after launch while `ssh` stays connected, even
+/// if InstaADE exits before the terminal does.
+#[cfg(any(target_os = "linux", test))]
+fn linux_ssh_cleanup_argv(
+    cfg_path: &str,
+    program: &str,
+    ssh_args: &[String],
+) -> (&'static str, Vec<String>) {
+    let mut argv = Vec::with_capacity(ssh_args.len() + 4);
+    argv.push("-c".to_string());
+    argv.push(
+        "cfg=$1; shift; trap 'rm -f -- \"$cfg\"' EXIT INT TERM HUP; (sleep 5; rm -f -- \"$cfg\") >/dev/null 2>&1 & \"$@\""
+            .to_string(),
+    );
+    argv.push("_".to_string());
+    argv.push(cfg_path.to_string());
+    argv.push(program.to_string());
+    argv.extend(ssh_args.iter().cloned());
+    ("/bin/sh", argv)
+}
+
 /// Directory for a short-lived `0600` SSH config file on Linux: `$XDG_RUNTIME_DIR` (owner-only
 /// `0700` tmpfs on systemd systems) when available, else `std::env::temp_dir()`.
 #[cfg(target_os = "linux")]
@@ -445,7 +484,8 @@ fn linux_private_temp_dir() -> std::path::PathBuf {
 /// checked first (`check_login`), so nothing the API sent can run as a command on this
 /// computer. On Windows the token goes on the command line, never into a file; on macOS into
 /// a `0700` launcher removed 10 s later; on Linux into a `0600` OpenSSH `-F` config file
-/// removed 10 s later, so neither the terminal nor `ssh` exposes the token in `/proc`.
+/// removed by the terminal's `/bin/sh` wrapper once `ssh` starts or exits, so neither the
+/// terminal nor `ssh` exposes the token in `/proc`.
 pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<(), String> {
     let program = program.to_str().ok_or(NOT_PLAIN)?;
     #[cfg(target_os = "macos")]
@@ -513,12 +553,17 @@ pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<
             .to_str()
             .ok_or_else(|| "Temporary SSH config path is not valid UTF-8".to_string())?;
         let (cfg_content, ssh_args) = linux_ssh_config_args(args, cfg_str);
+        let (launch_program, launch_args) = if cfg_content.is_some() {
+            linux_ssh_cleanup_argv(cfg_str, program, &ssh_args)
+        } else {
+            (program, ssh_args)
+        };
         let terminal_env = std::env::var("TERMINAL").ok();
         let (term, argv) = linux_terminal_command(
             terminal_env.as_deref(),
             |name| which::which(name).ok(),
-            program,
-            &ssh_args,
+            launch_program,
+            &launch_args,
         )
         .ok_or_else(|| {
             "No terminal emulator found. Install one (or set TERMINAL) and try again.".to_string()
@@ -547,17 +592,7 @@ pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<
             .stderr(Stdio::null())
             .spawn();
         match spawned {
-            Ok(_) => {
-                if wrote_cfg {
-                    // The file holds the token: remove it shortly after ssh has read it.
-                    let cleanup = cfg_path.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs(10));
-                        let _ = std::fs::remove_file(cleanup);
-                    });
-                }
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(e) => {
                 if wrote_cfg {
                     let _ = std::fs::remove_file(&cfg_path);
@@ -795,10 +830,30 @@ mod tests {
                 ]
             ))
         );
-        // Explicit path in $TERMINAL works only when it exists.
+        // Explicit path in $TERMINAL works only when it is executable; a non-executable regular
+        // file falls back to detected terminals.
         let dir = tempfile::tempdir().unwrap();
         let kitty = dir.path().join("kitty");
         std::fs::write(&kitty, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&kitty, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                linux_terminal_command(kitty.to_str(), has(&["xterm"]), "/usr/bin/ssh", &args),
+                Some((
+                    PathBuf::from("/usr/bin/xterm"),
+                    vec![
+                        "-e".into(),
+                        "/usr/bin/ssh".into(),
+                        "-p".into(),
+                        "2222".into(),
+                        "ibssh_x@ssh.example.test".into()
+                    ]
+                ))
+            );
+            std::fs::set_permissions(&kitty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         assert_eq!(
             linux_terminal_command(kitty.to_str(), has(&[]), "/usr/bin/ssh", &args),
             Some((
@@ -816,6 +871,49 @@ mod tests {
             linux_terminal_command(None, has(&[]), "/usr/bin/ssh", &args),
             None
         );
+    }
+
+    #[test]
+    fn linux_ssh_cleanup_argv_passes_paths_positionally_and_cleans_up_on_exit() {
+        let ssh_args: Vec<String> = ["-F", "/tmp/cfg", "-p", "2222", "ssh.example.test"]
+            .map(String::from)
+            .to_vec();
+        let (prog, argv) = linux_ssh_cleanup_argv("/tmp/cfg", "/usr/bin/ssh", &ssh_args);
+        assert_eq!(prog, "/bin/sh");
+        assert_eq!(argv[0], "-c");
+        assert_eq!(argv[2], "_");
+        assert_eq!(argv[3], "/tmp/cfg");
+        assert_eq!(argv[4], "/usr/bin/ssh");
+        assert_eq!(&argv[5..], ssh_args.as_slice());
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = dir.path().join("instabox-ssh-test.conf");
+            std::fs::write(&cfg, "User ibssh_secret\n").unwrap();
+            let (sh, sh_args) = linux_ssh_cleanup_argv(
+                cfg.to_str().unwrap(),
+                "/bin/sh",
+                &[
+                    "-c".into(),
+                    "test -f \"$1\"".into(),
+                    "_".into(),
+                    cfg.to_str().unwrap().into(),
+                ],
+            );
+            let status = std::process::Command::new(sh)
+                .args(&sh_args)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "cfg file must still exist when ssh starts"
+            );
+            assert!(
+                !cfg.exists(),
+                "cfg file must be removed immediately when ssh exits"
+            );
+        }
     }
 
     #[test]

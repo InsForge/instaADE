@@ -242,7 +242,7 @@ impl Clipboard for SystemClipboard {
                 LinuxClipboard::Xsel(xsel) => {
                     let mut cmd = command(xsel);
                     if text.is_empty() {
-                        cmd.args(["--clipboard", "--delete"]);
+                        cmd.args(["--clipboard", "--clear"]);
                         run_linux_clipboard_write(cmd, None, "xsel")
                     } else {
                         cmd.args(["--clipboard", "--input"]);

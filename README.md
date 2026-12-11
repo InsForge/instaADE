@@ -40,9 +40,9 @@ You need macOS, Windows (x64), or Linux (x64 or arm64), an [instabox](https://in
    - macOS: drag InstaADE to Applications and open it.
    - Windows: run the installer. It is not signed yet, so SmartScreen asks once: click **More info**, then **Run anyway**.
    - Linux:
-     - Debian / Ubuntu: `sudo apt install ./InstaADE_amd64.deb`
-     - Fedora / RHEL: `sudo dnf install ./InstaADE_x86_64.rpm`
-     - Any distro (AppImage): `chmod +x InstaADE_amd64.AppImage && ./InstaADE_amd64.AppImage`
+     - Debian / Ubuntu: `sudo apt install ./InstaADE_amd64.deb` (x86_64) or `sudo apt install ./InstaADE_arm64.deb` (arm64)
+     - Fedora / RHEL: `sudo dnf install ./InstaADE_x86_64.rpm` (x86_64) or `sudo dnf install ./InstaADE_aarch64.rpm` (arm64)
+     - Any distro (AppImage): `chmod +x InstaADE_amd64.AppImage && ./InstaADE_amd64.AppImage` (x86_64), or `InstaADE_aarch64.AppImage` (arm64)
    - Had Instabox, its old name? InstaADE replaces it and keeps your sign-in and data.
 3. Click the InstaADE icon in the menu bar or the system tray (on Windows, maybe under the **^** arrow; on Linux, click the tray icon and choose **Open InstaADE**). Can't find it? See [Troubleshooting](#troubleshooting).
 4. Sign in with GitHub or Google.
@@ -121,7 +121,7 @@ For the code layout, adding an ADE, the checks to run before a pull request, pre
 - Rust via [rustup](https://rustup.rs)
 - macOS: Xcode Command Line Tools (`xcode-select --install`)
 - Windows: Microsoft C++ Build Tools
-- Linux (Debian/Ubuntu): `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm`
+- Linux (Debian/Ubuntu): `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev patchelf rpm`
 
 ### Setup
 
