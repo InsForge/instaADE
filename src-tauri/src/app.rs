@@ -7555,7 +7555,8 @@ mod tests {
                     AdeView::new(Ade::Paseo, None),
                     AdeView::new(Ade::Herdr, None),
                     AdeView::new(Ade::Amp, None),
-                    AdeView::new(Ade::Rex, None)
+                    AdeView::new(Ade::Rex, None),
+                    AdeView::new(Ade::Codync, None)
                 ]
             );
         }
@@ -7567,7 +7568,8 @@ mod tests {
                     AdeView::new(Ade::Orca, None),
                     AdeView::new(Ade::Paseo, None),
                     AdeView::new(Ade::Herdr, None),
-                    AdeView::new(Ade::Amp, None)
+                    AdeView::new(Ade::Amp, None),
+                    AdeView::new(Ade::Codync, None)
                 ]
             );
         }
