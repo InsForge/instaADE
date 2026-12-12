@@ -30,6 +30,8 @@ jobs:
           - macOS, Apple silicon: `InstaADE___VERSION___aarch64.dmg`
           - macOS, Intel: `InstaADE___VERSION___x64.dmg`
           - Windows: `InstaADE___VERSION___x64-setup.exe`
+          - Linux (x86_64): `InstaADE___VERSION___amd64.AppImage`, `InstaADE___VERSION___amd64.deb`, or `InstaADE-__VERSION__-1.x86_64.rpm`
+          - Linux (arm64): `InstaADE___VERSION___aarch64.AppImage`, `InstaADE___VERSION___arm64.deb`, or `InstaADE-__VERSION__-1.aarch64.rpm`
 
           Already on 0.1.7 or later? Click **Update** in Settings. The `.app.tar.gz` files and `latest.json` are for in-app updates, so you do not need them.
           EOF
@@ -62,6 +64,16 @@ jobs:
             bundle: nsis
             ext: exe
             platform: windows-x86_64
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            bundle: appimage,deb,rpm
+            ext: linux
+            platform: linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            bundle: appimage,deb,rpm
+            ext: linux
+            platform: linux-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -129,6 +141,24 @@ jobs:
             fi
             xcrun stapler staple "$dmg"
           done
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev \
+            patchelf \
+            rpm
+      - name: Build the Linux installers
+        if: runner.os == 'Linux'
+        run: bun tauri build --target ${{ matrix.target }} --bundles appimage,deb,rpm
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       # The Windows installer is not signed yet: SmartScreen asks once before it runs. The
       # updater installs the same installer, signed with the updater key (.sig).
       - name: Build the Windows installer
@@ -187,14 +217,53 @@ jobs:
           info=$(codesign -dvv "${apps[0]}" 2>&1)
           grep -q "^Authority=Developer ID Application" <<<"$info"
           xcrun stapler validate "${apps[0]}"
-      - name: Upload the .${{ matrix.ext }} and the updater files
+      - name: Upload the installers and updater files
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           bundle=src-tauri/target/${{ matrix.target }}/release/bundle
+          mkdir -p "$RUNNER_TEMP/stable" "$RUNNER_TEMP/updater"
+          if [ "$RUNNER_OS" = Linux ]; then
+            uploads=()
+            for entry in "appimage:AppImage" "deb:deb" "rpm:rpm"; do
+              kind=${entry%%:*}
+              ext=${entry#*:}
+              files=("$bundle"/"$kind"/*."$ext")
+              if [ ${#files[@]} -ne 1 ]; then
+                echo "expected one .$ext, found ${#files[@]}" >&2
+                exit 1
+              fi
+              f=${files[0]}
+              if [ ! -s "$f.sig" ]; then
+                echo "no updater signature for $f" >&2
+                exit 1
+              fi
+              name=$(basename "$f")
+              if [ "$kind" = rpm ]; then
+                stable=${name/-${TAG#v}-1./_}
+              else
+                stable=${name/_${TAG#v}_/_}
+              fi
+              if [ "$stable" = "$name" ]; then
+                echo "no version ${TAG#v} in $name" >&2
+                exit 1
+              fi
+              cp "$f" "$RUNNER_TEMP/stable/$stable"
+              uploads+=("$f" "$RUNNER_TEMP/stable/$stable")
+              basename "$f" > "$RUNNER_TEMP/updater/${{ matrix.platform }}-$kind.name"
+              cp "$f.sig" "$RUNNER_TEMP/updater/${{ matrix.platform }}-$kind.sig"
+              if [ "$kind" = appimage ]; then
+                basename "$f" > "$RUNNER_TEMP/updater/${{ matrix.platform }}.name"
+                cp "$f.sig" "$RUNNER_TEMP/updater/${{ matrix.platform }}.sig"
+              fi
+            done
+            gh release upload "$TAG" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            exit 0
+          fi
           files=("$bundle"/${{ matrix.bundle }}/*.${{ matrix.ext }})
           if [ ${#files[@]} -ne 1 ]; then
             echo "expected one .${{ matrix.ext }}, found ${#files[@]}" >&2
@@ -221,7 +290,6 @@ jobs:
             echo "no version ${TAG#v} in $name" >&2
             exit 1
           fi
-          mkdir -p "$RUNNER_TEMP/stable"
           cp "${files[0]}" "$RUNNER_TEMP/stable/$stable"
           uploads+=("$RUNNER_TEMP/stable/$stable")
           # The signature is not uploaded: latest.json carries its text, which is all the app reads.
@@ -231,7 +299,6 @@ jobs:
           fi
           gh release upload "$TAG" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           # For latest.json: the file's name on the release and its signature.
-          mkdir -p "$RUNNER_TEMP/updater"
           basename "$update" > "$RUNNER_TEMP/updater/${{ matrix.platform }}.name"
           cp "$update.sig" "$RUNNER_TEMP/updater/${{ matrix.platform }}.sig"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -269,7 +336,11 @@ jobs:
           fi
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
           platforms='{}'
-          for p in darwin-aarch64 darwin-x86_64 windows-x86_64; do
+          for p in \
+            darwin-aarch64 darwin-x86_64 \
+            windows-x86_64 \
+            linux-x86_64 linux-x86_64-appimage linux-x86_64-deb linux-x86_64-rpm \
+            linux-aarch64 linux-aarch64-appimage linux-aarch64-deb linux-aarch64-rpm; do
             name=$(cat "updater/$p.name")
             if ! base64 -d < "updater/$p.sig" | grep '^trusted comment:' | tr '\t' '\n' | grep -qx "version:$version"; then
               echo "the $p signature does not name version $version" >&2

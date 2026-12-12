@@ -276,9 +276,9 @@ fn plain_arg(a: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.@:=/+,".contains(c))
 }
 
-/// True when the ssh client's path can go into the macOS launcher as it is: ASCII letters,
+/// True when the ssh client's path can go into a Unix launcher as it is: ASCII letters,
 /// digits and `/._-`, such as `/usr/bin/ssh` or `ssh`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn plain_unix_program(p: &str) -> bool {
     !p.is_empty()
         && p.chars()
@@ -324,11 +324,168 @@ fn cmd_line(program: &str, args: &[String]) -> String {
     format!("/k \"\"{program}\" {}\"", args.join(" "))
 }
 
+/// Linux terminal emulators tried when `$TERMINAL` is unset or not found, each with the
+/// flags that precede `<program> <args...>` directly as argv (never through a shell).
+#[cfg(any(target_os = "linux", test))]
+const LINUX_TERMINALS: &[(&str, &[&str])] = &[
+    ("x-terminal-emulator", &["-e"]),
+    ("xdg-terminal-exec", &["--"]),
+    ("gnome-terminal", &["--"]),
+    ("kgx", &["--"]),
+    ("konsole", &["-e"]),
+    ("xfce4-terminal", &["-x"]),
+    ("kitty", &["--"]),
+    ("alacritty", &["-e"]),
+    ("wezterm", &["start", "--"]),
+    ("ghostty", &["-e"]),
+    ("foot", &["--"]),
+    ("xterm", &["-e"]),
+];
+
+/// Flags that tell the Linux terminal emulator `name` (its file name) to run the remaining
+/// argv directly without a shell. Unknown terminals take `-e`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_terminal_flags(name: &str) -> &'static [&'static str] {
+    LINUX_TERMINALS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(&["-e"], |(_, flags)| *flags)
+}
+
+/// True when `path` is a regular file that can be executed (has any execute bit on Unix).
+#[cfg(any(target_os = "linux", test))]
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Picks the Linux terminal emulator and builds its argv for `program` and `args`: `$TERMINAL`
+/// when set to a single plain executable that exists, else the first emulator in
+/// [`LINUX_TERMINALS`] that `resolve` finds.
+#[cfg(any(target_os = "linux", test))]
+fn linux_terminal_command(
+    terminal_env: Option<&str>,
+    resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
+    program: &str,
+    args: &[String],
+) -> Option<(std::path::PathBuf, Vec<String>)> {
+    let custom = terminal_env
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .and_then(|t| {
+            let p = Path::new(t);
+            if p.components().count() > 1 {
+                is_executable_file(p).then(|| p.to_path_buf())
+            } else {
+                resolve(t)
+            }
+        });
+    let (term, flags) = if let Some(path) = custom {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let flags = linux_terminal_flags(name);
+        (path, flags)
+    } else {
+        LINUX_TERMINALS
+            .iter()
+            .find_map(|(name, flags)| resolve(name).map(|path| (path, *flags)))?
+    };
+    let mut argv: Vec<String> = flags.iter().map(|s| (*s).to_string()).collect();
+    argv.push(program.to_string());
+    argv.extend(args.iter().cloned());
+    Some((term, argv))
+}
+
+/// Moves the `<token>@<host>` login user out of `args` into an OpenSSH config snippet
+/// (`User <token>\n`) passed via `-F <config_path>`, so the reusable SSH token never appears
+/// in `/proc/<pid>/cmdline` on Linux. Leaves `args` untouched when no `<user>@<host>` arg is
+/// present.
+#[cfg(any(target_os = "linux", test))]
+fn linux_ssh_config_args(args: &[String], config_path: &str) -> (Option<String>, Vec<String>) {
+    let mut user: Option<String> = None;
+    let mut out = Vec::with_capacity(args.len() + 2);
+    for arg in args {
+        if user.is_none()
+            && !arg.starts_with('-')
+            && let Some((u, host)) = arg.split_once('@')
+            && plain_field(u)
+            && plain_field(host)
+        {
+            user = Some(u.to_string());
+            out.push(host.to_string());
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    match user {
+        Some(u) => {
+            let mut with_cfg = Vec::with_capacity(out.len() + 2);
+            with_cfg.push("-F".to_string());
+            with_cfg.push(config_path.to_string());
+            with_cfg.extend(out);
+            // OpenSSH uses the first value of each option, so `User` wins while
+            // `Include` keeps user (`~/.ssh/config`) and system (`/etc/ssh/ssh_config`)
+            // settings such as ProxyJump. Missing included files are ignored by ssh.
+            (
+                Some(format!(
+                    "User {u}\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n"
+                )),
+                with_cfg,
+            )
+        }
+        None => (None, out),
+    }
+}
+
+/// Wraps `program` and `ssh_args` in `/bin/sh -c` with positional parameters (no shell
+/// interpolation) so `cfg_path` is removed only after the terminal has actually started `ssh`:
+/// immediately on exit/signal via `trap`, or 5 s after launch while `ssh` stays connected, even
+/// if InstaADE exits before the terminal does.
+#[cfg(any(target_os = "linux", test))]
+fn linux_ssh_cleanup_argv(
+    cfg_path: &str,
+    program: &str,
+    ssh_args: &[String],
+) -> (&'static str, Vec<String>) {
+    let mut argv = Vec::with_capacity(ssh_args.len() + 4);
+    argv.push("-c".to_string());
+    argv.push(
+        "cfg=$1; shift; trap 'rm -f -- \"$cfg\"' EXIT INT TERM HUP; (sleep 5; rm -f -- \"$cfg\") >/dev/null 2>&1 & \"$@\""
+            .to_string(),
+    );
+    argv.push("_".to_string());
+    argv.push(cfg_path.to_string());
+    argv.push(program.to_string());
+    argv.extend(ssh_args.iter().cloned());
+    ("/bin/sh", argv)
+}
+
+/// Directory for a short-lived `0600` SSH config file on Linux: `$XDG_RUNTIME_DIR` (owner-only
+/// `0700` tmpfs on systemd systems) when available, else `std::env::temp_dir()`.
+#[cfg(target_os = "linux")]
+fn linux_private_temp_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 /// Open the login, `program` with `args`, in a terminal: Terminal on macOS; Windows Terminal,
-/// else a console window, on Windows. `program` is the ssh client to run, such as the one
-/// `Ade::locate` found. The login is checked first (`check_login`), so nothing the API sent
-/// can run as a command on this computer. The token goes on the command line, never into a
-/// file on Windows; on macOS into a launcher only you can read, removed 10 s later.
+/// else a console window, on Windows; `$TERMINAL` or a standard terminal emulator on Linux.
+/// `program` is the ssh client to run, such as the one `Ade::locate` found. The login is
+/// checked first (`check_login`), so nothing the API sent can run as a command on this
+/// computer. On Windows the token goes on the command line, never into a file; on macOS into
+/// a `0700` launcher removed 10 s later; on Linux into a `0600` OpenSSH `-F` config file
+/// removed by the terminal's `/bin/sh` wrapper once `ssh` starts or exits, so neither the
+/// terminal nor `ssh` exposes the token in `/proc`.
 pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<(), String> {
     let program = program.to_str().ok_or(NOT_PLAIN)?;
     #[cfg(target_os = "macos")]
@@ -384,10 +541,70 @@ pub fn open_in_terminal(program: &Path, args: &[String]) -> std::result::Result<
             .map(drop)
             .map_err(|e| e.to_string())
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Stdio;
+        check_login(program, args, plain_unix_program)?;
+        let cfg_path =
+            linux_private_temp_dir().join(format!("instabox-ssh-{}.conf", uuid::Uuid::new_v4()));
+        let cfg_str = cfg_path
+            .to_str()
+            .ok_or_else(|| "Temporary SSH config path is not valid UTF-8".to_string())?;
+        let (cfg_content, ssh_args) = linux_ssh_config_args(args, cfg_str);
+        let (launch_program, launch_args) = if cfg_content.is_some() {
+            linux_ssh_cleanup_argv(cfg_str, program, &ssh_args)
+        } else {
+            (program, ssh_args)
+        };
+        let terminal_env = std::env::var("TERMINAL").ok();
+        let (term, argv) = linux_terminal_command(
+            terminal_env.as_deref(),
+            |name| which::which(name).ok(),
+            launch_program,
+            &launch_args,
+        )
+        .ok_or_else(|| {
+            "No terminal emulator found. Install one (or set TERMINAL) and try again.".to_string()
+        })?;
+        let wrote_cfg = if let Some(content) = cfg_content {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&cfg_path)
+                .map_err(|e| e.to_string())?;
+            if let Err(e) = f.write_all(content.as_bytes()) {
+                drop(f);
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err(e.to_string());
+            }
+            drop(f);
+            true
+        } else {
+            false
+        };
+        let spawned = std::process::Command::new(term)
+            .args(argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                if wrote_cfg {
+                    let _ = std::fs::remove_file(&cfg_path);
+                }
+                Err(e.to_string())
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = (program, args);
-        Err("Open in Terminal is only on macOS and Windows for now".to_string())
+        Err("Open in Terminal is only on macOS, Windows and Linux".to_string())
     }
 }
 
@@ -527,6 +744,221 @@ mod tests {
             "#!/bin/sh\nexec /usr/bin/ssh -t -o StrictHostKeyChecking=accept-new -p 2222 \
              ibssh_a-B9@ssh.example.test herdr\n"
         );
+    }
+
+    #[test]
+    fn linux_terminal_picks_custom_terminal_or_falls_back_in_order() {
+        use std::path::PathBuf;
+        let args: Vec<String> = ["-p", "2222", "ibssh_x@ssh.example.test"]
+            .map(String::from)
+            .to_vec();
+        let has = |names: &'static [&'static str]| {
+            move |name: &str| {
+                names
+                    .contains(&name)
+                    .then(|| PathBuf::from(format!("/usr/bin/{name}")))
+            }
+        };
+        // $TERMINAL wins over defaults and gets its emulator-specific exec flag.
+        assert_eq!(
+            linux_terminal_command(
+                Some("xfce4-terminal"),
+                has(&["x-terminal-emulator", "xfce4-terminal"]),
+                "/usr/bin/ssh",
+                &args
+            ),
+            Some((
+                PathBuf::from("/usr/bin/xfce4-terminal"),
+                vec![
+                    "-x".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        // wezterm takes `start --`.
+        assert_eq!(
+            linux_terminal_command(Some("wezterm"), has(&["wezterm"]), "/usr/bin/ssh", &args),
+            Some((
+                PathBuf::from("/usr/bin/wezterm"),
+                vec![
+                    "start".into(),
+                    "--".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        // Unknown $TERMINAL name falls back to `-e`; a value with spaces is ignored.
+        assert_eq!(
+            linux_terminal_command(
+                Some("urxvt"),
+                has(&["urxvt", "xterm"]),
+                "/usr/bin/ssh",
+                &args
+            ),
+            Some((
+                PathBuf::from("/usr/bin/urxvt"),
+                vec![
+                    "-e".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        assert_eq!(
+            linux_terminal_command(
+                Some("xterm -e evil"),
+                has(&["gnome-terminal"]),
+                "/usr/bin/ssh",
+                &args
+            ),
+            Some((
+                PathBuf::from("/usr/bin/gnome-terminal"),
+                vec![
+                    "--".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        // Explicit path in $TERMINAL works only when it is executable; a non-executable regular
+        // file falls back to detected terminals.
+        let dir = tempfile::tempdir().unwrap();
+        let kitty = dir.path().join("kitty");
+        std::fs::write(&kitty, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&kitty, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                linux_terminal_command(kitty.to_str(), has(&["xterm"]), "/usr/bin/ssh", &args),
+                Some((
+                    PathBuf::from("/usr/bin/xterm"),
+                    vec![
+                        "-e".into(),
+                        "/usr/bin/ssh".into(),
+                        "-p".into(),
+                        "2222".into(),
+                        "ibssh_x@ssh.example.test".into()
+                    ]
+                ))
+            );
+            std::fs::set_permissions(&kitty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            linux_terminal_command(kitty.to_str(), has(&[]), "/usr/bin/ssh", &args),
+            Some((
+                kitty,
+                vec![
+                    "--".into(),
+                    "/usr/bin/ssh".into(),
+                    "-p".into(),
+                    "2222".into(),
+                    "ibssh_x@ssh.example.test".into()
+                ]
+            ))
+        );
+        assert_eq!(
+            linux_terminal_command(None, has(&[]), "/usr/bin/ssh", &args),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_ssh_cleanup_argv_passes_paths_positionally_and_cleans_up_on_exit() {
+        let ssh_args: Vec<String> = ["-F", "/tmp/cfg", "-p", "2222", "ssh.example.test"]
+            .map(String::from)
+            .to_vec();
+        let (prog, argv) = linux_ssh_cleanup_argv("/tmp/cfg", "/usr/bin/ssh", &ssh_args);
+        assert_eq!(prog, "/bin/sh");
+        assert_eq!(argv[0], "-c");
+        assert_eq!(argv[2], "_");
+        assert_eq!(argv[3], "/tmp/cfg");
+        assert_eq!(argv[4], "/usr/bin/ssh");
+        assert_eq!(&argv[5..], ssh_args.as_slice());
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = dir.path().join("instabox-ssh-test.conf");
+            std::fs::write(&cfg, "User ibssh_secret\n").unwrap();
+            let (sh, sh_args) = linux_ssh_cleanup_argv(
+                cfg.to_str().unwrap(),
+                "/bin/sh",
+                &[
+                    "-c".into(),
+                    "test -f \"$1\"".into(),
+                    "_".into(),
+                    cfg.to_str().unwrap().into(),
+                ],
+            );
+            let status = std::process::Command::new(sh)
+                .args(&sh_args)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "cfg file must still exist when ssh starts"
+            );
+            assert!(
+                !cfg.exists(),
+                "cfg file must be removed immediately when ssh exits"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_ssh_config_args_keeps_the_token_out_of_process_argv() {
+        let t = tok("ibssh_secret_30d", Duration::days(30));
+        let args = terminal_args(&t, "herdr").unwrap();
+        let (cfg, safe_args) = linux_ssh_config_args(&args, "/run/user/1000/instabox.conf");
+        assert_eq!(
+            cfg.as_deref(),
+            Some("User ibssh_secret_30d\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n")
+        );
+        assert_eq!(
+            safe_args,
+            [
+                "-F",
+                "/run/user/1000/instabox.conf",
+                "-t",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-p",
+                "2222",
+                "ssh.example.test",
+                "herdr",
+            ]
+        );
+        assert!(
+            safe_args.iter().all(|a| !a.contains("ibssh_secret_30d")),
+            "token must never appear in ssh argv"
+        );
+        // Plain login_args without a remote command works the same way.
+        let login = login_args(&t).unwrap();
+        let (cfg, safe_login) = linux_ssh_config_args(&login, "/tmp/cfg");
+        assert_eq!(
+            cfg.as_deref(),
+            Some("User ibssh_secret_30d\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n")
+        );
+        assert_eq!(
+            safe_login,
+            ["-F", "/tmp/cfg", "-p", "2222", "ssh.example.test"]
+        );
+        // Without a user@host argument, nothing is written and args stay intact.
+        let no_user: Vec<String> = ["-p", "2222", "ssh.example.test"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(linux_ssh_config_args(&no_user, "/tmp/cfg"), (None, no_user));
     }
 
     #[test]

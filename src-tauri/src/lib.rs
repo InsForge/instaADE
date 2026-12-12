@@ -364,6 +364,19 @@ mod tests {
         let app = identifier(include_str!("../tauri.conf.json"));
         let preview = identifier(include_str!("../tauri.preview.conf.json"));
         assert_ne!(app, preview, "a preview installs next to InstaADE");
+        let preview_conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.preview.conf.json")).unwrap();
+        assert_ne!(
+            preview_conf["mainBinaryName"].as_str(),
+            Some("instabox-bridge"),
+            "preview binary name must not collide with release /usr/bin/instabox-bridge"
+        );
+        assert!(
+            preview_conf["mainBinaryName"]
+                .as_str()
+                .is_some_and(|n| !n.is_empty()),
+            "preview sets its own binary name"
+        );
         // Before startup sets it, the service is InstaADE's identifier.
         assert_eq!(service_or_default(None), app);
         assert_eq!(DEFAULT_KEYCHAIN_SERVICE, app);

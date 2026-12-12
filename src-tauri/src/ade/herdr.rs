@@ -17,9 +17,12 @@ pub const ID: &str = "herdr";
 pub const NAME: &str = "Herdr";
 pub const SHORT_NAME: &str = "Herdr";
 /// Where InstaADE opens a terminal (`ssh::open_in_terminal`).
-pub const PLATFORMS: &[Platform] = &[Platform::MacOs, Platform::Windows];
+pub const PLATFORMS: &[Platform] = &[Platform::MacOs, Platform::Windows, Platform::Linux];
 /// Where to get the OpenSSH client, the one part Herdr needs on this computer. macOS always has
-/// it, so only Windows ever shows this.
+/// it; Linux distributions ship it via their package manager, and Windows via Optional Features.
+#[cfg(target_os = "linux")]
+pub const DOWNLOAD_URL: &str = "https://www.openssh.com/";
+#[cfg(not(target_os = "linux"))]
 pub const DOWNLOAD_URL: &str =
     "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse";
 /// Herdr takes no links, so the app opens none for it.
@@ -38,13 +41,16 @@ pub const MISSING: &str = "Herdr opens in a terminal over SSH, and this computer
 /// A stuck `ssh -V` counts as not found after this long, so it cannot hang startup.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The OpenSSH client the terminal runs: `/usr/bin/ssh` on macOS; on Windows the first
-/// `ssh.exe` on PATH, else the one Windows installs in `System32\OpenSSH`. The app opens the
-/// terminal with this exact path (`Core::open_terminal`), so the client found here is the one
-/// that runs and gets the token.
+/// The OpenSSH client the terminal runs: `/usr/bin/ssh` on macOS; `/usr/bin/ssh`, else the
+/// first `ssh` on PATH, on Linux; on Windows the first `ssh.exe` on PATH, else the one Windows
+/// installs in `System32\OpenSSH`. The app opens the terminal with this exact path
+/// (`Core::open_terminal`), so the client found here is the one that runs and gets the token.
 pub fn locate() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         Some(PathBuf::from("/usr/bin/ssh")).filter(|p| p.is_file())
+    } else if cfg!(target_os = "linux") {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        ssh_unix_in(Path::new("/usr/bin/ssh"), std::env::split_paths(&path))
     } else if cfg!(windows) {
         let path = std::env::var_os("PATH").unwrap_or_default();
         ssh_exe_in(
@@ -54,6 +60,18 @@ pub fn locate() -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// `system` (`/usr/bin/ssh`) when it exists, else the first `ssh` in an absolute directory in
+/// `dirs` (for Linux systems such as NixOS that keep `ssh` elsewhere on PATH).
+pub fn ssh_unix_in(system: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    if system.is_file() {
+        return Some(system.to_path_buf());
+    }
+    dirs.into_iter()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("ssh"))
+        .find(|p| p.is_file())
 }
 
 /// The first `ssh.exe` in `dirs` (the PATH), else in `<system_root>\System32\OpenSSH`.
@@ -233,6 +251,31 @@ mod tests {
         let on_path = put(&git);
         assert_eq!(ssh_exe_in([empty.clone(), git], Some(root)), Some(on_path));
         assert_eq!(ssh_exe_in([empty], None), None);
+    }
+
+    #[test]
+    fn linux_finds_system_ssh_first_then_path() {
+        let d = tempfile::tempdir().unwrap();
+        let system = d.path().join("usr-bin").join("ssh");
+        let nix = d.path().join("nix-bin");
+        let on_path = nix.join("ssh");
+        std::fs::create_dir_all(&nix).unwrap();
+        std::fs::write(&on_path, b"").unwrap();
+        // Empty and relative PATH entries are skipped so cwd is never searched.
+        assert_eq!(
+            ssh_unix_in(&system, [PathBuf::new(), PathBuf::from("."), nix.clone()]),
+            Some(on_path)
+        );
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&system, b"").unwrap();
+        assert_eq!(ssh_unix_in(&system, [nix]), Some(system));
+        assert_eq!(
+            ssh_unix_in(
+                &d.path().join("missing"),
+                [PathBuf::new(), PathBuf::from(".")]
+            ),
+            None
+        );
     }
 
     #[test]

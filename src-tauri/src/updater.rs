@@ -718,7 +718,15 @@ mod tests {
             "platforms": {
                 "darwin-aarch64": { "url": format!("{base}/InstaADE_0.1.8_aarch64.app.tar.gz"), "signature": "c2ln" },
                 "darwin-x86_64": { "url": format!("{base}/InstaADE_0.1.8_x64.app.tar.gz"), "signature": "c2ln" },
-                "windows-x86_64": { "url": format!("{base}/InstaADE_0.1.8_x64-setup.exe"), "signature": "c2ln" }
+                "windows-x86_64": { "url": format!("{base}/InstaADE_0.1.8_x64-setup.exe"), "signature": "c2ln" },
+                "linux-x86_64": { "url": format!("{base}/InstaADE_0.1.8_amd64.AppImage"), "signature": "c2ln" },
+                "linux-x86_64-appimage": { "url": format!("{base}/InstaADE_0.1.8_amd64.AppImage"), "signature": "c2ln" },
+                "linux-x86_64-deb": { "url": format!("{base}/InstaADE_0.1.8_amd64.deb"), "signature": "c2ln" },
+                "linux-x86_64-rpm": { "url": format!("{base}/InstaADE-0.1.8-1.x86_64.rpm"), "signature": "c2ln" },
+                "linux-aarch64": { "url": format!("{base}/InstaADE_0.1.8_aarch64.AppImage"), "signature": "c2ln" },
+                "linux-aarch64-appimage": { "url": format!("{base}/InstaADE_0.1.8_aarch64.AppImage"), "signature": "c2ln" },
+                "linux-aarch64-deb": { "url": format!("{base}/InstaADE_0.1.8_arm64.deb"), "signature": "c2ln" },
+                "linux-aarch64-rpm": { "url": format!("{base}/InstaADE-0.1.8-1.aarch64.rpm"), "signature": "c2ln" }
             }
         });
         let release: tauri_plugin_updater::RemoteRelease =
@@ -729,6 +737,14 @@ mod tests {
             ("darwin-aarch64", "InstaADE_0.1.8_aarch64.app.tar.gz"),
             ("darwin-x86_64", "InstaADE_0.1.8_x64.app.tar.gz"),
             ("windows-x86_64", "InstaADE_0.1.8_x64-setup.exe"),
+            ("linux-x86_64", "InstaADE_0.1.8_amd64.AppImage"),
+            ("linux-x86_64-appimage", "InstaADE_0.1.8_amd64.AppImage"),
+            ("linux-x86_64-deb", "InstaADE_0.1.8_amd64.deb"),
+            ("linux-x86_64-rpm", "InstaADE-0.1.8-1.x86_64.rpm"),
+            ("linux-aarch64", "InstaADE_0.1.8_aarch64.AppImage"),
+            ("linux-aarch64-appimage", "InstaADE_0.1.8_aarch64.AppImage"),
+            ("linux-aarch64-deb", "InstaADE_0.1.8_arm64.deb"),
+            ("linux-aarch64-rpm", "InstaADE-0.1.8-1.aarch64.rpm"),
         ] {
             assert_eq!(
                 release.download_url(target).unwrap().as_str(),

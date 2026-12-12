@@ -10,7 +10,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
     <a href="https://github.com/InsForge/instaADE/releases/latest"><img src="https://img.shields.io/github/v/release/InsForge/instaADE" alt="Latest release"></a>
-    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg" alt="Platform: macOS | Windows">
+    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" alt="Platform: macOS | Windows | Linux">
   </p>
 </div>
 
@@ -23,19 +23,28 @@
 
 ## Getting Started
 
-You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and your ADE's desktop app if it has one (see [Supported ADEs](#supported-ades)).
+You need macOS, Windows (x64), or Linux (x64 or arm64), an [instabox](https://instabox.sh) account, and your ADE's desktop app if it has one (see [Supported ADEs](#supported-ades)).
 
 1. Download InstaADE:
 
    [![macOS (Apple Silicon)](https://img.shields.io/badge/macOS%20%28Apple%20Silicon%29-000000?style=flat&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xNi4zNyAxMi42Yy0uMDItMi4yMSAxLjgtMy4yNyAxLjg4LTMuMzItMS4wMy0xLjUtMi42Mi0xLjcxLTMuMTktMS43My0xLjM2LS4xNC0yLjY1LjgtMy4zNC44LS42OSAwLTEuNzUtLjc4LTIuODgtLjc2LTEuNDguMDItMi44NS44Ni0zLjYxIDIuMTktMS41NCAyLjY3LS4zOSA2LjYyIDEuMTEgOC43OS43MyAxLjA2IDEuNiAyLjI1IDIuNzUgMi4yMSAxLjEtLjA0IDEuNTItLjcxIDIuODUtLjcxIDEuMzMgMCAxLjcxLjcxIDIuODguNjkgMS4xOS0uMDIgMS45NC0xLjA4IDIuNjctMi4xNS44NC0xLjIzIDEuMTktMi40MiAxLjIxLTIuNDgtLjAzLS4wMS0yLjMyLS44OS0yLjMzLTMuNTNaTTE0LjE4IDYuMWMuNjEtLjc0IDEuMDItMS43Ny45MS0yLjgtLjg4LjA0LTEuOTQuNTktMi41NyAxLjMzLS41Ni42NS0xLjA2IDEuNy0uOTMgMi43MS45OC4wOCAxLjk4LS41IDIuNTktMS4yNFoiLz48L3N2Zz4%3D)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_aarch64.dmg)
    [![macOS (Intel)](https://img.shields.io/badge/macOS%20%28Intel%29-000000?style=flat&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xNi4zNyAxMi42Yy0uMDItMi4yMSAxLjgtMy4yNyAxLjg4LTMuMzItMS4wMy0xLjUtMi42Mi0xLjcxLTMuMTktMS43My0xLjM2LS4xNC0yLjY1LjgtMy4zNC44LS42OSAwLTEuNzUtLjc4LTIuODgtLjc2LTEuNDguMDItMi44NS44Ni0zLjYxIDIuMTktMS41NCAyLjY3LS4zOSA2LjYyIDEuMTEgOC43OS43MyAxLjA2IDEuNiAyLjI1IDIuNzUgMi4yMSAxLjEtLjA0IDEuNTItLjcxIDIuODUtLjcxIDEuMzMgMCAxLjcxLjcxIDIuODguNjkgMS4xOS0uMDIgMS45NC0xLjA4IDIuNjctMi4xNS44NC0xLjIzIDEuMTktMi40MiAxLjIxLTIuNDgtLjAzLS4wMS0yLjMyLS44OS0yLjMzLTMuNTNaTTE0LjE4IDYuMWMuNjEtLjc0IDEuMDItMS43Ny45MS0yLjgtLjg4LjA0LTEuOTQuNTktMi41NyAxLjMzLS41Ni42NS0xLjA2IDEuNy0uOTMgMi43MS45OC4wOCAxLjk4LS41IDIuNTktMS4yNFoiLz48L3N2Zz4%3D)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_x64.dmg)
    [![Windows](https://img.shields.io/badge/Windows-0078D4?style=flat&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPGcgZmlsbD0id2hpdGUiPjxyZWN0IHg9IjMiIHk9IjMiIHdpZHRoPSI4LjUiIGhlaWdodD0iOC41Ii8%2BPHJlY3QgeD0iMTIuNSIgeT0iMyIgd2lkdGg9IjguNSIgaGVpZ2h0PSI4LjUiLz48cmVjdCB4PSIzIiB5PSIxMi41IiB3aWR0aD0iOC41IiBoZWlnaHQ9IjguNSIvPjxyZWN0IHg9IjEyLjUiIHk9IjEyLjUiIHdpZHRoPSI4LjUiIGhlaWdodD0iOC41Ii8%2BPC9nPjwvc3ZnPg%3D%3D)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_x64-setup.exe)
+   [![Linux (.AppImage)](https://img.shields.io/badge/Linux%20%28AppImage%29-FCC624?style=flat&logo=linux&logoColor=black)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_amd64.AppImage)
+   [![Linux (.deb)](https://img.shields.io/badge/Linux%20%28.deb%29-A81D33?style=flat&logo=debian&logoColor=white)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_amd64.deb)
+   [![Linux (.rpm)](https://img.shields.io/badge/Linux%20%28.rpm%29-EE0000?style=flat&logo=redhat&logoColor=white)](https://github.com/InsForge/instaADE/releases/latest/download/InstaADE_x86_64.rpm)
+
+   ARM64 Linux builds (`InstaADE_aarch64.AppImage`, `InstaADE_arm64.deb`, `InstaADE_aarch64.rpm`) are on the [latest release](https://github.com/InsForge/instaADE/releases/latest).
 
 2. Install it:
    - macOS: drag InstaADE to Applications and open it.
    - Windows: run the installer. It is not signed yet, so SmartScreen asks once: click **More info**, then **Run anyway**.
+   - Linux:
+     - Debian / Ubuntu: `sudo apt install ./InstaADE_amd64.deb` (x86_64) or `sudo apt install ./InstaADE_arm64.deb` (arm64)
+     - Fedora / RHEL: `sudo dnf install ./InstaADE_x86_64.rpm` (x86_64) or `sudo dnf install ./InstaADE_aarch64.rpm` (arm64)
+     - Any distro (AppImage): `chmod +x InstaADE_amd64.AppImage && ./InstaADE_amd64.AppImage` (x86_64), or `InstaADE_aarch64.AppImage` (arm64)
    - Had Instabox, its old name? InstaADE replaces it and keeps your sign-in and data.
-3. Click the InstaADE icon in the menu bar or the system tray (on Windows, maybe under the **^** arrow). Can't find it? See [Troubleshooting](#troubleshooting).
+3. Click the InstaADE icon in the menu bar or the system tray (on Windows, maybe under the **^** arrow; on Linux, click the tray icon and choose **Open InstaADE**). Can't find it? See [Troubleshooting](#troubleshooting).
 4. Sign in with GitHub or Google.
 5. Pick where you code: your ADE, or **No ADE** for sandboxes only. Change it anytime in the menu at the top.
 6. Click **New sandbox**, pick a size, then click **Create sandbox**.
@@ -57,7 +66,7 @@ You need macOS or Windows (x64), an [instabox](https://instabox.sh) account, and
 
 Every **Open in** wakes the sandbox first.
 
-- **[T3 Code](docs/ades.md#t3-code)** · macOS, Windows
+- **[T3 Code](docs/ades.md#t3-code)** · macOS, Windows, Linux
   - **Install T3 Code** installs T3 on the sandbox and pairs it with the app.
   - **Open in T3 Code** pairs again, so T3 Code finds the sandbox even if it lost it.
 - **[cmux](docs/ades.md#cmux-macos)** · macOS
@@ -72,11 +81,11 @@ Every **Open in** wakes the sandbox first.
 - **[Paseo](docs/ades.md#paseo)** · macOS, Windows
   - Installs the Paseo daemon on the sandbox, adds it as an SSH host and starts Paseo. On macOS it copies the address; on Windows, click **Copy** on the sandbox's next step in InstaADE.
   - First time: finish or skip Paseo's setup, then open **Settings** → **Hosts** (**Switch host** in older Paseo) → **Add host** → **Remote SSH** and paste the address.
-- **[Herdr](docs/ades.md#herdr)** · runs in your terminal, or in Herdr Desktop (macOS)
+- **[Herdr](docs/ades.md#herdr)** · macOS, Windows, Linux · runs in your terminal, or in Herdr Desktop (macOS)
   - Installs Herdr on the sandbox and opens it in your terminal over SSH.
   - Closing the terminal leaves Herdr and its agents running. The next **Open in Herdr** attaches again.
   - With [Herdr Desktop](docs/ades.md#herdr-desktop) on your Mac, **Open in Herdr** adds the sandbox as a machine there and opens its space. **Terminal** in the sandbox's details still opens Herdr in your terminal. The two keep separate sessions, each with its own agents.
-- **[Amp](docs/ades.md#amp)** · no app, runs in your terminal
+- **[Amp](docs/ades.md#amp)** · macOS, Windows, Linux · no app, runs in your terminal
   - Installs Amp on the sandbox and opens it in your terminal over SSH.
   - First time: press `y` when Amp asks to log in, open the link it shows on your computer, sign in and check the code.
   - Closing the terminal ends Amp on the sandbox. Its threads stay at ampcode.com.
@@ -94,6 +103,7 @@ Is your favorite ADE missing? Add it, or ask for it in an issue. See [CONTRIBUTI
 ## Troubleshooting
 
 - **No InstaADE icon in the macOS menu bar.** When the menu bar is crowded, the icon can hide behind the notch. Hold Command and drag the icon to the right to bring it back. You can also open InstaADE again from Applications, which shows the popover.
+- **No InstaADE icon in the Linux system tray.** On GNOME, install the [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/) extension, or launch InstaADE again from your application menu to show the popover. On Linux, clipboard copy uses `wl-clipboard` (Wayland) or `xclip`/`xsel` (X11), and sign-in persistence uses your desktop keyring (`gnome-keyring` or `kwallet`).
 - **The popover is in the way.** After **Open**, it stays open so you can read the sandbox's next step. Click the InstaADE icon to hide it, or drag it by its top bar.
 
 ## Roadmap
@@ -106,11 +116,12 @@ For the code layout, adding an ADE, the checks to run before a pull request, pre
 
 ### Prerequisites
 
-- macOS or Windows
+- macOS, Windows, or Linux
 - [Bun](https://bun.sh)
 - Rust via [rustup](https://rustup.rs)
 - macOS: Xcode Command Line Tools (`xcode-select --install`)
 - Windows: Microsoft C++ Build Tools
+- Linux (Debian/Ubuntu): `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev patchelf rpm`
 
 ### Setup
 
@@ -154,6 +165,9 @@ bun tauri build --bundles dmg
 
 # Windows: src-tauri/target/release/bundle/nsis/
 bun tauri build --bundles nsis
+
+# Linux: src-tauri/target/release/bundle/{appimage,deb,rpm}/
+bun tauri build --bundles appimage,deb,rpm --no-sign
 ```
 
 A local build is not notarized, so macOS blocks it on other Macs.

@@ -28,7 +28,7 @@ chrono = { version = "0.4", features = ["serde"] }
 url = "2"
 dirs = "6"
 which = "7"
-keyring = { version = "3", features = ["apple-native", "windows-native"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 toml_edit = "0.22"
 semver = "1"
 # Reads cmux's version from its app bundle. Tauri already depends on it.

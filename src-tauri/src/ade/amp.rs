@@ -13,7 +13,7 @@ pub const ID: &str = "amp";
 pub const NAME: &str = "Amp";
 pub const SHORT_NAME: &str = "Amp";
 /// Where InstaADE opens a terminal (`ssh::open_in_terminal`).
-pub const PLATFORMS: &[Platform] = &[Platform::MacOs, Platform::Windows];
+pub const PLATFORMS: &[Platform] = &[Platform::MacOs, Platform::Windows, Platform::Linux];
 /// Amp takes no links from InstaADE, so the app opens none for it.
 pub const URL_SCHEME: &str = "";
 

@@ -7571,6 +7571,16 @@ mod tests {
                 ]
             );
         }
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                s.ades,
+                vec![
+                    AdeView::new(Ade::T3, None),
+                    AdeView::new(Ade::Herdr, None),
+                    AdeView::new(Ade::Amp, None)
+                ]
+            );
+        }
         assert_eq!((s.t3.as_deref(), s.desktop(Ade::T3)), (None, None));
 
         let mut s = AppState::default();

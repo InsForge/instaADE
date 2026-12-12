@@ -24,8 +24,101 @@ pub trait Clipboard: Send + Sync {
 }
 
 /// `pbpaste` and `pbcopy` on macOS, Windows PowerShell's `Get-Clipboard` and Windows Forms'
-/// clipboard on Windows. Other platforms have no clipboard here yet.
+/// clipboard on Windows, and `wl-paste`/`wl-copy`, `xclip` or `xsel` on Linux.
 pub struct SystemClipboard;
+
+/// A Linux clipboard tool pair: `wl-clipboard` on Wayland, or `xclip`/`xsel` on X11.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinuxClipboard {
+    Wayland {
+        copy: std::path::PathBuf,
+        paste: std::path::PathBuf,
+    },
+    Xclip(std::path::PathBuf),
+    Xsel(std::path::PathBuf),
+}
+
+/// Picks the Linux clipboard tool from the active display server (`wayland`, `x11`) and what
+/// `resolve` finds on PATH. Wayland tries `wl-copy`/`wl-paste` first and falls back to X11
+/// tools when XWayland (`x11`) is also up.
+#[cfg(any(target_os = "linux", test))]
+fn linux_clipboard_tool(
+    wayland: bool,
+    x11: bool,
+    resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
+) -> Option<LinuxClipboard> {
+    if wayland && let (Some(copy), Some(paste)) = (resolve("wl-copy"), resolve("wl-paste")) {
+        return Some(LinuxClipboard::Wayland { copy, paste });
+    }
+    if x11 {
+        if let Some(xclip) = resolve("xclip") {
+            return Some(LinuxClipboard::Xclip(xclip));
+        }
+        if let Some(xsel) = resolve("xsel") {
+            return Some(LinuxClipboard::Xsel(xsel));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn active_linux_clipboard() -> Option<LinuxClipboard> {
+    let non_empty = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    linux_clipboard_tool(non_empty("WAYLAND_DISPLAY"), non_empty("DISPLAY"), |name| {
+        which::which(name).ok()
+    })
+}
+
+/// Runs a Linux clipboard writer whose background child may fork to serve paste requests
+/// (`wl-copy`, `xclip`, `xsel`). Discards stdout and stderr so an inherited pipe never stalls
+/// the wait after the parent exits.
+#[cfg(target_os = "linux")]
+fn run_linux_clipboard_write(
+    mut cmd: std::process::Command,
+    input: Option<&[u8]>,
+    tool: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Instant;
+    let mut child = cmd
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not copy to the clipboard: {e}"))?;
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "Could not copy to the clipboard ({tool} exited with {:?})",
+                    status.code()
+                ));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Copying to the clipboard took too long".to_string());
+            }
+        }
+    }
+}
 
 /// Windows PowerShell, by its path, so no other `powershell.exe` on PATH runs.
 #[cfg(windows)]
@@ -69,6 +162,31 @@ impl Clipboard for SystemClipboard {
                 _ => None,
             };
         }
+        #[cfg(target_os = "linux")]
+        {
+            let mut cmd = match active_linux_clipboard()? {
+                LinuxClipboard::Wayland { paste, .. } => {
+                    let mut c = command(paste);
+                    c.arg("--no-newline");
+                    c
+                }
+                LinuxClipboard::Xclip(xclip) => {
+                    let mut c = command(xclip);
+                    c.args(["-selection", "clipboard", "-o"]);
+                    c
+                }
+                LinuxClipboard::Xsel(xsel) => {
+                    let mut c = command(xsel);
+                    c.args(["--clipboard", "--output"]);
+                    c
+                }
+            };
+            cmd.env("LC_ALL", "C.UTF-8");
+            return match run_bounded(cmd, TIMEOUT) {
+                Ok((Some(0), out, _)) => String::from_utf8(out).ok(),
+                _ => None,
+            };
+        }
         #[allow(unreachable_code)]
         if !cfg!(target_os = "macos") {
             return None;
@@ -100,11 +218,42 @@ impl Clipboard for SystemClipboard {
             );
             return write_result("PowerShell", run_with_input(cmd, text.as_bytes(), TIMEOUT));
         }
+        #[cfg(target_os = "linux")]
+        {
+            let tool = active_linux_clipboard().ok_or_else(|| {
+                "No clipboard tool found. Install wl-clipboard (Wayland) or xclip/xsel (X11)."
+                    .to_string()
+            })?;
+            return match tool {
+                LinuxClipboard::Wayland { copy, .. } => {
+                    let mut cmd = command(copy);
+                    if text.is_empty() {
+                        cmd.arg("--clear");
+                        run_linux_clipboard_write(cmd, None, "wl-copy")
+                    } else {
+                        run_linux_clipboard_write(cmd, Some(text.as_bytes()), "wl-copy")
+                    }
+                }
+                LinuxClipboard::Xclip(xclip) => {
+                    let mut cmd = command(xclip);
+                    cmd.args(["-selection", "clipboard", "-i"]);
+                    run_linux_clipboard_write(cmd, Some(text.as_bytes()), "xclip")
+                }
+                LinuxClipboard::Xsel(xsel) => {
+                    let mut cmd = command(xsel);
+                    if text.is_empty() {
+                        cmd.args(["--clipboard", "--clear"]);
+                        run_linux_clipboard_write(cmd, None, "xsel")
+                    } else {
+                        cmd.args(["--clipboard", "--input"]);
+                        run_linux_clipboard_write(cmd, Some(text.as_bytes()), "xsel")
+                    }
+                }
+            };
+        }
         #[allow(unreachable_code)]
         if !cfg!(target_os = "macos") {
-            return Err(
-                "Copying to the clipboard is only on macOS and Windows for now".to_string(),
-            );
+            return Err("Copying to the clipboard is only on macOS, Windows and Linux".to_string());
         }
         write_result(
             "pbcopy",
@@ -550,8 +699,45 @@ mod tests {
     }
 
     #[test]
-    fn the_system_clipboard_is_macos_and_windows_only() {
-        if !cfg!(any(target_os = "macos", windows)) {
+    fn linux_clipboard_prefers_wayland_then_xclip_then_xsel() {
+        use std::path::PathBuf;
+        let has = |names: &'static [&'static str]| {
+            move |name: &str| {
+                names
+                    .contains(&name)
+                    .then(|| PathBuf::from(format!("/usr/bin/{name}")))
+            }
+        };
+        assert_eq!(
+            linux_clipboard_tool(true, true, has(&["wl-copy", "wl-paste", "xclip"])),
+            Some(LinuxClipboard::Wayland {
+                copy: PathBuf::from("/usr/bin/wl-copy"),
+                paste: PathBuf::from("/usr/bin/wl-paste"),
+            })
+        );
+        // Wayland with XWayland falls back to X11 tools when wl-clipboard is missing.
+        assert_eq!(
+            linux_clipboard_tool(true, true, has(&["xclip", "xsel"])),
+            Some(LinuxClipboard::Xclip(PathBuf::from("/usr/bin/xclip")))
+        );
+        // Pure Wayland without X11 never picks X11 tools.
+        assert_eq!(
+            linux_clipboard_tool(true, false, has(&["xclip", "xsel"])),
+            None
+        );
+        assert_eq!(
+            linux_clipboard_tool(false, true, has(&["xsel"])),
+            Some(LinuxClipboard::Xsel(PathBuf::from("/usr/bin/xsel")))
+        );
+        assert_eq!(
+            linux_clipboard_tool(false, false, has(&["wl-copy", "wl-paste", "xclip"])),
+            None
+        );
+    }
+
+    #[test]
+    fn the_system_clipboard_is_only_on_supported_platforms() {
+        if !cfg!(any(target_os = "macos", windows, target_os = "linux")) {
             assert_eq!(SystemClipboard.read(), None);
             assert!(SystemClipboard.write("x").is_err());
         }
