@@ -122,6 +122,13 @@
     linear-gradient(#17121c 0%, #0e0b12 65%, #000 100%);
 }
 
+/* Command Code's app icon: a white mark on black, lit softly from above. */
+.hero-atmosphere[data-theme='commandcode'] {
+  background:
+    radial-gradient(ellipse 70% 90% at 50% -30%, #ffffff1f 0%, transparent 70%),
+    linear-gradient(#171717 0%, #0b0b0b 60%, #000 100%);
+}
+
 .paradev-pixels {
   position: relative;
   width: 100%;
