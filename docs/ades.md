@@ -40,7 +40,7 @@ For Orca, Paseo, Rex, a first Paradev setup that Paradev's CLI does not do, and 
 InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each token lasts 30 days. InstaADE uses the stored one while it has more than a day left, else it makes a new one.
 
 - The **background token** is for an app that stays connected by itself and checks the connection every few seconds: cmux, Orca, Paseo, Herdr Desktop and Rex. When instabox applies background tokens to the sandbox, the connections of this token do not wake the sandbox and do not count as activity. So an idle app does not keep the sandbox awake. An agent at work still keeps it awake, through the ADE's activity probe and the sandbox's terminals and CPU. InstaADE asks for this token with `background: true`. An instabox that does not know background tokens makes an ordinary token. InstaADE then uses that token in its place, and writes this to its log once.
-- The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Amp, Paradev's host setup (its CLI and its SSH address) and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
+- The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Amp, Command Code, Paradev's host setup (its CLI and its SSH address) and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
 
 The SSH host that Orca, Paseo, Herdr Desktop and Rex use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
 
@@ -378,6 +378,40 @@ InstaADE never updates or restarts a Rex the sandbox already has: its server may
 Rex reads the host, which holds an SSH token, so InstaADE starts only the real Rex app: Rex in `/Applications` or `~/Applications`. Its bundle identifier must be `com.superlogical.rex`, and `codesign` must find it signed with Superlogical's Developer ID (team `AG92C3PT77`). InstaADE checks this when it looks for Rex, again before it wakes, creates or marks a sandbox for Rex, and again after the wake, right before it makes or loads the token. Rex's app is for macOS 15 and later on Apple silicon. So InstaADE lists Rex only on a Mac with Apple silicon and macOS 15 or later, also when InstaADE's Intel build runs there under Rosetta. It does not list Rex on an Intel Mac, on an older macOS or on Windows.
 
 Rex has no idle probe. Its agents run in terminals of the Rex server on the sandbox, so the sandbox sleeps by its terminals and CPU, as with Herdr. A Rex that stays connected, with idle sessions, does not keep the sandbox awake.
+
+## Command Code
+
+[Command Code](https://commandcode.ai) is a coding agent whose CLI runs in a terminal. Like Amp, it runs on the sandbox, and InstaADE opens it in your terminal over SSH. Nothing of Command Code runs on your computer, and no app gets an SSH token.
+
+**Install Command Code** wakes the sandbox and runs one command on it:
+
+- When an SSH command cannot find `command-code`, the command installs the npm package `command-code` at its latest release with `npm install -g --prefix ~/.local`, so nothing needs root and no shell profile changes. Command Code needs Node.js 22 or newer, which every sandbox template but `ci` has. The command checks it with the PATH an SSH command has, `/usr/local/bin:/usr/bin:/bin`, since the package runs with the first `node` on that PATH.
+- That PATH lacks `~/.local/bin`, so InstaADE writes `/usr/local/bin/command-code`, a short script that runs the copy in `~/.local` with npm's global prefix set to `~/.local`. Command Code updates itself into npm's global prefix, so its updates land on the same copy. A `command-code` the sandbox already has on that PATH, which InstaADE did not write, stays as it is.
+- npm's install stops after 5 minutes. When Node.js is missing or older than 22, the error says so. When npm fails or runs out of time, the error shows its last 3 lines and one line that says which.
+- Then it prints `command-code --version`. When the command fails or prints no version, the sandbox does not get `commandcode` in its mark.
+
+Then Command Code opens, as with **Open in Command Code**. **Reconnect** runs the same command again, which installs nothing while Command Code is there, and opens it.
+
+**Open in Command Code** opens your terminal as **Open in Amp** does, with the same checks and the same [ordinary token](#ssh-tokens). The SSH session runs `command-code`, the package's full name (its short name, `cmd`, is `cmdc` on Windows):
+
+```
+<OpenSSH client> -t -o StrictHostKeyChecking=accept-new -p 2222 <SSH token>@ssh.instabox.sh command-code
+```
+
+The first time, Command Code is not signed in on the sandbox. Its sign-in opens a browser and waits for it on a local port of the machine it runs on, which here is the sandbox, so your computer's browser cannot finish it. To sign in:
+
+1. In a browser on your computer, make an API key in [Command Code Studio](https://commandcode.ai/studio).
+2. Paste it where Command Code asks for an API key, and press Enter. Command Code keeps it on the sandbox in `~/.commandcode/auth.json`.
+3. Command Code asks whether to trust the folder, `/data/home`, before its prompt.
+
+- Command Code keeps its settings, sign-in and sessions in `~/.commandcode` under `/data/home`, which a pause or a stop keeps.
+- Closing the terminal ends `command-code` on the sandbox. `command-code --resume` there goes back to a session.
+- When the sandbox pauses, the SSH connection closes and this session is over. **Open in Command Code** wakes the sandbox and starts Command Code again.
+- On a slow connection, text such as `]11;rgb:…` can appear in the prompt, or in the API key field, when Command Code starts. It asks the terminal about its colors and keyboard and waits under a quarter of a second, so a later answer is read as typing. Delete it, then carry on: in the API key field, delete it before you paste the key.
+
+On your computer, InstaADE needs only the OpenSSH client, as for Herdr and Amp. Settings shows its version next to Command Code. Without it, nothing wakes or changes, and InstaADE asks you to install the OpenSSH client.
+
+Command Code has no idle probe, so the sandbox sleeps by its terminals and CPU.
 
 ## Several ADEs on one sandbox
 

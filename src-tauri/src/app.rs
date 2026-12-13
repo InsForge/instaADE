@@ -7555,7 +7555,8 @@ mod tests {
                     AdeView::new(Ade::Paseo, None),
                     AdeView::new(Ade::Herdr, None),
                     AdeView::new(Ade::Amp, None),
-                    AdeView::new(Ade::Rex, None)
+                    AdeView::new(Ade::Rex, None),
+                    AdeView::new(Ade::CommandCode, None)
                 ]
             );
         }
@@ -7567,7 +7568,8 @@ mod tests {
                     AdeView::new(Ade::Orca, None),
                     AdeView::new(Ade::Paseo, None),
                     AdeView::new(Ade::Herdr, None),
-                    AdeView::new(Ade::Amp, None)
+                    AdeView::new(Ade::Amp, None),
+                    AdeView::new(Ade::CommandCode, None)
                 ]
             );
         }
@@ -7577,7 +7579,8 @@ mod tests {
                 vec![
                     AdeView::new(Ade::T3, None),
                     AdeView::new(Ade::Herdr, None),
-                    AdeView::new(Ade::Amp, None)
+                    AdeView::new(Ade::Amp, None),
+                    AdeView::new(Ade::CommandCode, None)
                 ]
             );
         }
@@ -12964,6 +12967,119 @@ mod tests {
                 .any(|x| x.ends_with("/ssh-tokens") || x.starts_with("PATCH")),
             "{r:?}"
         );
+    }
+
+    // ---- Command Code: a terminal that runs it on the sandbox, like Amp ----
+
+    /// The terminal Open in Command Code opens: the same client as Herdr's, in an SSH session
+    /// that runs `command-code`, with the token.
+    const COMMAND_CODE_TERMINAL: &str = r"terminal: C:\Windows\System32\OpenSSH\ssh.exe -t -o StrictHostKeyChecking=accept-new -p 2222 ibssh_new@ssh.example.test command-code";
+
+    /// `cmux_server`, whose exec answers Command Code's setup with `answer`.
+    async fn command_code_server(
+        metadata: serde_json::Value,
+        answer: serde_json::Value,
+    ) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = cmux_server(metadata).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("command-code@latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        (server, base)
+    }
+
+    /// `herdr_core` for Command Code: the OpenSSH client is found for it.
+    fn command_code_core(base: &Url) -> (Arc<Core>, Arc<Mutex<Vec<String>>>) {
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        let core = Arc::new(core.with_apps(
+            Arc::new(|ade| (ade == Ade::CommandCode).then(|| PathBuf::from(HERDR_SSH))),
+            Arc::new(|ade, path| ade.verify(path)),
+        ));
+        sign_in_as(&core, base, 7);
+        core.update(|i| {
+            i.state
+                .set_desktop(Ade::CommandCode, Some("OpenSSH 10.3p1".into()))
+        });
+        (core, opened)
+    }
+
+    #[tokio::test]
+    async fn installing_command_code_sets_it_up_marks_the_sandbox_and_opens_a_terminal() {
+        let answer = serde_json::json!({"stdout": "1.96.1\n", "stderr": "", "exitCode": 0});
+        let (server, base) = command_code_server(
+            serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"}),
+            answer,
+        )
+        .await;
+        let (core, opened) = command_code_core(&base);
+        core.refresh(false).await;
+        let r = core.connect_sandbox("m1", Some(Ade::CommandCode)).await;
+        assert_eq!(r, Ok(()));
+        assert!(core.state().next_steps.is_empty(), "the terminal shows it");
+        assert_eq!(*opened.lock().unwrap(), [COMMAND_CODE_TERMINAL]);
+        let reqs = server.received_requests().await.unwrap();
+        let execs: Vec<String> = reqs
+            .iter()
+            .filter(|r| r.url.path().ends_with("/exec"))
+            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+            .collect();
+        assert_eq!(execs.len(), 1, "only the setup: {execs:?}");
+        let setup: serde_json::Value = serde_json::from_str(&execs[0]).unwrap();
+        assert_eq!(setup["cmd"], ade::commandcode::SETUP_SCRIPT);
+        let patch = reqs.iter().find(|r| r.method.as_str() == "PATCH").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+        assert_eq!(body["metadata"]["instabox-ades"], "t3,commandcode");
+    }
+
+    #[tokio::test]
+    async fn a_command_code_setup_without_node_shows_its_plain_error_and_marks_nothing() {
+        let answer = serde_json::json!({
+            "stdout": "",
+            "stderr": "Command Code needs Node.js 22 or newer on the sandbox. It has v20.19.0.\n",
+            "exitCode": 1
+        });
+        let (server, base) = command_code_server(serde_json::json!({}), answer).await;
+        let (core, opened) = command_code_core(&base);
+        core.refresh(false).await;
+        let e = core
+            .connect_sandbox("m1", Some(Ade::CommandCode))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("Node.js 22 or newer"), "{e:?}");
+        assert!(opened.lock().unwrap().is_empty());
+        let r = requests(&server).await;
+        assert!(
+            !r.iter()
+                .any(|x| x.ends_with("/ssh-tokens") || x.starts_with("PATCH")),
+            "{r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_in_command_code_opens_a_terminal_and_installs_nothing() {
+        let md =
+            serde_json::json!({"instabox-bridge": "commandcode", "instabox-ades": "commandcode"});
+        let answer = serde_json::json!({"stdout": "1.96.1\n", "stderr": "", "exitCode": 0});
+        let (server, base) = command_code_server(md, answer).await;
+        let (core, opened) = command_code_core(&base);
+        core.refresh(false).await;
+        core.open_in_ade("m1", Some(Ade::CommandCode))
+            .await
+            .unwrap();
+        assert_eq!(*opened.lock().unwrap(), [COMMAND_CODE_TERMINAL]);
+        let r = requests(&server).await;
+        assert!(!r.iter().any(|x| x.ends_with("/exec")), "{r:?}");
+        assert!(!r.iter().any(|x| x.starts_with("PATCH")), "{r:?}");
     }
 
     #[tokio::test]

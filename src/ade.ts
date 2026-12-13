@@ -16,6 +16,7 @@ export const ADES: { id: Ade; name: string }[] = [
   { id: "herdr", name: "Herdr" },
   { id: "amp", name: "Amp" },
   { id: "rex", name: "Rex" },
+  { id: "commandcode", name: "Command Code" },
 ];
 
 export const adeName = (ade: Ade) => ADES.find((item) => item.id === ade)!.name;

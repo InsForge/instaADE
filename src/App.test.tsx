@@ -2202,6 +2202,66 @@ test("Amp on a PC without OpenSSH asks for the OpenSSH client, not for Amp", asy
   }
 });
 
+// ---- Command Code ----
+
+const commandCodeAde: AdeView = {
+  id: "commandcode",
+  name: "Command Code",
+  shortName: "Command Code",
+  version: "OpenSSH 10.3p1",
+  downloadUrl: "https://example.test/openssh",
+  app: null,
+};
+
+test("Command Code in the switcher says what it needs on this Mac, and takes its look", async () => {
+  show({ ades: [t3Ade, commandCodeAde] }, [{}, { id: "b", name: "web", ades: ["commandcode"], connected: false }]);
+  await screen.findByText("dev-1");
+  await userEvent.click(switcher());
+  const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
+  expect(items.map((b) => b.textContent).at(-1)).toBe("Command Code" + "OpenSSH 10.3p1 on this Mac · on 1 sandbox");
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /Command Code/ }));
+  expect(localStorage.getItem(modeKey("alex"))).toBe("commandcode");
+  expect(popover().dataset.mode).toBe("commandcode");
+  expect(theme()).toBe("commandcode");
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: Command Code. Switch ADE");
+  expect(switcher().querySelector('.ade-logo[data-ade="commandcode"] img')).toBeTruthy();
+});
+
+test("Command Code rows: Install sets it up and Open opens it in a terminal", async () => {
+  picked("commandcode");
+  show(
+    { ades: [t3Ade, commandCodeAde] },
+    [
+      { id: "a", name: "dev-1", ades: ["t3"] },
+      { id: "b", name: "web", ades: ["commandcode"], connected: false, state: "paused" },
+    ],
+    { connect_sandbox: () => null, open_in_t3: () => null },
+  );
+  const dev = within(await screen.findByText("dev-1").then(() => rowOf("dev-1")));
+  const install = dev.getByRole("button", { name: "Connect" });
+  expect(install.title).toBe("Connect to Command Code");
+  await userEvent.click(install);
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "commandcode" });
+  await act(async () => {});
+  expect(screen.queryByRole("status")).toBeNull();
+
+  const web = within(rowOf("web"));
+  expect(web.getByRole("img", { name: "Command Code" })).toBeTruthy();
+  await userEvent.click(screen.getByText("web"));
+  await userEvent.click(screen.getByRole("button", { name: "Open in Command Code" }));
+  expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "commandcode" });
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await openMenu("dev-1");
+  expect(menuItems()[0]).toBe("Install Command Code");
+});
+
+test("a new sandbox in Command Code mode says it installs Command Code and opens a terminal", async () => {
+  picked("commandcode");
+  show({ ades: [t3Ade, commandCodeAde], tier: "pro" }, [{}], { create_sandbox: () => null });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  expect(screen.getByText("Installs Command Code on the sandbox. Then it opens in a terminal on this Mac.")).toBeTruthy();
+});
+
 // ---- Rex ----
 
 const rexAde: AdeView = {
