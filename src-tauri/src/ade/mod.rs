@@ -276,7 +276,7 @@ pub enum HostAdded {
     Failed(String),
 }
 
-/// An ADE that runs on the sandbox in a terminal (Herdr, Amp). `command` is what the SSH session
+/// An ADE that runs on the sandbox in a terminal (Herdr, Amp, Command Code). `command` is what the SSH session
 /// runs there.
 #[derive(Debug, Clone, Copy)]
 pub struct Terminal {
@@ -539,7 +539,7 @@ impl Ade {
     // ---- this computer ----
 
     /// Where the desktop app is, if it is installed: T3's CLI, or the app of cmux, Orca, Paradev,
-    /// Paseo or Rex; for Herdr and Amp, the OpenSSH client.
+    /// Paseo or Rex; for Herdr, Amp and Command Code, the OpenSSH client.
     pub fn locate(self) -> Option<PathBuf> {
         match self {
             Ade::T3 => t3::locate(),
@@ -575,7 +575,7 @@ impl Ade {
     /// link). T3: the app gets no token from a link, so the path `locate` found stands. Orca:
     /// on macOS its identifier and signature, as the app InstaADE starts. Paradev: its
     /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo and
-    /// Rex: as Orca (they read the sandbox's host with its token). Herdr and Amp: no app gets the
+    /// Rex: as Orca (they read the sandbox's host with its token). Herdr, Amp and Command Code: no app gets the
     /// token, only the OpenSSH client in the user's terminal, as with Open in Terminal. Herdr
     /// Desktop is checked on its own (`TerminalApp::verify`), and herdr-core, which reads the
     /// host, by its signature at the start of each step of its CLI (`herdr_desktop`).
@@ -595,7 +595,7 @@ impl Ade {
     }
 
     /// What the app says when `locate` finds nothing: the desktop app is not installed, or for
-    /// Herdr and Amp, the OpenSSH client.
+    /// Herdr, Amp and Command Code, the OpenSSH client.
     pub fn missing(self) -> String {
         match self {
             Ade::Herdr => herdr::MISSING.to_string(),
@@ -670,7 +670,7 @@ impl Ade {
     /// reads whether the host runs. Paseo installs its CLI at `version` when the sandbox has
     /// none, runs its daemon as a service and installs its probe (`SshHost::setup`). Rex is
     /// installed when the sandbox lacks it, at the newest release of its channel, and its server
-    /// set up to start at boot (`SshHost::setup`). Herdr and Amp are installed when the sandbox
+    /// set up to start at boot (`SshHost::setup`). Herdr, Amp and Command Code are installed when the sandbox
     /// lacks them, at their latest release, and their version printed.
     pub fn setup_script(self, version: &str) -> String {
         match self {
@@ -786,7 +786,7 @@ impl Ade {
 
     /// True when the user runs agents such as Claude Code in a terminal on the sandbox through
     /// the ADE, so their first-run setup shows there. T3 and Paseo run the agents themselves.
-    /// Amp's terminal runs Amp, its own agent, and no shell.
+    /// The terminals of Amp and Command Code run their own agent, and no shell.
     pub fn agents_in_terminal(self) -> bool {
         match self {
             Ade::T3 => false,
@@ -823,7 +823,7 @@ impl Ade {
 
     /// Which SSH token of the sandbox the ADE gets. Background for an app that stays connected
     /// on its own and sends heartbeats (cmux, Orca, Paseo, Rex), so an idle app does not keep the
-    /// sandbox awake. Ordinary for a login the user starts in a terminal (Herdr, Amp) and for
+    /// sandbox awake. Ordinary for a login the user starts in a terminal (Herdr, Amp, Command Code) and for
     /// Paradev, whose host reaches Paradev through its relay and uses the SSH address only to
     /// be set up. None: the ADE pairs and gets no token (T3). A terminal ADE's own app (Herdr
     /// Desktop) stays connected by itself, so its SSH host gets the background token.

@@ -2260,6 +2260,9 @@ test("a new sandbox in Command Code mode says it installs Command Code and opens
   show({ ades: [t3Ade, commandCodeAde], tier: "pro" }, [{}], { create_sandbox: () => null });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   expect(screen.getByText("Installs Command Code on the sandbox. Then it opens in a terminal on this Mac.")).toBeTruthy();
+  await userEvent.type(screen.getByLabelText("Name"), "dev-2");
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "commandcode" }));
 });
 
 // ---- Rex ----
