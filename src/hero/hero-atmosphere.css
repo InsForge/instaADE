@@ -122,6 +122,13 @@
     linear-gradient(#17121c 0%, #0e0b12 65%, #000 100%);
 }
 
+/* Codync's app icon: white dots on black, lit softly from above. */
+.hero-atmosphere[data-theme='codync'] {
+  background:
+    radial-gradient(ellipse 70% 90% at 50% -30%, #ffffff1f 0%, transparent 70%),
+    linear-gradient(#18181a 0%, #0c0c0d 60%, #000 100%);
+}
+
 .paradev-pixels {
   position: relative;
   width: 100%;

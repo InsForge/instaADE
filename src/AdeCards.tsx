@@ -25,7 +25,7 @@ export function CheckAdesButton({ run, text }: { run: Run; text?: boolean }) {
   );
 }
 
-/** The selected ADE is not on this computer: shown at the top of the list. For Herdr and Amp,
+/** The selected ADE is not on this computer: shown at the top of the list. For Herdr, Amp and Codync,
  * which run on the sandbox, that is the OpenSSH client. */
 export function AdeMissing({ state, ade, run }: { state: AppState; ade: AdeId; run: Run }) {
   const name = adeName(state, ade);

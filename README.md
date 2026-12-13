@@ -5,7 +5,7 @@
 
   <h1>InstaADE</h1>
 
-  <p>Run your ADE (agentic development environment) on an instabox sandbox, from your menu bar or system tray.<br>Works with T3 Code, cmux, Orca, Paradev, Paseo, Herdr, Amp and Rex.</p>
+  <p>Run your ADE (agentic development environment) on an instabox sandbox, from your menu bar or system tray.<br>Works with T3 Code, cmux, Orca, Paradev, Paseo, Herdr, Amp, Rex and Codync.</p>
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
@@ -94,6 +94,10 @@ Every **Open in** wakes the sandbox first.
   - Installs Rex's server on the sandbox, adds it as an SSH host, copies its address and starts Rex.
   - First time: in Rex, open **Settings** → **Remote Hosts** → **Add Remote Host…**, paste the address as the URL and click **Add**.
   - With **Remote Control** on in Rex (**Settings** → **General**), Open in Rex goes straight to the sandbox's session.
+- **[Codync](docs/ades.md#codync)** · no app needed here, runs in your terminal
+  - Installs Codync's host on the sandbox as a service and opens Codync's terminal UI in your terminal over SSH.
+  - First time: sign in to the agents your bots use on the sandbox (such as `claude` or `codex login` in **Open in Terminal**). To message the bots from your phone, open **Pair phone…** in Codync's terminal UI and scan the code with the Codync app.
+  - Closing the terminal leaves the host and its bots on the sandbox, but the sandbox may sleep when idle and pause them. A sleeping sandbox cannot reach your phone until something wakes it, such as **Open in Codync**.
 
 > [!NOTE]
 > If a sandbox stays awake while cmux, Orca, Paseo or T3 Code is open, update InstaADE to 0.1.14 or later, then open the sandbox from InstaADE again.
