@@ -17,8 +17,8 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::ade::{
-    self, Ade, HostAdded, HostSeen, HostSession, MachineAdded, MachineLogin, MachineShown, Open,
-    Project, ProjectAsk, SessionShown, SshLogin,
+    self, Ade, HostAdded, HostLinked, HostSeen, HostSession, MachineAdded, MachineLogin,
+    MachineShown, Open, Project, ProjectAsk, SessionShown, SshLogin,
 };
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
@@ -44,7 +44,7 @@ use crate::t3proxy;
 use crate::updater::UpdateView;
 
 const DEFAULT_API: &str = "https://api.instabox.sh";
-/// A sandbox with an InstaADE SSH host (Orca, Paseo, Herdr Desktop, Rex) gets a new background
+/// A sandbox with an InstaADE SSH host (Orca, Paseo, Herdr Desktop, Rex, Zoes) gets a new background
 /// token once the stored one has fewer days left than this, so the host keeps working without a
 /// click.
 const HOST_TOKEN_RENEW_DAYS: i64 = 7;
@@ -85,6 +85,9 @@ pub type HostSeer = Arc<dyn Fn(Ade, &Path, &str) -> HostSeen + Send + Sync>;
 /// Has an SSH host ADE's app at a path show the sandbox's session, on the host at an address,
 /// by the sandbox's name, kept clear of the token in its SSH login (`ade::SshHost::session`).
 pub type SessionShower = Arc<dyn Fn(Ade, &Path, &str, &str, &str) -> SessionShown + Send + Sync>;
+/// Has an SSH host ADE's app at a path add the SSH host with an alias, named by the sandbox's name,
+/// kept clear of the token in it (`ade::SshHost::link`).
+pub type HostLinker = Arc<dyn Fn(Ade, &Path, &str, &str, &str) -> HostLinked + Send + Sync>;
 /// Has an ADE's app at a path add the sandbox as a host over an SSH login (`ade::Host::add`).
 pub type HostAdder = Arc<dyn Fn(Ade, &Path, &SshLogin<'_>, &dyn Fn()) -> HostAdded + Send + Sync>;
 /// Has an ADE's app at a path find or make the sandbox's session on the host with an id, by
@@ -138,6 +141,16 @@ fn ssh_host_session(ade: Ade, app: &Path, address: &str, name: &str, secret: &st
             ..
         }) => show(app, address, name, secret),
         _ => SessionShown::NotTried("its app shows no session"),
+    }
+}
+
+/// Has the ADE's own app add the SSH host, for an SSH host ADE whose CLI can (Zoes).
+fn ssh_host_link(ade: Ade, app: &Path, alias: &str, name: &str, secret: &str) -> HostLinked {
+    match ade.open() {
+        Open::SshHost(ade::SshHost {
+            link: Some(link), ..
+        }) => link(app, alias, name, secret),
+        _ => HostLinked::NotTried("its app cannot add a host"),
     }
 }
 
@@ -335,7 +348,7 @@ pub struct T3SwitchView {
 pub struct NextStepView {
     pub sandbox_id: String,
     pub ade: Ade,
-    /// The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex). None for Paradev.
+    /// The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex, Zoes). None for Paradev.
     pub alias: Option<String>,
     /// What the user adds the host by in the app (`ssh://<alias>` in Paseo and Rex). It holds no
     /// token.
@@ -1349,6 +1362,8 @@ pub struct Core {
     watch_every: Duration,
     watch_for: Duration,
     watch_grace: Duration,
+    /// Has an SSH host ADE's app add the host (`link_host`); a test puts its own in place.
+    linker: HostLinker,
     /// Has a host ADE's app add the sandbox as a host (`open_host`); a test puts its own in
     /// place.
     adder: HostAdder,
@@ -1690,6 +1705,7 @@ impl Core {
             watch_every: WATCH_EVERY,
             watch_for: WATCH_FOR,
             watch_grace: WATCH_GRACE,
+            linker: Arc::new(ssh_host_link),
             adder: Arc::new(add_host),
             sessions: Arc::new(host_session),
             shower: Arc::new(ssh_host_session),
@@ -1750,6 +1766,7 @@ impl Core {
         self.launch_wait = Duration::from_millis(100);
         // A test's app cannot be asked about a host, and has no CLI to add one.
         self.seer = Arc::new(|_, _, _| HostSeen::CannotSay);
+        self.linker = Arc::new(|_, _, _, _, _| HostLinked::NotTried("a test app has no CLI"));
         self.adder = Arc::new(|_, _, _, _| HostAdded::NotTried("a test app has no CLI"));
         self.sessions = Arc::new(|_, _, _, _| HostSession::NotTried("a test app has no CLI"));
         self.shower = Arc::new(|_, _, _, _, _| SessionShown::NotTried("a test app has no CLI"));
@@ -1785,6 +1802,13 @@ impl Core {
     #[cfg(test)]
     fn with_projects(mut self, projects: HostProjects) -> Core {
         self.projects = projects;
+        self
+    }
+
+    /// Test only: adds the SSH host with `linker` instead of the ADE's app.
+    #[cfg(test)]
+    fn with_linker(mut self, linker: HostLinker) -> Core {
+        self.linker = linker;
         self
     }
 
@@ -3418,6 +3442,11 @@ impl Core {
                         "Could not add the sandbox to your SSH config: {e:#}"
                     ))
                 })?;
+                if h.link.is_some() {
+                    return self
+                        .link_host(ade, account, &app, alias, title, t.token)
+                        .await;
+                }
                 let address = h.address.map(|a| a(&alias));
                 if let Some(address) = &address {
                     self.copy_address(ade, address.clone()).await;
@@ -3460,6 +3489,40 @@ impl Core {
             Open::Pair(_) => Err(ErrorView::other(format!("{} opens by pairing", ade.name()))),
             Open::Host(_) => Err(host_not_link(ade)),
             Open::Terminal(_) => Err(terminal_not_link(ade)),
+        }
+    }
+
+    /// Has an SSH host ADE's app at `app` (Zoes) add the host `alias` of the sandbox called
+    /// `name`, then opens the link it gives in that app. The app starts first, since its CLI
+    /// needs the service it runs. Unlike the CLI of a step, this one is waited for, so what went
+    /// wrong is the Open's error. `secret`, the token in the host, is kept out of it.
+    async fn link_host(
+        self: &Arc<Self>,
+        ade: Ade,
+        account: u64,
+        app: &Path,
+        alias: String,
+        name: String,
+        secret: String,
+    ) -> Res<()> {
+        self.open_with(account, &app.to_string_lossy(), None)?;
+        let (linker, cli_app) = (self.linker.clone(), app.to_path_buf());
+        let linked =
+            tokio::task::spawn_blocking(move || linker(ade, &cli_app, &alias, &name, &secret))
+                .await
+                .unwrap_or_else(|_| HostLinked::Failed("The CLI run stopped".into()));
+        let what = ade.name();
+        match linked {
+            HostLinked::Linked(link) => self.open_with(account, &link, Some(app)),
+            HostLinked::NotTried(why) => Err(ErrorView::other(format!(
+                "{what} did not add the sandbox: {why}"
+            ))),
+            HostLinked::NeedsUpdate => Err(ErrorView::other(format!(
+                "{what} is too old to add a host. Update {what}."
+            ))),
+            HostLinked::Failed(why) => Err(ErrorView::other(format!(
+                "{what} could not add the sandbox: {why}"
+            ))),
         }
     }
 
@@ -7555,7 +7618,8 @@ mod tests {
                     AdeView::new(Ade::Paseo, None),
                     AdeView::new(Ade::Herdr, None),
                     AdeView::new(Ade::Amp, None),
-                    AdeView::new(Ade::Rex, None)
+                    AdeView::new(Ade::Rex, None),
+                    AdeView::new(Ade::Zoes, None)
                 ]
             );
         }
@@ -16860,6 +16924,156 @@ mod tests {
             );
         }
         assert!(matches!(Ade::Rex.open(), Open::SshHost(h) if h.session.is_some()));
+    }
+
+    // ---- Zoes: an SSH host its app adds itself ----
+
+    struct ZoesCore {
+        core: Arc<Core>,
+        opened: Arc<Mutex<Vec<String>>>,
+        app: PathBuf,
+        home: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A signed-in core with a Zoes.app here and `linker` in place of Zoes's CLI.
+    fn zoes_core(base: &Url, linker: HostLinker) -> ZoesCore {
+        let dir = tempfile::tempdir().unwrap();
+        let app = ade::zoes::test_bundle(dir.path(), ade::zoes::BUNDLE_ID, "0.1.92");
+        let home = tempfile::tempdir().unwrap();
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            home.path().to_path_buf(),
+        );
+        let found = app.clone();
+        let core = Arc::new(
+            core.with_apps(
+                Arc::new(move |ade| (ade == Ade::Zoes).then(|| found.clone())),
+                Arc::new(|ade, path| ade == Ade::Zoes && ade::zoes::verify_with(path, |_| true)),
+            )
+            .with_linker(linker),
+        );
+        sign_in_as(&core, base, 7);
+        core.update(|i| i.state.set_desktop(Ade::Zoes, Some("0.1.92".into())));
+        ZoesCore {
+            core,
+            opened,
+            app,
+            home,
+            _dir: dir,
+        }
+    }
+
+    /// The alias, name and secret each host was added with.
+    type HostsLinked = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// A stand-in for Zoes's CLI that records what it was asked for and answers `answer`.
+    fn zoes_linker(answer: HostLinked) -> (HostLinker, HostsLinked) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let sink = asked.clone();
+        let linker: HostLinker = Arc::new(move |ade, _, alias, name, secret| {
+            assert_eq!(ade, Ade::Zoes);
+            sink.lock()
+                .unwrap()
+                .push((alias.to_string(), name.to_string(), secret.to_string()));
+            answer.clone()
+        });
+        (linker, asked)
+    }
+
+    fn zoes_mark() -> serde_json::Value {
+        serde_json::json!({"instabox-bridge": "zoes", "instabox-ades": "zoes"})
+    }
+
+    #[tokio::test]
+    async fn open_in_zoes_writes_the_host_adds_it_and_opens_its_link_in_the_app() {
+        let (server, base) = cmux_server(zoes_mark()).await;
+        let (linker, asked) = zoes_linker(HostLinked::Linked("zoes://host/h-7f3a".into()));
+        let z = zoes_core(&base, linker);
+        z.core.refresh(false).await;
+        z.core.open_in_ade("m1", Some(Ade::Zoes)).await.unwrap();
+        // The app starts first, for the service its CLI needs, then the link opens in it.
+        let app = z.app.display().to_string();
+        assert_eq!(
+            *z.opened.lock().unwrap(),
+            [app.clone(), format!("zoes://host/h-7f3a in {app}")]
+        );
+        // The alias Zoes adds the host by is the one in the SSH config, with the background
+        // token as its user, which the CLI's output is kept clear of.
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(
+                "instabox-dev-1".to_string(),
+                "dev 1".to_string(),
+                "ibssh_new".to_string()
+            )]
+        );
+        let hosts = hosts_of(z.home.path());
+        assert!(
+            hosts.contains(
+                "# instabox-sandbox m1\nHost instabox-dev-1\n  HostName ssh.example.test\n  \
+                 Port 2222\n  User ibssh_new\n  StrictHostKeyChecking accept-new\n  \
+                 ForwardAgent no\n"
+            ),
+            "{hosts}"
+        );
+        // Zoes needs nothing from the user: no step, no copied address.
+        let state = z.core.state();
+        assert!(state.next_steps.is_empty());
+        assert_eq!(state.error, None);
+        // Open brings the probe up to date in the background.
+        z.core.probes_settled().await;
+        assert_eq!(exec_cmds(&server).await, [ade::zoes::OPEN_PROBE.script()]);
+        // Again: the same host and token, and the host is asked for once more.
+        z.core.open_in_ade("m1", Some(Ade::Zoes)).await.unwrap();
+        assert_eq!(hosts_of(z.home.path()), hosts);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert_eq!(z.opened.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_zoes_that_cannot_add_the_host_fails_the_open_and_opens_no_link() {
+        let cases = [
+            (
+                HostLinked::NeedsUpdate,
+                "Zoes is too old to add a host. Update Zoes.",
+            ),
+            (
+                HostLinked::Failed("can't link to dev 1: refused".into()),
+                "Zoes could not add the sandbox: can't link to dev 1: refused",
+            ),
+            (
+                HostLinked::NotTried("the Zoes app has no CLI"),
+                "Zoes did not add the sandbox: the Zoes app has no CLI",
+            ),
+        ];
+        for (answer, message) in cases {
+            let (_server, base) = cmux_server(zoes_mark()).await;
+            let (linker, _) = zoes_linker(answer);
+            let z = zoes_core(&base, linker);
+            z.core.refresh(false).await;
+            let err = z.core.open_in_ade("m1", Some(Ade::Zoes)).await.unwrap_err();
+            assert_eq!(err.message, message);
+            assert_eq!(
+                z.core.state().error.map(|e| e.message),
+                Some(message.into())
+            );
+            assert_eq!(*z.opened.lock().unwrap(), [z.app.display().to_string()]);
+            assert!(z.core.state().next_steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_an_ssh_host_ade_whose_app_adds_the_host_is_asked_to() {
+        for ade in [Ade::Paseo, Ade::Orca, Ade::Rex] {
+            assert_eq!(
+                ssh_host_link(ade, Path::new("/nowhere"), "instabox-dev-1", "dev 1", "t"),
+                HostLinked::NotTried("its app cannot add a host")
+            );
+        }
+        assert!(matches!(Ade::Zoes.open(), Open::SshHost(h) if h.link.is_some()));
     }
 
     /// Counts how often a next step showed the hidden popover on `core`.

@@ -38,6 +38,7 @@ pub const SSH_HOST: SshHost = SshHost {
     address: Some(address),
     setup: Some(setup_script),
     session: Some(show_session),
+    link: None,
 };
 
 /// The address Rex adds the host `alias` by. It holds no token: ssh takes the login from the

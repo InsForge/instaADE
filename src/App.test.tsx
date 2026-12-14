@@ -2287,6 +2287,47 @@ test("a new sandbox in Rex mode says InstaADE installs the server and Rex adds t
   expect(within(rowOf("dev-1")).queryByRole("region")).toBeNull();
 });
 
+// ---- Zoes ----
+
+const zoesAde: AdeView = {
+  id: "zoes",
+  name: "Zoes",
+  shortName: "Zoes",
+  version: "0.1.92",
+  downloadUrl: "https://github.com/mingo023/zoes",
+  app: null,
+};
+
+test("Zoes in the switcher: its own entry, look and saved pick", async () => {
+  show({ ades: [t3Ade, zoesAde] }, [{}, { id: "b", name: "web", ades: ["zoes"], connected: false }]);
+  await screen.findByText("dev-1");
+  await userEvent.click(switcher());
+  const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
+  expect(items.map((b) => b.textContent)).toEqual([
+    "No ADE" + "Sandboxes only, with SSH",
+    "T3 Code" + "0.1.10 on this Mac · on 1 sandbox",
+    "Zoes" + "0.1.92 on this Mac · on 1 sandbox",
+  ]);
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /Zoes/ }));
+  expect(localStorage.getItem(modeKey("alex"))).toBe("zoes");
+  expect(popover().dataset.mode).toBe("zoes");
+  expect(theme()).toBe("zoes");
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: Zoes. Switch ADE");
+});
+
+test("a new sandbox in Zoes mode says Zoes adds it, and leaves no step to follow", async () => {
+  picked("zoes");
+  const creates: Answer = () => act(() => emit({ ...shown, sandboxes: [...shown.sandboxes, { ...box, id: "n", name: "dev-2", connected: false, ades: ["zoes"] }] }));
+  show({ ades: [t3Ade, zoesAde], tier: "pro" }, [{}], { create_sandbox: creates });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  expect(screen.getByText("Opens Zoes, which adds the sandbox as a host and installs its service there.")).toBeTruthy();
+  await userEvent.type(screen.getByLabelText("Name"), "dev-2");
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ ade: "zoes" }));
+  expect(await within(rowOf("dev-2")).findByRole("img", { name: "Zoes" })).toBeTruthy();
+  expect(within(rowOf("dev-2")).queryByRole("region")).toBeNull();
+});
+
 // ---- first run and the default mode ----
 
 /** The first-run picker, or nothing. */

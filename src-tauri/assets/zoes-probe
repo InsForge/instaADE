@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+# instabox activity probe for Zoes (the instabox idle-suspend contract). instabox-guest-agent
+# runs it as the machine user (UID 1000) with a 5 s timeout and reads one JSON line:
+#   {"busy": bool, "seq": <newest session update>, "reason": "..."}
+# A failure, a timeout or anything else on stdout counts as idle.
+#
+# Zoes's pocketd runs the agents on the sandbox. Its sessions run on pipes, not only in a
+# terminal, so the sandbox could look idle under one. This asks pocketd with the CLI Zoes
+# installs beside it: `zoes session list --json`. When pocketd does not run, the probe does not
+# call it.
+import json
+import os
+import subprocess
+import sys
+import time
+
+# A session stuck in "working" must not keep the sandbox awake forever.
+STALE_MS = 6 * 60 * 60 * 1000
+# Of the probe's 5 s, the CLI gets 4.
+CLI_TIMEOUT = 4
+
+
+def say(busy, reason, seq=None):
+    out = {"busy": busy, "reason": reason}
+    if seq is not None:
+        out["seq"] = seq
+    print(json.dumps(out))
+
+
+def main():
+    home = os.environ["HOME"]
+    sock = os.path.join(home, ".zoes", "pocketd.sock")
+    if not os.path.exists(sock):
+        say(False, "pocketd not running")
+        return
+    env = {"HOME": home, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "POCKETD_SOCK": sock}
+    out = subprocess.run(
+        [os.path.join(home, ".zoes", "bin", "zoes"), "session", "list", "--json"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        timeout=CLI_TIMEOUT,
+        check=True,
+    ).stdout
+    sessions = json.loads(out)
+    now = int(time.time() * 1000)
+    seq = max([s["updatedAt"] for s in sessions] or [0])
+    working = [s for s in sessions if s["status"] == "working" and now - s["updatedAt"] <= STALE_MS]
+    if working:
+        n = len(working)
+        say(True, f"{n} session{'' if n == 1 else 's'} working", seq)
+    else:
+        say(False, "no sessions working", seq)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001: any failure is the probe's failure
+        print(f"zoes probe: {e}", file=sys.stderr)
+        sys.exit(1)

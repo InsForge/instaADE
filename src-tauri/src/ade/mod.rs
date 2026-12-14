@@ -11,6 +11,7 @@ pub mod paradev;
 pub mod paseo;
 pub mod rex;
 pub mod t3;
+pub mod zoes;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -31,6 +32,7 @@ pub const ALL: &[Ade] = &[
     Ade::Herdr,
     Ade::Amp,
     Ade::Rex,
+    Ade::Zoes,
 ];
 
 /// Exit code of every ADE's setup script when the ADE is busy and its update waits.
@@ -39,7 +41,7 @@ pub const SETUP_EXIT_BUSY: i32 = 3;
 /// Where an ADE's setup puts its idle probe. instabox-guest-agent runs every file here.
 pub const ACTIVITY_DIR: &str = "/usr/local/lib/instabox/activity.d";
 
-/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`) is its JSON form and an entry of a connected sandbox's mark.
+/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`, `zoes`) is its JSON form and an entry of a connected sandbox's mark.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Ade {
@@ -52,6 +54,7 @@ pub enum Ade {
     Herdr,
     Amp,
     Rex,
+    Zoes,
 }
 
 /// A platform the desktop side of an ADE runs on.
@@ -128,6 +131,28 @@ pub struct SshHost {
     /// Open asks it once the app started, and never waits for it. None: the app shows the host
     /// as it likes (Orca, Paseo).
     pub session: Option<ShowSession>,
+    /// Has the desktop app add the host itself, and gives the link that opens the app on it
+    /// (Zoes). Open starts the app, waits for this, and opens the link in the app. None: the
+    /// user adds the host (Orca, Paseo, Rex).
+    pub link: Option<LinkHost>,
+}
+
+/// Has the CLI in the desktop app at the path add the SSH host with the alias, named by the
+/// sandbox's name, as one of the app's hosts (`SshHost::link`). The last argument: the token in
+/// the host, only to keep it out of what it says. It blocks for minutes.
+pub type LinkHost = fn(&Path, &str, &str, &str) -> HostLinked;
+
+/// What an SSH host ADE's CLI did when asked to add the host (`SshHost::link`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostLinked {
+    /// It did not try, for the reason given: no CLI in the app. Nothing reached the sandbox.
+    NotTried(&'static str),
+    /// The app has the host, online. The link opens the app on it.
+    Linked(String),
+    /// The CLI does not know the command: the app is older than the command.
+    NeedsUpdate,
+    /// It failed or ran past its limit. Why, in a form that holds no token.
+    Failed(String),
 }
 
 /// Has the CLI in the desktop app at the path show the sandbox's session in the app, on the
@@ -446,6 +471,7 @@ impl Ade {
             Ade::Herdr => herdr::ID,
             Ade::Amp => amp::ID,
             Ade::Rex => rex::ID,
+            Ade::Zoes => zoes::ID,
         }
     }
 
@@ -460,6 +486,7 @@ impl Ade {
             Ade::Herdr => herdr::NAME,
             Ade::Amp => amp::NAME,
             Ade::Rex => rex::NAME,
+            Ade::Zoes => zoes::NAME,
         }
     }
 
@@ -474,6 +501,7 @@ impl Ade {
             Ade::Herdr => herdr::SHORT_NAME,
             Ade::Amp => amp::SHORT_NAME,
             Ade::Rex => rex::SHORT_NAME,
+            Ade::Zoes => zoes::SHORT_NAME,
         }
     }
 
@@ -487,6 +515,7 @@ impl Ade {
             Ade::Herdr => herdr::PLATFORMS,
             Ade::Amp => amp::PLATFORMS,
             Ade::Rex => rex::PLATFORMS,
+            Ade::Zoes => zoes::PLATFORMS,
         }
     }
 
@@ -508,6 +537,7 @@ impl Ade {
             Ade::Herdr => herdr::DOWNLOAD_URL,
             Ade::Amp => amp::DOWNLOAD_URL,
             Ade::Rex => rex::DOWNLOAD_URL,
+            Ade::Zoes => zoes::DOWNLOAD_URL,
         }
     }
 
@@ -522,6 +552,7 @@ impl Ade {
             Ade::Herdr => herdr::URL_SCHEME,
             Ade::Amp => amp::URL_SCHEME,
             Ade::Rex => rex::URL_SCHEME,
+            Ade::Zoes => zoes::URL_SCHEME,
         }
     }
 
@@ -539,6 +570,7 @@ impl Ade {
             Ade::Herdr => herdr::locate(),
             Ade::Amp => amp::locate(),
             Ade::Rex => rex::locate(),
+            Ade::Zoes => zoes::locate(),
         }
     }
 
@@ -554,6 +586,7 @@ impl Ade {
             Ade::Herdr => herdr::version(path),
             Ade::Amp => amp::version(path),
             Ade::Rex => rex::version(path),
+            Ade::Zoes => zoes::version(path),
         }
     }
 
@@ -561,8 +594,8 @@ impl Ade {
     /// it a secret. cmux: its bundle identifier and signature (an SSH token goes into its
     /// link). T3: the app gets no token from a link, so the path `locate` found stands. Orca:
     /// on macOS its identifier and signature, as the app InstaADE starts. Paradev: its
-    /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo and
-    /// Rex: as Orca (they read the sandbox's host with its token). Herdr and Amp: no app gets the
+    /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo, Rex
+    /// and Zoes: as Orca (they read the sandbox's host with its token). Herdr and Amp: no app gets the
     /// token, only the OpenSSH client in the user's terminal, as with Open in Terminal. Herdr
     /// Desktop is checked on its own (`TerminalApp::verify`), and herdr-core, which reads the
     /// host, by its signature at the start of each step of its CLI (`herdr_desktop`).
@@ -577,6 +610,7 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => true,
             Ade::Rex => rex::verify(path),
+            Ade::Zoes => zoes::verify(path),
         }
     }
 
@@ -609,6 +643,7 @@ impl Ade {
             Ade::Herdr => herdr::parse_version(out),
             Ade::Amp => amp::parse_version(out),
             Ade::Rex => None,
+            Ade::Zoes => None,
         }
     }
 
@@ -624,6 +659,7 @@ impl Ade {
             Ade::Herdr => false,
             Ade::Amp => false,
             Ade::Rex => false,
+            Ade::Zoes => false,
         }
     }
 
@@ -643,6 +679,7 @@ impl Ade {
             Ade::Herdr => Some(herdr::VERSION_SCRIPT),
             Ade::Amp => Some(amp::VERSION_SCRIPT),
             Ade::Rex => None,
+            Ade::Zoes => None,
         }
     }
 
@@ -664,6 +701,7 @@ impl Ade {
             Ade::Herdr => herdr::SETUP_SCRIPT.to_string(),
             Ade::Amp => amp::SETUP_SCRIPT.to_string(),
             Ade::Rex => rex::setup_script(version),
+            Ade::Zoes => zoes::setup_script(version),
         }
     }
 
@@ -681,6 +719,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::Zoes => None,
         }
     }
 
@@ -696,6 +735,7 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => true,
             Ade::Rex => true,
+            Ade::Zoes => true,
         }
     }
 
@@ -711,6 +751,7 @@ impl Ade {
             Ade::Herdr => false,
             Ade::Amp => false,
             Ade::Rex => false,
+            Ade::Zoes => false,
         }
     }
 
@@ -725,6 +766,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::Zoes => None,
         }
     }
 
@@ -740,6 +782,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::Zoes => Some(zoes::PROBE),
         }
     }
 
@@ -756,6 +799,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::Zoes => Some(zoes::OPEN_PROBE),
         }
     }
 
@@ -772,6 +816,7 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => false,
             Ade::Rex => true,
+            Ade::Zoes => true,
         }
     }
 
@@ -791,6 +836,7 @@ impl Ade {
             Ade::Herdr => Open::Terminal(herdr::TERMINAL),
             Ade::Amp => Open::Terminal(amp::TERMINAL),
             Ade::Rex => Open::SshHost(rex::SSH_HOST),
+            Ade::Zoes => Open::SshHost(zoes::SSH_HOST),
         }
     }
 
@@ -810,6 +856,7 @@ impl Ade {
             Ade::Herdr => Some(Kind::Ordinary),
             Ade::Amp => Some(Kind::Ordinary),
             Ade::Rex => Some(Kind::Background),
+            Ade::Zoes => Some(Kind::Background),
         }
     }
 
@@ -923,7 +970,8 @@ mod tests {
                 Ade::Paseo,
                 Ade::Herdr,
                 Ade::Amp,
-                Ade::Rex
+                Ade::Rex,
+                Ade::Zoes
             ]
         );
         assert_eq!(Ade::default(), Ade::T3);
@@ -935,6 +983,7 @@ mod tests {
         assert_eq!(Ade::from_id("herdr"), Some(Ade::Herdr));
         assert_eq!(Ade::from_id("amp"), Some(Ade::Amp));
         assert_eq!(Ade::from_id("rex"), Some(Ade::Rex));
+        assert_eq!(Ade::from_id("zoes"), Some(Ade::Zoes));
         assert_eq!(Ade::from_id("superset"), None, "one entry, by its new name");
         assert_eq!(Ade::from_id("other"), None);
         assert_eq!(Ade::from_id(""), None);
@@ -1202,6 +1251,38 @@ mod tests {
     }
 
     #[test]
+    fn zoes_parts() {
+        let z = Ade::Zoes;
+        assert_eq!((z.id(), z.name(), z.short_name()), ("zoes", "Zoes", "Zoes"));
+        assert_eq!(z.download_url(), "https://github.com/mingo023/zoes");
+        assert_eq!(z.url_scheme(), "zoes");
+        // Zoes installs its own service on the sandbox when it adds the host.
+        assert!(!z.pins_local_version());
+        assert!(!z.reinstalls());
+        assert_eq!(z.port(), None);
+        assert_eq!(z.version_script(), None);
+        assert_eq!(z.stop_script(), None);
+        assert_eq!(z.probe(), Some(zoes::PROBE));
+        assert_eq!(z.probe_on_open(), Some(zoes::OPEN_PROBE));
+        assert!(z.agents_in_terminal());
+        assert_eq!(z.parse_version("zoes 0.1.92"), None);
+        assert_eq!(z.refresh_script(), None);
+        assert!(z.setup_current(""));
+        assert!(!z.pairing_needs_setup("0.1.92", Some("0.1.92")));
+        assert_eq!(z.setup_script("0.1.92"), zoes::OPEN_PROBE.script());
+        let Open::SshHost(h) = z.open() else {
+            panic!("Zoes opens through an SSH host")
+        };
+        assert!(h.watch.is_none() && h.address.is_none() && h.session.is_none());
+        assert!(h.link.is_some(), "Zoes adds the host itself");
+        assert_eq!(h.setup.map(|s| s("0.1.92")), Some(z.setup_script("0.1.92")));
+        assert_eq!(z.ssh_token(), Some(Kind::Background));
+        assert_eq!(z.platforms(), &[Platform::MacOs]);
+        assert_eq!(z.runs_here(), cfg!(target_os = "macos"));
+        assert_eq!(z.missing(), "Zoes is not installed. Install it first.");
+    }
+
+    #[test]
     fn herdr_parts() {
         let h = Ade::Herdr;
         assert_eq!(
@@ -1310,6 +1391,7 @@ mod tests {
             if rex::this_mac_runs_rex() {
                 all.push(Ade::Rex);
             }
+            all.push(Ade::Zoes);
             assert_eq!(local(), all);
         }
         if cfg!(windows) {
@@ -1352,7 +1434,8 @@ mod tests {
                 }
                 Open::Terminal(_) => assert_eq!(a.url_scheme(), "", "{a:?} takes no links"),
                 Open::SshHost(h) => {
-                    assert_eq!(a.url_scheme(), "", "{a:?} takes no links");
+                    // Only an app that adds the host itself has a link to open, with no token.
+                    assert_eq!(a.url_scheme().is_empty(), h.link.is_none(), "{a:?}");
                     // An address the user adds by hand holds no token: ssh reads it from the host.
                     if let Some(address) = h.address {
                         assert_eq!(address("instabox-x"), "ssh://instabox-x", "{a:?}");
@@ -1469,7 +1552,7 @@ mod tests {
             .copied()
             .filter(|a| a.probe_on_open().is_some())
             .collect();
-        assert_eq!(on_open, [Ade::Orca, Ade::Paseo]);
+        assert_eq!(on_open, [Ade::Orca, Ade::Paseo, Ade::Zoes]);
         for a in on_open {
             // The probe its setup installs, for an ADE whose Open runs nothing on the sandbox.
             assert_eq!(a.probe_on_open().map(|o| o.probe), a.probe());
@@ -1487,7 +1570,14 @@ mod tests {
             .collect();
         assert_eq!(
             terminal,
-            [Ade::Cmux, Ade::Orca, Ade::Paradev, Ade::Herdr, Ade::Rex]
+            [
+                Ade::Cmux,
+                Ade::Orca,
+                Ade::Paradev,
+                Ade::Herdr,
+                Ade::Rex,
+                Ade::Zoes
+            ]
         );
     }
 
@@ -1501,7 +1591,7 @@ mod tests {
         };
         assert_eq!(
             of(Some(Kind::Background)),
-            [Ade::Cmux, Ade::Orca, Ade::Paseo, Ade::Rex]
+            [Ade::Cmux, Ade::Orca, Ade::Paseo, Ade::Rex, Ade::Zoes]
         );
         assert_eq!(
             of(Some(Kind::Ordinary)),
