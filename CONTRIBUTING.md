@@ -21,7 +21,7 @@ For a large change, open an issue first, so we can agree on the approach before 
 
 ## Add an ADE
 
-An ADE fits InstaADE when it has a desktop app on macOS or Windows, or runs in a terminal, and can work on a remote Linux machine. InstaADE opens a sandbox in an ADE in one of five ways:
+An ADE fits InstaADE when it has a desktop app on macOS, Windows or Linux, or runs in a terminal, and can work on a remote Linux machine. InstaADE opens a sandbox in an ADE in one of five ways:
 
 | Way | What the ADE does | Example |
 | --- | --- | --- |

@@ -78,7 +78,7 @@ pub type TerminalOpener = Arc<dyn Fn(&Path, &[String]) -> Result<(), String> + S
 pub type Locator = Arc<dyn Fn(Ade) -> Option<PathBuf> + Send + Sync>;
 /// Checks that the app at a path is the ADE's own (`Ade::verify`).
 pub type Verifier = Arc<dyn Fn(Ade, &Path) -> bool + Send + Sync>;
-/// Says whether a link ADE's app runs on this computer now (`ade::Link::running`).
+/// Says whether a link ADE's app, or Zoes, runs on this computer now (`ade::Link::running`).
 pub type AppRunning = Arc<dyn Fn(Ade) -> bool + Send + Sync>;
 /// Asks an ADE's app at a path about the host with an alias (`ade::SshHost::watch`).
 pub type HostSeer = Arc<dyn Fn(Ade, &Path, &str) -> HostSeen + Send + Sync>;
@@ -1698,6 +1698,7 @@ impl Core {
             verify: Arc::new(|ade: Ade, app: &Path| ade.verify(app)),
             running: Arc::new(|ade: Ade| match ade.open() {
                 Open::Link(l) => (l.running)(),
+                Open::SshHost(h) if h.link.is_some() => ade::zoes::running(),
                 _ => false,
             }),
             launch_wait: LAUNCH_WAIT,
@@ -3493,9 +3494,10 @@ impl Core {
     }
 
     /// Has an SSH host ADE's app at `app` (Zoes) add the host `alias` of the sandbox called
-    /// `name`, then opens the link it gives in that app. The app starts first, since its CLI
-    /// needs the service it runs. Unlike the CLI of a step, this one is waited for, so what went
-    /// wrong is the Open's error. `secret`, the token in the host, is kept out of it.
+    /// `name`, then opens the link it gives in that app, when it gives one. The app starts first
+    /// unless it runs already, since its CLI needs the service it runs. Unlike the CLI of a
+    /// step, this one is waited for, so what went wrong is the Open's error. `secret`, the token
+    /// in the host, is kept out of it.
     async fn link_host(
         self: &Arc<Self>,
         ade: Ade,
@@ -3505,7 +3507,10 @@ impl Core {
         name: String,
         secret: String,
     ) -> Res<()> {
-        self.open_with(account, &app.to_string_lossy(), None)?;
+        // A check that did not finish counts as running: the app is not started twice.
+        if !self.app_running(ade).await.unwrap_or(true) {
+            self.open_with(account, &app.to_string_lossy(), None)?;
+        }
         let (linker, cli_app) = (self.linker.clone(), app.to_path_buf());
         let linked =
             tokio::task::spawn_blocking(move || linker(ade, &cli_app, &alias, &name, &secret))
@@ -3513,7 +3518,8 @@ impl Core {
                 .unwrap_or_else(|_| HostLinked::Failed("The CLI run stopped".into()));
         let what = ade.name();
         match linked {
-            HostLinked::Linked(link) => self.open_with(account, &link, Some(app)),
+            HostLinked::Linked(Some(link)) => self.open_with(account, &link, Some(app)),
+            HostLinked::Linked(None) => Ok(()),
             HostLinked::NotTried(why) => Err(ErrorView::other(format!(
                 "{what} did not add the sandbox: {why}"
             ))),
@@ -7631,7 +7637,8 @@ mod tests {
                     AdeView::new(Ade::Orca, None),
                     AdeView::new(Ade::Paseo, None),
                     AdeView::new(Ade::Herdr, None),
-                    AdeView::new(Ade::Amp, None)
+                    AdeView::new(Ade::Amp, None),
+                    AdeView::new(Ade::Zoes, None)
                 ]
             );
         }
@@ -7641,7 +7648,8 @@ mod tests {
                 vec![
                     AdeView::new(Ade::T3, None),
                     AdeView::new(Ade::Herdr, None),
-                    AdeView::new(Ade::Amp, None)
+                    AdeView::new(Ade::Amp, None),
+                    AdeView::new(Ade::Zoes, None)
                 ]
             );
         }
@@ -16938,6 +16946,11 @@ mod tests {
 
     /// A signed-in core with a Zoes.app here and `linker` in place of Zoes's CLI.
     fn zoes_core(base: &Url, linker: HostLinker) -> ZoesCore {
+        zoes_core_running(base, linker, false)
+    }
+
+    /// `zoes_core`, with Zoes running or not.
+    fn zoes_core_running(base: &Url, linker: HostLinker, running: bool) -> ZoesCore {
         let dir = tempfile::tempdir().unwrap();
         let app = ade::zoes::test_bundle(dir.path(), ade::zoes::BUNDLE_ID, "0.1.92");
         let home = tempfile::tempdir().unwrap();
@@ -16953,7 +16966,18 @@ mod tests {
                 Arc::new(move |ade| (ade == Ade::Zoes).then(|| found.clone())),
                 Arc::new(|ade, path| ade == Ade::Zoes && ade::zoes::verify_with(path, |_| true)),
             )
-            .with_linker(linker),
+            .with_linker(linker)
+            .with_opener(
+                {
+                    let sink = opened.clone();
+                    Arc::new(move |u: &str, app: Option<&Path>| {
+                        sink.lock().unwrap().push(opened_as(u, app));
+                        Ok(())
+                    })
+                },
+                Arc::new(move |ade| ade == Ade::Zoes && running),
+                Duration::from_millis(100),
+            ),
         );
         sign_in_as(&core, base, 7);
         core.update(|i| i.state.set_desktop(Ade::Zoes, Some("0.1.92".into())));
@@ -16990,7 +17014,7 @@ mod tests {
     #[tokio::test]
     async fn open_in_zoes_writes_the_host_adds_it_and_opens_its_link_in_the_app() {
         let (server, base) = cmux_server(zoes_mark()).await;
-        let (linker, asked) = zoes_linker(HostLinked::Linked("zoes://host/h-7f3a".into()));
+        let (linker, asked) = zoes_linker(HostLinked::Linked(Some("zoes://host/h-7f3a".into())));
         let z = zoes_core(&base, linker);
         z.core.refresh(false).await;
         z.core.open_in_ade("m1", Some(Ade::Zoes)).await.unwrap();
@@ -17031,6 +17055,24 @@ mod tests {
         assert_eq!(hosts_of(z.home.path()), hosts);
         assert_eq!(asked.lock().unwrap().len(), 2);
         assert_eq!(z.opened.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_zoes_that_runs_is_not_started_again_and_one_without_a_link_opens_none() {
+        let (_server, base) = cmux_server(zoes_mark()).await;
+        let (linker, asked) = zoes_linker(HostLinked::Linked(None));
+        let z = zoes_core_running(&base, linker, true);
+        z.core.refresh(false).await;
+        z.core.open_in_ade("m1", Some(Ade::Zoes)).await.unwrap();
+        assert_eq!(*z.opened.lock().unwrap(), Vec::<String>::new());
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(z.core.state().error, None);
+        // One that does not run is started, and there is no link to open in it.
+        let (linker, _) = zoes_linker(HostLinked::Linked(None));
+        let z = zoes_core_running(&base, linker, false);
+        z.core.refresh(false).await;
+        z.core.open_in_ade("m1", Some(Ade::Zoes)).await.unwrap();
+        assert_eq!(*z.opened.lock().unwrap(), [z.app.display().to_string()]);
     }
 
     #[tokio::test]

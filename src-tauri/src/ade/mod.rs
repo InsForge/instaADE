@@ -131,9 +131,9 @@ pub struct SshHost {
     /// Open asks it once the app started, and never waits for it. None: the app shows the host
     /// as it likes (Orca, Paseo).
     pub session: Option<ShowSession>,
-    /// Has the desktop app add the host itself, and gives the link that opens the app on it
-    /// (Zoes). Open starts the app, waits for this, and opens the link in the app. None: the
-    /// user adds the host (Orca, Paseo, Rex).
+    /// Has the desktop app add the host itself (Zoes). Open starts the app, waits for this, and
+    /// opens the link it gives in the app, when it gives one. None: the user adds the host
+    /// (Orca, Paseo, Rex).
     pub link: Option<LinkHost>,
 }
 
@@ -147,8 +147,9 @@ pub type LinkHost = fn(&Path, &str, &str, &str) -> HostLinked;
 pub enum HostLinked {
     /// It did not try, for the reason given: no CLI in the app. Nothing reached the sandbox.
     NotTried(&'static str),
-    /// The app has the host, online. The link opens the app on it.
-    Linked(String),
+    /// The app has the host, online. The link, when there is one, opens the app on it: Zoes
+    /// has none off macOS, where Open only starts the app.
+    Linked(Option<String>),
     /// The CLI does not know the command: the app is older than the command.
     NeedsUpdate,
     /// It failed or ran past its limit. Why, in a form that holds no token.
@@ -595,7 +596,10 @@ impl Ade {
     /// link). T3: the app gets no token from a link, so the path `locate` found stands. Orca:
     /// on macOS its identifier and signature, as the app InstaADE starts. Paradev: its
     /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo, Rex
-    /// and Zoes: as Orca (they read the sandbox's host with its token). Herdr and Amp: no app gets the
+    /// and Zoes: as Orca (they read the sandbox's host with its token). Off macOS Zoes is
+    /// unsigned, but InstaADE hands it no token on Open: it writes the token as the alias's user
+    /// in `~/.ssh/config` and passes Zoes the alias only. So, as T3's, the path `locate` found
+    /// stands, when the app and the pocketd beside it exist. Herdr and Amp: no app gets the
     /// token, only the OpenSSH client in the user's terminal, as with Open in Terminal. Herdr
     /// Desktop is checked on its own (`TerminalApp::verify`), and herdr-core, which reads the
     /// host, by its signature at the start of each step of its CLI (`herdr_desktop`).
@@ -1277,8 +1281,14 @@ mod tests {
         assert!(h.link.is_some(), "Zoes adds the host itself");
         assert_eq!(h.setup.map(|s| s("0.1.92")), Some(z.setup_script("0.1.92")));
         assert_eq!(z.ssh_token(), Some(Kind::Background));
-        assert_eq!(z.platforms(), &[Platform::MacOs]);
-        assert_eq!(z.runs_here(), cfg!(target_os = "macos"));
+        assert_eq!(
+            z.platforms(),
+            &[Platform::MacOs, Platform::Windows, Platform::Linux]
+        );
+        assert_eq!(
+            z.runs_here(),
+            cfg!(any(target_os = "macos", windows, target_os = "linux"))
+        );
         assert_eq!(z.missing(), "Zoes is not installed. Install it first.");
     }
 
@@ -1398,7 +1408,14 @@ mod tests {
             assert!(Ade::T3.runs_here() && !Ade::Cmux.runs_here() && !Ade::Paradev.runs_here());
             assert_eq!(
                 local(),
-                vec![Ade::T3, Ade::Orca, Ade::Paseo, Ade::Herdr, Ade::Amp],
+                vec![
+                    Ade::T3,
+                    Ade::Orca,
+                    Ade::Paseo,
+                    Ade::Herdr,
+                    Ade::Amp,
+                    Ade::Zoes
+                ],
                 "no cmux, Paradev or Rex on Windows"
             );
         }
@@ -1406,8 +1423,8 @@ mod tests {
             assert!(Ade::T3.runs_here() && !Ade::Cmux.runs_here() && !Ade::Paradev.runs_here());
             assert_eq!(
                 local(),
-                vec![Ade::T3, Ade::Herdr, Ade::Amp],
-                "T3, Herdr and Amp on Linux"
+                vec![Ade::T3, Ade::Herdr, Ade::Amp, Ade::Zoes],
+                "T3, Herdr, Amp and Zoes on Linux"
             );
         }
     }
@@ -1434,7 +1451,7 @@ mod tests {
                 }
                 Open::Terminal(_) => assert_eq!(a.url_scheme(), "", "{a:?} takes no links"),
                 Open::SshHost(h) => {
-                    // Only an app that adds the host itself has a link to open, with no token.
+                    // Only an app that adds the host itself has a link to open (on macOS), with no token.
                     assert_eq!(a.url_scheme().is_empty(), h.link.is_none(), "{a:?}");
                     // An address the user adds by hand holds no token: ssh reads it from the host.
                     if let Some(address) = h.address {

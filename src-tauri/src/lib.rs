@@ -93,6 +93,11 @@ pub fn run() {
                     if let Some(app) = app {
                         return process::open_in_app(url, app);
                     }
+                    // Linux: a program to start (Zoes), which xdg-open would not run.
+                    #[cfg(target_os = "linux")]
+                    if app.is_none() && std::path::Path::new(url).is_file() {
+                        return process::start_detached(std::path::Path::new(url));
+                    }
                     h.opener()
                         .open_url(url, app.map(|p| p.to_string_lossy().into_owned()))
                         .map_err(|e| e.to_string())

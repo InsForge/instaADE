@@ -94,8 +94,8 @@ Every **Open in** wakes the sandbox first.
   - Installs Rex's server on the sandbox, adds it as an SSH host, copies its address and starts Rex.
   - First time: in Rex, open **Settings** → **Remote Hosts** → **Add Remote Host…**, paste the address as the URL and click **Add**.
   - With **Remote Control** on in Rex (**Settings** → **General**), Open in Rex goes straight to the sandbox's session.
-- **[Zoes](docs/ades.md#zoes-macos)** · macOS · [download](https://github.com/mingo023/zoes)
-  - Adds the sandbox as an SSH host, has Zoes's CLI add it as a host and install its service on the sandbox, then opens it in Zoes. Needs a Zoes with `zoes host add`: update Zoes if **Open in Zoes** says it is too old.
+- **[Zoes](docs/ades.md#zoes)** · macOS, Windows, Linux · [download](https://github.com/mingo023/zoes)
+  - Adds the sandbox as an SSH host, has Zoes's CLI add it as a host and install its service on the sandbox, then opens it in Zoes (on Windows and Linux it starts Zoes, which shows the new host in **Machines**). Needs a Zoes with `zoes host add`, and on Windows Zoes 0.1.94 or later: update Zoes if **Open in Zoes** says it is too old.
   - The first **Open in Zoes** waits for Zoes to install on the sandbox, up to 3 minutes. Nothing to add by hand.
 
 > [!NOTE]
