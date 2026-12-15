@@ -46,7 +46,7 @@ def main():
     sessions = json.loads(out)
     now = int(time.time() * 1000)
     seq = max([s["updatedAt"] for s in sessions] or [0])
-    working = [s for s in sessions if s["status"] == "working" and now - s["updatedAt"] <= STALE_MS]
+    working = [s for s in sessions if s["status"] == "working" and 0 <= now - s["updatedAt"] <= STALE_MS]
     if working:
         n = len(working)
         say(True, f"{n} session{'' if n == 1 else 's'} working", seq)

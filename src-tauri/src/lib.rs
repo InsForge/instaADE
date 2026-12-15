@@ -95,7 +95,8 @@ pub fn run() {
                     }
                     // Linux: a program to start (Zoes), which xdg-open would not run.
                     #[cfg(target_os = "linux")]
-                    if app.is_none() && std::path::Path::new(url).is_file() {
+                    if app.is_none() && url.starts_with('/') && std::path::Path::new(url).is_file()
+                    {
                         return process::start_detached(std::path::Path::new(url));
                     }
                     h.opener()

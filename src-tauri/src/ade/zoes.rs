@@ -351,8 +351,8 @@ enum Cli {
 /// The time limits of `link_host`.
 #[derive(Debug, Clone, Copy)]
 pub struct CliTimes {
-    /// One run of `host add`. It installs pocketd on the sandbox and waits up to 3 minutes for
-    /// the link to come online.
+    /// One run of `host add`. Zoes 0.1.94 installs pocketd on the sandbox and waits up to 3
+    /// minutes for the link to come online; from 0.1.95 it returns at once.
     pub add: Duration,
     /// How long pocketd has to answer after the app started, with a new run each `retry`.
     pub service: Duration,

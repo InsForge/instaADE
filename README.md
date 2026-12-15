@@ -96,7 +96,7 @@ Every **Open in** wakes the sandbox first.
   - With **Remote Control** on in Rex (**Settings** → **General**), Open in Rex goes straight to the sandbox's session.
 - **[Zoes](docs/ades.md#zoes)** · macOS, Windows, Linux · [download](https://github.com/mingo023/zoes)
   - Adds the sandbox as an SSH host, has Zoes's CLI add it as a host and install its service on the sandbox, then opens it in Zoes (on Windows and Linux it starts Zoes, which shows the new host in **Machines**). Needs a Zoes with `zoes host add`, and on Windows Zoes 0.1.94 or later: update Zoes if **Open in Zoes** says it is too old.
-  - The first **Open in Zoes** waits for Zoes to install on the sandbox, up to 3 minutes. Nothing to add by hand.
+  - From Zoes 0.1.95 **Open in Zoes** opens at once and Zoes shows the install on the sandbox. With Zoes 0.1.94 the first Open waits for the install, up to about 3 minutes. Nothing to add by hand.
 
 > [!NOTE]
 > If a sandbox stays awake while cmux, Orca, Paseo or T3 Code is open, update InstaADE to 0.1.14 or later, then open the sandbox from InstaADE again.
