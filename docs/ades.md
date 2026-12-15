@@ -6,7 +6,7 @@ When an ADE's app is installed more than once, such as in both `/Applications` a
 
 Some ADEs get an activity probe in `/usr/local/lib/instabox/activity.d`, which tells instabox when the ADE is busy, so the sandbox sleeps only when it is idle. The ADE's setup installs it. When an ADE's Open runs nothing else on the sandbox (Orca, Paseo), Open also installs or updates its probe in the background, once per sandbox and probe version while InstaADE runs. Open never waits for it, and a failure only goes to the log: the next Open tries again. It does not run while a setup of the same sandbox runs.
 
-After Claude Code signs in on a sandbox, and in the background at each Open in cmux, Orca, Paradev, Herdr or Rex while it is signed in, InstaADE sets `hasCompletedOnboarding` in `~/.claude.json` there, so `claude` in a terminal does not ask to log in again.
+After Claude Code signs in on a sandbox, and in the background at each Open in cmux, Orca, Paradev, Herdr, Rex or Zoes while it is signed in, InstaADE sets `hasCompletedOnboarding` in `~/.claude.json` there, so `claude` in a terminal does not ask to log in again.
 
 When you delete a sandbox in InstaADE while an ADE's action runs on it (a new sandbox, **Open**, **Install**, **Reconnect**, **Terminal**, **Pair again**, **Reinstall** or **No repo? Open a session**), such as Paseo's setup, that action shows no error: the delete cut it on purpose. An error that comes while the delete runs waits for it, and shows only when the delete fails and the sandbox stays. A sandbox deleted elsewhere, such as in the dashboard or on another computer, does not count: InstaADE cannot tell why the connection dropped, so the error shows. The line of a failed **Install**, **Reconnect** or new sandbox, with its **Retry**, goes once the list no longer has the sandbox.
 
@@ -39,10 +39,10 @@ For Orca, Paseo, Rex, a first Paradev setup that Paradev's CLI does not do, and 
 
 InstaADE keeps two SSH tokens for each sandbox, in two keychain entries. Each token lasts 30 days. InstaADE uses the stored one while it has more than a day left, else it makes a new one.
 
-- The **background token** is for an app that stays connected by itself and checks the connection every few seconds: cmux, Orca, Paseo, Herdr Desktop and Rex. When instabox applies background tokens to the sandbox, the connections of this token do not wake the sandbox and do not count as activity. So an idle app does not keep the sandbox awake. An agent at work still keeps it awake, through the ADE's activity probe and the sandbox's terminals and CPU. InstaADE asks for this token with `background: true`. An instabox that does not know background tokens makes an ordinary token. InstaADE then uses that token in its place, and writes this to its log once.
+- The **background token** is for an app that stays connected by itself and checks the connection every few seconds: cmux, Orca, Paseo, Herdr Desktop, Rex and Zoes. When instabox applies background tokens to the sandbox, the connections of this token do not wake the sandbox and do not count as activity. So an idle app does not keep the sandbox awake. An agent at work still keeps it awake, through the ADE's activity probe and the sandbox's terminals and CPU. InstaADE asks for this token with `background: true`. An instabox that does not know background tokens makes an ordinary token. InstaADE then uses that token in its place, and writes this to its log once.
 - The **ordinary token** is for a login that you start: the SSH command in the sandbox's details, **Open in Terminal**, Herdr, Amp, Paradev's host setup (its CLI and its SSH address) and the sign-in of Claude Code or Codex. Its connections wake the sandbox and count as activity.
 
-The SSH host that Orca, Paseo, Herdr Desktop and Rex use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
+The SSH host that Orca, Paseo, Herdr Desktop, Rex and Zoes use holds the background token. An older InstaADE wrote that host with its one token, which is now the ordinary one. The host keeps its alias. Its `User` changes to the background token the next time InstaADE starts, or at the next **Open**. So you do not add the host again in Orca or Paseo.
 
 ## GitHub sign-in
 
@@ -378,6 +378,35 @@ InstaADE never updates or restarts a Rex the sandbox already has: its server may
 Rex reads the host, which holds an SSH token, so InstaADE starts only the real Rex app: Rex in `/Applications` or `~/Applications`. Its bundle identifier must be `com.superlogical.rex`, and `codesign` must find it signed with Superlogical's Developer ID (team `AG92C3PT77`). InstaADE checks this when it looks for Rex, again before it wakes, creates or marks a sandbox for Rex, and again after the wake, right before it makes or loads the token. Rex's app is for macOS 15 and later on Apple silicon. So InstaADE lists Rex only on a Mac with Apple silicon and macOS 15 or later, also when InstaADE's Intel build runs there under Rosetta. It does not list Rex on an Intel Mac, on an older macOS or on Windows.
 
 Rex has no idle probe. Its agents run in terminals of the Rex server on the sandbox, so the sandbox sleeps by its terminals and CPU, as with Herdr. A Rex that stays connected, with idle sessions, does not keep the sandbox awake.
+
+## Zoes
+
+Zoes is a desktop app for coding agents, for macOS, Windows and Linux. Its service, pocketd, runs them, and its CLI, `zoes`, can add a remote Linux machine as a host: it reads the machine's SSH host from `~/.ssh/config`, installs pocketd there over SSH and links to it. Zoes reaches instabox's SSH gateway by itself, so InstaADE forwards nothing. It needs a Zoes with `zoes host add`, and on Windows Zoes 0.1.94 or later.
+
+1. **Install Zoes** wakes the sandbox and installs the [activity probe](#zoess-activity-probe). Nothing else is installed: Zoes installs pocketd when it adds the host.
+2. InstaADE writes the sandbox as a host in `~/.ssh/instabox/config`, the same host as for [Orca](#orca), with the same `Include` line, token renewal and cleanup, and starts Zoes. On Windows and Linux it starts Zoes only when it does not run already, since a second copy would not hand over to the first.
+3. It runs `zoes host add --json --name=<sandbox name> <alias>` with the pocketd of that Zoes. Zoes adds the alias as a host, or takes the host it already has for it, and starts installing pocketd on the sandbox. From Zoes 0.1.95 it returns at once and Zoes shows the install; Zoes 0.1.94 waits for the link to come online, up to 3 minutes, and InstaADE gives one run 200 seconds. It prints `{"id": "...", "name": "...", "link": "<state>"}`. InstaADE runs it again for up to 30 seconds while Zoes's service does not answer yet, since Zoes may still start.
+4. On macOS InstaADE opens `zoes://host/<id>` in that Zoes app, which shows the host in **Settings** → **Machines**. Windows and Linux have no such link: Zoes shows the new host in its **Machines** list by itself, and InstaADE opens nothing more.
+
+**Open in Zoes** does steps 2 to 4, and waits for them: its error is the CLI's last line, without the SSH token, which an ssh error can name. There is no next step to click. When the CLI exits with 2, it does not know the command, and the error says to update Zoes. A host that is online already takes a moment.
+
+**macOS.** Zoes reads the host, which holds an SSH token, so InstaADE starts only the real Zoes app: `Zoes.app`, or `Anywhere.app` from an older install, in `/Applications` or `~/Applications`. Its bundle identifier must be `dev.mingo.anywhere`, and `codesign` must find it signed with team `KK9V7PRPF2`. InstaADE checks this when it looks for Zoes, again before it wakes, creates or marks a sandbox for Zoes, and again after the wake, right before it makes or loads the token. It runs the CLI inside the app that passed, not `/usr/local/bin/zoes`, which can be missing or lead to another copy. The CLI is the pocketd in `Contents/Library/Helpers/AnywhereDaemon.app/Contents/MacOS/pocketd`, started as `zoes`, the name under which it runs the CLI. The version is the app's.
+
+**Windows and Linux.** Zoes comes as an archive (`Zoes-windows-amd64.zip`, `Zoes-linux-amd64.tar.gz`) that you unpack anywhere, so it has no fixed path and no signature. At each launch the app records where it is, and InstaADE reads that, so start Zoes once from where you unpacked it.
+
+- Linux: the `Exec` line of `${XDG_DATA_HOME:-~/.local/share}/applications/dev.mingo.anywhere.desktop`.
+- Windows: the target of the Start Menu shortcut `Zoes.lnk` (`%APPDATA%\Microsoft\Windows\Start Menu\Programs`), which InstaADE reads with Windows PowerShell.
+
+The Zoes it found counts when `pocket-desktop` (`pocket-desktop.exe` on Windows) and the `pocketd` beside it are files. That is all that can be checked of an unsigned app, and it holds no token: InstaADE gives the token to ssh in the host, and Zoes gets the alias only. The version is what `pocketd --version` prints. The CLI is that pocketd, started as `zoes` on Linux and as `pocketd zoes host add …` on Windows, which cannot set the name a program runs under. A Zoes older than 0.1.94 does not know the second form, so Open says to update Zoes.
+
+### Zoes's activity probe
+
+**Install Zoes**, **Reconnect** and **Open in Zoes** add an activity probe in `/usr/local/lib/instabox/activity.d/zoes`, so the sandbox does not sleep while a Zoes agent works. pocketd keeps running its agents after you quit Zoes. The probe runs `~/.zoes/bin/zoes session list --json` against pocketd's socket, `~/.zoes/pocketd.sock`.
+
+- A session whose `status` is `working` and that changed in the last 6 hours keeps the sandbox awake. One stuck in `working` for longer does not.
+- Sessions that wait for you (`needsYou`), are idle or are done let it sleep. So does a sandbox where pocketd does not run: the socket is missing, and the probe does not call the CLI.
+- When the CLI does not answer within 4 seconds, the sandbox sleeps by its terminals and CPU, as without the probe.
+- When the probe cannot be written, such as on a sandbox without `sudo`, the install fails with sudo's error.
 
 ## Several ADEs on one sandbox
 

@@ -11,7 +11,7 @@ export type ViewState =
   | "deleting";
 
 /** An ADE's id. */
-export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp" | "rex";
+export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp" | "rex" | "zoes";
 
 export type ErrorKind =
   | "freeLimit"
@@ -141,7 +141,7 @@ export interface T3SwitchView {
 export interface NextStepView {
   sandboxId: string;
   ade: AdeId;
-  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex). null for Paradev. */
+  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex, Zoes). null for Paradev. */
   alias: string | null;
   /** What the user adds the host by in the app (ssh://<alias> in Paseo and Rex). It holds no token. */
   address: string | null;

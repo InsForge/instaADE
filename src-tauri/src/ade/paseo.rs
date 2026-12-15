@@ -32,6 +32,7 @@ pub const SSH_HOST: SshHost = SshHost {
     address: Some(address),
     setup: Some(setup_script),
     session: None,
+    link: None,
 };
 
 /// The port the daemon listens on, on the sandbox's loopback only. Paseo's SSH transport
