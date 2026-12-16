@@ -1,9 +1,11 @@
+import type { PhoneAde } from "./PhonePairing";
 import { useEffect, useId, useState } from "react";
 import {
   agentSignIn,
   agentStatus,
   openSsh,
   openInT3Web,
+  openOpenCodeWeb,
   openT3Server,
   pause,
   reinstallT3,
@@ -44,7 +46,7 @@ interface Props {
   onChooseRepo: (id: string) => void;
   onDelete: (s: SandboxView) => void;
   /** Opens the dialog that pairs T3 Code's mobile app with the sandbox. */
-  onPhone: (s: SandboxView) => void;
+  onPhone: (s: SandboxView, ade: PhoneAde) => void;
 }
 
 export function formatMinutes(m: number): string {
@@ -118,6 +120,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
   const paired = !!ade && pairs(ade) && has && s.connected;
   // A browser or a phone pairs with the sandbox's published port: it needs T3 there, not a pairing from here.
   const web = ade === "t3" && has;
+  // OpenCode's server takes a browser or a phone by a pairing link for its published port.
+  const openCodeWeb = ade === "opencode" && has;
   const running = s.state === "running";
   const sizeId = useId();
   const sleepId = useId();
@@ -359,7 +363,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
             )}
           </section>
 
-          {(paired || web) && (
+          {(paired || web || openCodeWeb) && (
             <div className="pair">
               {web && (
                 <>
@@ -369,7 +373,17 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                   <button className="btn md" onClick={() => run(() => openT3Server(s.id))}>
                     Open T3 server in browser
                   </button>
-                  <button className="btn md" onClick={() => onPhone(s)}>
+                  <button className="btn md" onClick={() => onPhone(s, "t3")}>
+                    Pair a phone
+                  </button>
+                </>
+              )}
+              {openCodeWeb && (
+                <>
+                  <button className="btn md" onClick={() => run(() => openOpenCodeWeb(s.id))}>
+                    Open OpenCode in browser
+                  </button>
+                  <button className="btn md" onClick={() => onPhone(s, "opencode")}>
                     Pair a phone
                   </button>
                 </>

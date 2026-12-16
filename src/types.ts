@@ -11,7 +11,7 @@ export type ViewState =
   | "deleting";
 
 /** An ADE's id. */
-export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp" | "rex";
+export type AdeId = "t3" | "cmux" | "orca" | "paradev" | "paseo" | "herdr" | "amp" | "rex" | "opencode";
 
 export type ErrorKind =
   | "freeLimit"
@@ -48,7 +48,7 @@ export interface SandboxView {
   name: string;
   state: ViewState;
   size: string;
-  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr, Amp and Rex never set it. */
+  /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr, Amp, Rex and OpenCode never set it. */
   connected: boolean;
   /** The ADEs set up on the sandbox (its mark), in the order they were added. */
   ades: AdeId[];
@@ -120,15 +120,16 @@ export interface OldAppView {
 }
 
 /**
- * A new pairing for T3 Code's mobile app (Rust: `app::PhonePairingView`): the server URL and the
- * code to type in, or the QR code of the pairing URL to scan. Returned by t3PhonePairing only,
- * never part of the app's state.
+ * A new pairing for T3 Code's mobile app, or for OpenCode in a phone's browser (Rust:
+ * `app::PhonePairingView`): the server URL and the code to type in, or the QR code of the pairing
+ * URL to scan. Returned by t3PhonePairing and openCodePhonePairing only, never part of the app's
+ * state.
  */
 export interface PhonePairingView {
-  /** The published T3 port, https://3774-<id>.<domain>. */
+  /** The published port of T3 or OpenCode, https://3774-<id>.<domain> or https://49374-<id>.<domain>. */
   serverUrl: string;
   code: string;
-  /** <serverUrl>/pair#token=<code>, which the QR code holds. */
+  /** <serverUrl>/pair#token=<code> (T3) or <serverUrl>/auth/connect/<code> (OpenCode), which the QR code holds. */
   pairingUrl: string;
   /** An SVG image of the QR code. */
   qrSvg: string;
@@ -158,7 +159,7 @@ export interface T3SwitchView {
 export interface NextStepView {
   sandboxId: string;
   ade: AdeId;
-  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex). null for Paradev. */
+  /** The alias of the sandbox's SSH host (Orca, Paseo, Herdr Desktop, Rex, OpenCode). null for Paradev. */
   alias: string | null;
   /** What the user adds the host by in the app (ssh://<alias> in Paseo and Rex). It holds no token. */
   address: string | null;

@@ -61,7 +61,7 @@ if (adeError) {
   }
 }
 
-/** Every ADE a Mac can have. The shared fixture has no Paradev, Paseo, Herdr, Amp or Rex. */
+/** Every ADE a Mac can have. The shared fixture has no Paradev, Paseo, Herdr, Amp, Rex or OpenCode. */
 const ADES = [
   ...fixture.ades,
   { id: "paradev", name: "Paradev", shortName: "Paradev", version: "2.0.11", downloadUrl: "https://github.com/paradevai/paradev/releases/latest", app: null },
@@ -69,6 +69,7 @@ const ADES = [
   { id: "herdr", name: "Herdr", shortName: "Herdr", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse", app: null },
   { id: "amp", name: "Amp", shortName: "Amp", version: "OpenSSH 10.3p1", downloadUrl: "https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse", app: null },
   { id: "rex", name: "Rex", shortName: "Rex", version: "1.0.0", downloadUrl: "https://superlogical.com/rex", app: null },
+  { id: "opencode", name: "OpenCode", shortName: "OpenCode", version: "2.5.1", downloadUrl: "https://opencode.ai/download", app: null },
 ] as AdeView[];
 
 /** `?step=paradev-repo` shows Paradev's repo step on dev-workspace, as on a new sandbox: Sign in
@@ -211,6 +212,7 @@ function connected(id: string, ade: AdeId) {
   const alias = `instabox-${sandbox.name}`;
   if (ade === "orca") showStep({ sandboxId: id, ade, alias, address: null, seen: null, kind: null, repo: null });
   if (ade === "paseo" || ade === "rex") showStep({ sandboxId: id, ade, alias, address: `ssh://${alias}`, seen: null, kind: null, repo: null });
+  if (ade === "opencode") showStep({ sandboxId: id, ade, alias, address: alias, seen: null, kind: null, repo: null });
 }
 
 // ---- Amp orbs: `?orbs=setup`, `signin` or `connected` on a paid plan, `free` on the Free plan ----
@@ -393,7 +395,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "connect_sandbox": {
       const sandbox = state.sandboxes.find((s) => s.id === args.id);
       const ade = args.ade;
-      if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr" && ade !== "amp" && ade !== "rex")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
+      if (!sandbox || (ade !== "t3" && ade !== "cmux" && ade !== "orca" && ade !== "paradev" && ade !== "paseo" && ade !== "herdr" && ade !== "amp" && ade !== "rex" && ade !== "opencode")) throw { kind: "other", message: "Unknown sandbox or ADE in this preview." };
       connected(sandbox.id, ade);
       break;
     }

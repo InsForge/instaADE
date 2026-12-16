@@ -1,6 +1,7 @@
+import type { PhoneAde } from "./PhonePairing";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { openInT3Web, openSsh, openT3Server, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
+import { openInT3Web, openOpenCodeWeb, openSsh, openT3Server, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
@@ -25,7 +26,7 @@ interface Props {
   /** Opens the Amp orbs page. */
   onOrbs: () => void;
   /** Opens the dialog that pairs T3 Code's mobile app with the sandbox. */
-  onPhone: (s: SandboxView) => void;
+  onPhone: (s: SandboxView, ade: PhoneAde) => void;
   onClose: () => void;
 }
 
@@ -139,6 +140,8 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
   const paired = !!ade && pairs(ade) && has && s.connected;
   // A browser or a phone pairs with the sandbox's published port: it needs T3 there, not a pairing from here.
   const web = ade === "t3" && has;
+  // OpenCode's server takes a browser or a phone by a pairing link for its published port.
+  const openCodeWeb = ade === "opencode" && has;
   const copySsh = () => {
     close(true);
     // The command is asked for only now: each new one may mint a 30-day token.
@@ -193,7 +196,23 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
             disabled={busy}
             onClick={() => {
               close(true);
-              onPhone(s);
+              onPhone(s, "t3");
+            }}
+          >
+            Pair a phone
+          </Item>
+        </>
+      )}
+      {openCodeWeb && (
+        <>
+          <Item disabled={busy} onClick={() => act(() => openOpenCodeWeb(s.id))}>
+            Open OpenCode in browser
+          </Item>
+          <Item
+            disabled={busy}
+            onClick={() => {
+              close(true);
+              onPhone(s, "opencode");
             }}
           >
             Pair a phone

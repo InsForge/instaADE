@@ -282,6 +282,8 @@ pub fn run() {
             commands::open_in_t3_web,
             commands::open_t3_server,
             commands::t3_phone_pairing,
+            commands::open_opencode_web,
+            commands::opencode_phone_pairing,
             commands::copy_t3_switch_url,
             commands::close_t3_switch,
             commands::dismiss_next_step,

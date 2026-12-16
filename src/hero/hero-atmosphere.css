@@ -122,6 +122,13 @@
     linear-gradient(#17121c 0%, #0e0b12 65%, #000 100%);
 }
 
+/* OpenCode's mark: near-black and grey, lit from above. */
+.hero-atmosphere[data-theme='opencode'] {
+  background:
+    radial-gradient(ellipse 70% 90% at 50% -20%, #ffffff1f 0%, #5a58581a 45%, transparent 80%),
+    linear-gradient(#1c1818 0%, #131010 65%, #000 100%);
+}
+
 .paradev-pixels {
   position: relative;
   width: 100%;

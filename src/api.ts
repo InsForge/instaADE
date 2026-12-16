@@ -58,6 +58,10 @@ export const openInT3Web = (id: string) => invoke<void>("open_in_t3_web", { id }
 export const openT3Server = (id: string) => invoke<void>("open_t3_server", { id });
 /** A new pairing for T3 Code's mobile app: the server URL, the code and a QR code. */
 export const t3PhonePairing = (id: string) => invoke<PhonePairingView>("t3_phone_pairing", { id });
+/** Opens OpenCode's server on the sandbox in the browser, signed in by a new pairing link. */
+export const openOpenCodeWeb = (id: string) => invoke<void>("open_opencode_web", { id });
+/** A new pairing link of OpenCode on the sandbox for a phone, with its QR code. */
+export const openCodePhonePairing = (id: string) => invoke<PhonePairingView>("opencode_phone_pairing", { id });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });
 export const deleteSandbox = (id: string) => invoke<void>("delete", { id });

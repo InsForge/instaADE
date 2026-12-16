@@ -158,6 +158,19 @@ pub async fn t3_phone_pairing(core: Shared<'_>, id: String) -> Res<PhonePairingV
     core.inner().clone().t3_phone_pairing(&id).await
 }
 
+/// Opens OpenCode's server on the sandbox in the browser, signed in by a new pairing link.
+#[tauri::command]
+pub async fn open_opencode_web(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().open_opencode_web(&id).await
+}
+
+/// A new pairing link of OpenCode on the sandbox for a phone: the server URL, the link and a QR
+/// code.
+#[tauri::command]
+pub async fn opencode_phone_pairing(core: Shared<'_>, id: String) -> Res<PhonePairingView> {
+    core.inner().clone().opencode_phone_pairing(&id).await
+}
+
 /// Copies a new pairing URL of the sandbox's T3 proxy, for T3 Code's Add route (the T3 switch
 /// guide). It is cleared from the clipboard a minute later.
 #[tauri::command]

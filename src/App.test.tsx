@@ -1545,11 +1545,11 @@ test("a new sandbox in cmux mode sets cmux up", async () => {
 
 /** The next step the back end puts on sandbox `sandboxId` named `name` in `ade`, while the
  * switcher picks `cameIn` (null: No ADE), at first its own ADE. */
-const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "paradev" | "rex", cameIn: AdeId | null = ade): NextStepView => ({
+const stepOf = (sandboxId: string, name: string, ade: "orca" | "paseo" | "paradev" | "rex" | "opencode", cameIn: AdeId | null = ade): NextStepView => ({
   sandboxId,
   ade,
   alias: ade === "paradev" ? null : `instabox-${name}`,
-  address: ade === "paseo" || ade === "rex" ? `ssh://instabox-${name}` : null,
+  address: ade === "paseo" || ade === "rex" ? `ssh://instabox-${name}` : ade === "opencode" ? `instabox-${name}` : null,
   seen: null,
   kind: null,
   repo: null,
@@ -1563,7 +1563,7 @@ const leaves =
 /** Answers a create of dev-2 the way the back end does: the new sandbox is listed, with its
  * next step. */
 const createsDev2 =
-  (ade: "orca" | "paseo" | "paradev" | "rex"): Answer =>
+  (ade: "orca" | "paseo" | "paradev" | "rex" | "opencode"): Answer =>
   () =>
     act(() =>
       emit({
@@ -2342,6 +2342,120 @@ test("Rex rows: Connect sets it up and its sandbox says where to add the host, O
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
   await openMenu("dev-1");
   expect(menuItems()[0]).toBe("Install Rex");
+});
+
+// ---- OpenCode ----
+
+const opencodeAde: AdeView = {
+  id: "opencode",
+  name: "OpenCode",
+  shortName: "OpenCode",
+  version: "2.5.1",
+  downloadUrl: "https://opencode.ai/download",
+  app: null,
+};
+
+test("OpenCode in the switcher: its own entry, look and saved pick", async () => {
+  show({ ades: [t3Ade, rexAde, opencodeAde] }, [{}, { id: "b", name: "web", ades: ["opencode"], connected: false }]);
+  await screen.findByText("dev-1");
+  await userEvent.click(switcher());
+  const items = within(screen.getByRole("menu", { name: "Open sandboxes in" })).getAllByRole("menuitemradio");
+  expect(items.map((b) => b.textContent)).toEqual([
+    "No ADE" + "Sandboxes only, with SSH",
+    "T3 Code" + "0.1.10 on this Mac · on 1 sandbox",
+    "Rex" + "1.0.0 on this Mac",
+    "OpenCode" + "2.5.1 on this Mac · on 1 sandbox",
+  ]);
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /OpenCode/ }));
+  expect(localStorage.getItem(modeKey("alex"))).toBe("opencode");
+  expect(popover().dataset.mode).toBe("opencode");
+  expect(theme()).toBe("opencode");
+  expect(switcher().getAttribute("aria-label")).toBe("ADE: OpenCode. Switch ADE");
+});
+
+test("OpenCode rows: Connect sets it up and its sandbox says where to add the SSH server, Open too", async () => {
+  picked("opencode");
+  show(
+    { ades: [t3Ade, opencodeAde] },
+    [
+      { id: "a", name: "dev-1", ades: ["t3"] },
+      // OpenCode pairs nothing from here, so a sandbox with it is not "connected".
+      { id: "b", name: "web", ades: ["opencode"], connected: false },
+    ],
+    {
+      connect_sandbox: leaves(stepOf("a", "dev-1", "opencode")),
+      open_in_t3: leaves(stepOf("a", "dev-1", "opencode"), stepOf("b", "web", "opencode")),
+    },
+  );
+  await screen.findByText("dev-1");
+  const connect = within(rowOf("dev-1")).getByRole("button", { name: "Connect" });
+  expect(connect.title).toBe("Connect to OpenCode");
+  const web = within(rowOf("web"));
+  expect(web.getByRole("img", { name: "OpenCode" })).toBeTruthy();
+  expect(web.queryByRole("button", { name: "Connect" })).toBeNull();
+  await userEvent.click(connect);
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "opencode" });
+  const step = await within(rowOf("dev-1")).findByRole("region", { name: "Add instabox-dev-1 in OpenCode" });
+  expect(within(step).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+    "Open Settings → Server → Add server → Add SSH server",
+    "Enter instabox-dev-1 and click Add server",
+  ]);
+  expect(within(step).getByRole("button", { name: "Copy host name" }).title).toBe("instabox-dev-1");
+
+  // Details open it in OpenCode and say where to add it.
+  await userEvent.click(screen.getByText("web"));
+  await userEvent.click(screen.getByRole("button", { name: "Open in OpenCode" }));
+  expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "opencode" });
+  expect(await screen.findByRole("region", { name: "Add instabox-web in OpenCode" })).toBeTruthy();
+});
+
+const OPENCODE_PHONE = {
+  serverUrl: "https://49374-b.instabox.tech",
+  code: "Zq8_xYz-0123456789abcdefghij",
+  pairingUrl: "https://49374-b.instabox.tech/auth/connect/Zq8_xYz-0123456789abcdefghij",
+  qrSvg: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+  expiresMinutes: 5,
+};
+
+test("OpenCode opens in a browser and pairs a phone by a link, from the menu and the details", async () => {
+  picked("opencode");
+  show({ ades: [t3Ade, opencodeAde] }, [{ id: "a", name: "dev-1", ades: ["t3"] }, { id: "b", name: "web", ades: ["opencode"], connected: false }], {
+    opencode_phone_pairing: () => OPENCODE_PHONE,
+  });
+  await screen.findByText("web");
+  // Only a sandbox with OpenCode offers them, and never T3's.
+  await openMenu("dev-1");
+  expect(menuItems()).not.toContain("Open OpenCode in browser");
+  expect(menuItems()).not.toContain("Pair a phone");
+  await userEvent.keyboard("{Escape}");
+  await openMenu("web");
+  expect(menuItems()).toEqual(expect.arrayContaining(["Open OpenCode in browser", "Pair a phone"]));
+  expect(menuItems()).not.toContain("Open in app.t3.codes");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Open OpenCode in browser" }));
+  expect(invoke).toHaveBeenCalledWith("open_opencode_web", { id: "b" });
+  await userEvent.click(screen.getByText("web"));
+  await userEvent.click(screen.getByRole("button", { name: "Open OpenCode in browser" }));
+  expect(calls("open_opencode_web")).toHaveLength(2);
+  await userEvent.click(screen.getByRole("button", { name: "Pair a phone" }));
+  const dialog = await screen.findByRole("dialog", { name: "Pair a phone with web" });
+  expect(await within(dialog).findByRole("img", { name: "QR code to pair a phone with web" })).toBeTruthy();
+  expect(within(dialog).getByLabelText("Pairing link").textContent).toBe(OPENCODE_PHONE.pairingUrl);
+  expect(within(dialog).queryByLabelText("Pairing code")).toBeNull();
+  expect(calls("opencode_phone_pairing")).toEqual([["opencode_phone_pairing", { id: "b" }]]);
+  expect(calls("t3_phone_pairing")).toHaveLength(0);
+  await userEvent.click(within(dialog).getByRole("button", { name: "New link" }));
+  await within(dialog).findByLabelText("Pairing link");
+  expect(calls("opencode_phone_pairing")).toHaveLength(2);
+  await userEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(JSON.stringify(shown)).not.toContain(OPENCODE_PHONE.code);
+});
+
+test("a new sandbox in OpenCode mode says InstaADE installs the server and OpenCode adds it", async () => {
+  picked("opencode");
+  show({ ades: [t3Ade, opencodeAde], tier: "pro" }, [{}], { create_sandbox: createsDev2("opencode") });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  expect(screen.getByText("Installs the OpenCode server on the sandbox and opens OpenCode, where you add the sandbox once.")).toBeTruthy();
 });
 
 test("a new sandbox in Rex mode says InstaADE installs the server and Rex adds the host", async () => {

@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+# instabox activity probe for OpenCode (the instabox idle-suspend contract). instabox-guest-agent
+# runs it as the machine user (UID 1000) with a 5 s timeout and reads one JSON line:
+#   {"busy": bool, "reason": "..."}
+# A failure or a timeout counts as idle on the server, which then goes by tty and cpu.
+#
+# OpenCode's server runs its agents without a terminal, so once the desktop app quits (or only
+# stays connected over SSH) the tty signal misses them. This asks the server InstaADE runs (the
+# opencode-instabox service, `opencode serve --service`) which sessions run now, and for each,
+# whether it waits on a person: a pending permission request or question (a form) is idle like
+# Paseo's, so a forgotten question does not keep the machine up forever.
+#
+# The server writes its address, process and password to its registration file at every start.
+# The probe sends the password only to a loopback address, follows no redirect, and never
+# prints it.
+import base64
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# The probe answers within this long, inside the guest's 5 s.
+BUDGET = 4.0
+LOOPBACK = re.compile(r"^http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}$")
+
+
+def say(busy, reason):
+    print(json.dumps({"busy": busy, "reason": reason}))
+
+
+def plural(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def registration():
+    path = os.environ.get("INSTABOX_OPENCODE_STATE")  # tests only
+    if not path:
+        state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.environ["HOME"], ".local/state")
+        path = os.path.join(state, "opencode", "service.json")
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+class Server:
+    def __init__(self, url, password, deadline):
+        self.url = url
+        token = base64.b64encode(f"opencode:{password}".encode()).decode()
+        self.auth = f"Basic {token}"
+        self.deadline = deadline
+
+    def get(self, path):
+        timeout = max(self.deadline - time.monotonic(), 0.01)
+        req = urllib.request.Request(self.url + path, headers={"Authorization": self.auth})
+        try:
+            with OPENER.open(req, timeout=timeout) as r:
+                return json.load(r)["data"]
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"GET {path.split('/')[2]} answered {e.code}") from None
+
+    def waits(self, session):
+        sid = urllib.parse.quote(session, safe="")
+        return bool(self.get(f"/api/session/{sid}/permission")) or bool(
+            self.get(f"/api/session/{sid}/form")
+        )
+
+
+def verdict(deadline):
+    reg = registration()
+    if not reg or not alive(reg.get("pid")):
+        return False, "no opencode server"
+    url, password = reg.get("url"), reg.get("password")
+    if not isinstance(url, str) or not LOOPBACK.match(url) or not isinstance(password, str):
+        raise RuntimeError("the opencode registration is not a loopback server with a password")
+    server = Server(url, password, deadline)
+    try:
+        active = server.get("/api/session/active")
+    except urllib.error.URLError:
+        # Registered and alive, yet not answering: it starts or stops.
+        return False, "opencode server does not answer"
+    if not active:
+        return False, "no sessions working"
+    working = [s for s in sorted(active) if not server.waits(s)]
+    if working:
+        kinds = sorted({str((active[s] or {}).get("type", "?")) for s in working})
+        return True, f"{plural(len(working), 'session')} working ({','.join(kinds)})"
+    return False, f"{plural(len(active), 'session')} waiting for the user"
+
+
+def main():
+    busy, reason = verdict(time.monotonic() + BUDGET)
+    say(busy, reason)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001: any failure is the probe's failure
+        print(f"opencode probe: {e}", file=sys.stderr)
+        sys.exit(1)

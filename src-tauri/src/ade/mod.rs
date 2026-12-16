@@ -6,6 +6,7 @@ pub mod amp;
 pub mod cmux;
 pub mod herdr;
 pub mod herdr_desktop;
+pub mod opencode;
 pub mod orca;
 pub mod paradev;
 pub mod paseo;
@@ -31,6 +32,7 @@ pub const ALL: &[Ade] = &[
     Ade::Herdr,
     Ade::Amp,
     Ade::Rex,
+    Ade::OpenCode,
 ];
 
 /// Exit code of every ADE's setup script when the ADE is busy and its update waits.
@@ -39,7 +41,7 @@ pub const SETUP_EXIT_BUSY: i32 = 3;
 /// Where an ADE's setup puts its idle probe. instabox-guest-agent runs every file here.
 pub const ACTIVITY_DIR: &str = "/usr/local/lib/instabox/activity.d";
 
-/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`) is its JSON form and an entry of a connected sandbox's mark.
+/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`, `opencode`) is its JSON form and an entry of a connected sandbox's mark.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Ade {
@@ -52,6 +54,8 @@ pub enum Ade {
     Herdr,
     Amp,
     Rex,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 /// A platform the desktop side of an ADE runs on.
@@ -446,6 +450,7 @@ impl Ade {
             Ade::Herdr => herdr::ID,
             Ade::Amp => amp::ID,
             Ade::Rex => rex::ID,
+            Ade::OpenCode => opencode::ID,
         }
     }
 
@@ -460,6 +465,7 @@ impl Ade {
             Ade::Herdr => herdr::NAME,
             Ade::Amp => amp::NAME,
             Ade::Rex => rex::NAME,
+            Ade::OpenCode => opencode::NAME,
         }
     }
 
@@ -474,6 +480,7 @@ impl Ade {
             Ade::Herdr => herdr::SHORT_NAME,
             Ade::Amp => amp::SHORT_NAME,
             Ade::Rex => rex::SHORT_NAME,
+            Ade::OpenCode => opencode::SHORT_NAME,
         }
     }
 
@@ -487,6 +494,7 @@ impl Ade {
             Ade::Herdr => herdr::PLATFORMS,
             Ade::Amp => amp::PLATFORMS,
             Ade::Rex => rex::PLATFORMS,
+            Ade::OpenCode => opencode::PLATFORMS,
         }
     }
 
@@ -508,6 +516,7 @@ impl Ade {
             Ade::Herdr => herdr::DOWNLOAD_URL,
             Ade::Amp => amp::DOWNLOAD_URL,
             Ade::Rex => rex::DOWNLOAD_URL,
+            Ade::OpenCode => opencode::DOWNLOAD_URL,
         }
     }
 
@@ -522,6 +531,7 @@ impl Ade {
             Ade::Herdr => herdr::URL_SCHEME,
             Ade::Amp => amp::URL_SCHEME,
             Ade::Rex => rex::URL_SCHEME,
+            Ade::OpenCode => opencode::URL_SCHEME,
         }
     }
 
@@ -539,6 +549,7 @@ impl Ade {
             Ade::Herdr => herdr::locate(),
             Ade::Amp => amp::locate(),
             Ade::Rex => rex::locate(),
+            Ade::OpenCode => opencode::locate(),
         }
     }
 
@@ -554,6 +565,7 @@ impl Ade {
             Ade::Herdr => herdr::version(path),
             Ade::Amp => amp::version(path),
             Ade::Rex => rex::version(path),
+            Ade::OpenCode => opencode::version(path),
         }
     }
 
@@ -577,6 +589,7 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => true,
             Ade::Rex => rex::verify(path),
+            Ade::OpenCode => opencode::verify(path),
         }
     }
 
@@ -609,6 +622,7 @@ impl Ade {
             Ade::Herdr => herdr::parse_version(out),
             Ade::Amp => amp::parse_version(out),
             Ade::Rex => None,
+            Ade::OpenCode => None,
         }
     }
 
@@ -624,6 +638,7 @@ impl Ade {
             Ade::Herdr => false,
             Ade::Amp => false,
             Ade::Rex => false,
+            Ade::OpenCode => false,
         }
     }
 
@@ -643,6 +658,7 @@ impl Ade {
             Ade::Herdr => Some(herdr::VERSION_SCRIPT),
             Ade::Amp => Some(amp::VERSION_SCRIPT),
             Ade::Rex => None,
+            Ade::OpenCode => None,
         }
     }
 
@@ -664,6 +680,7 @@ impl Ade {
             Ade::Herdr => herdr::SETUP_SCRIPT.to_string(),
             Ade::Amp => amp::SETUP_SCRIPT.to_string(),
             Ade::Rex => rex::setup_script(version),
+            Ade::OpenCode => opencode::setup_script(version),
         }
     }
 
@@ -681,6 +698,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::OpenCode => None,
         }
     }
 
@@ -696,6 +714,7 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => true,
             Ade::Rex => true,
+            Ade::OpenCode => true,
         }
     }
 
@@ -711,6 +730,7 @@ impl Ade {
             Ade::Herdr => false,
             Ade::Amp => false,
             Ade::Rex => false,
+            Ade::OpenCode => false,
         }
     }
 
@@ -725,6 +745,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::OpenCode => None,
         }
     }
 
@@ -740,6 +761,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::OpenCode => Some(opencode::PROBE),
         }
     }
 
@@ -756,11 +778,13 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::OpenCode => Some(opencode::OPEN_PROBE),
         }
     }
 
     /// True when the user runs agents such as Claude Code in a terminal on the sandbox through
-    /// the ADE, so their first-run setup shows there. T3 and Paseo run the agents themselves.
+    /// the ADE, so their first-run setup shows there. T3, Paseo and OpenCode run the agents
+    /// themselves.
     /// Amp's terminal runs Amp, its own agent, and no shell.
     pub fn agents_in_terminal(self) -> bool {
         match self {
@@ -772,6 +796,7 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => false,
             Ade::Rex => true,
+            Ade::OpenCode => false,
         }
     }
 
@@ -791,11 +816,12 @@ impl Ade {
             Ade::Herdr => Open::Terminal(herdr::TERMINAL),
             Ade::Amp => Open::Terminal(amp::TERMINAL),
             Ade::Rex => Open::SshHost(rex::SSH_HOST),
+            Ade::OpenCode => Open::SshHost(opencode::SSH_HOST),
         }
     }
 
     /// Which SSH token of the sandbox the ADE gets. Background for an app that stays connected
-    /// on its own and sends heartbeats (cmux, Orca, Paseo, Rex), so an idle app does not keep the
+    /// on its own and sends heartbeats (cmux, Orca, Paseo, Rex, OpenCode), so an idle app does not keep the
     /// sandbox awake. Ordinary for a login the user starts in a terminal (Herdr, Amp) and for
     /// Paradev, whose host reaches Paradev through its relay and uses the SSH address only to
     /// be set up. None: the ADE pairs and gets no token (T3). A terminal ADE's own app (Herdr
@@ -810,6 +836,7 @@ impl Ade {
             Ade::Herdr => Some(Kind::Ordinary),
             Ade::Amp => Some(Kind::Ordinary),
             Ade::Rex => Some(Kind::Background),
+            Ade::OpenCode => Some(Kind::Background),
         }
     }
 
@@ -923,7 +950,8 @@ mod tests {
                 Ade::Paseo,
                 Ade::Herdr,
                 Ade::Amp,
-                Ade::Rex
+                Ade::Rex,
+                Ade::OpenCode
             ]
         );
         assert_eq!(Ade::default(), Ade::T3);
@@ -935,6 +963,7 @@ mod tests {
         assert_eq!(Ade::from_id("herdr"), Some(Ade::Herdr));
         assert_eq!(Ade::from_id("amp"), Some(Ade::Amp));
         assert_eq!(Ade::from_id("rex"), Some(Ade::Rex));
+        assert_eq!(Ade::from_id("opencode"), Some(Ade::OpenCode));
         assert_eq!(Ade::from_id("superset"), None, "one entry, by its new name");
         assert_eq!(Ade::from_id("other"), None);
         assert_eq!(Ade::from_id(""), None);
@@ -1202,6 +1231,60 @@ mod tests {
     }
 
     #[test]
+    fn opencode_parts() {
+        let o = Ade::OpenCode;
+        assert_eq!(
+            (o.id(), o.name(), o.short_name()),
+            ("opencode", "OpenCode", "OpenCode")
+        );
+        assert_eq!(o.download_url(), "https://opencode.ai/download");
+        assert_eq!(
+            o.url_scheme(),
+            "",
+            "OpenCode's links open folders and sessions, not servers"
+        );
+        // Like Paseo: InstaADE runs OpenCode's server, which the app finds over SSH, and keeps
+        // no version in step at Open, so there is nothing to reinstall.
+        assert!(!o.pins_local_version());
+        assert!(!o.reinstalls());
+        assert_eq!(
+            o.port(),
+            None,
+            "the app reaches the server over SSH; nothing is published for it"
+        );
+        assert_eq!(o.version_script(), None);
+        assert_eq!(o.stop_script(), None);
+        assert_eq!(o.probe(), Some(opencode::PROBE));
+        assert_eq!(
+            o.probe().map(|p| p.path()).as_deref(),
+            Some("/usr/local/lib/instabox/activity.d/opencode")
+        );
+        // Open runs nothing else on the sandbox, so it brings the probe up to date.
+        assert_eq!(o.probe_on_open(), Some(opencode::OPEN_PROBE));
+        assert!(!o.agents_in_terminal(), "OpenCode runs its agents itself");
+        assert_eq!(o.parse_version("opencode v2.5.1"), None);
+        assert_eq!(o.refresh_script(), None);
+        assert!(o.setup_current(""));
+        assert!(!o.pairing_needs_setup("2.5.1", Some("2.5.1")));
+        assert_eq!(o.setup_script("2.5.1"), opencode::setup_script("2.5.1"));
+        let Open::SshHost(h) = o.open() else {
+            panic!("OpenCode opens through an SSH host")
+        };
+        assert!(h.watch.is_none(), "OpenCode cannot be asked about a host");
+        assert!(h.session.is_none());
+        // Add SSH server takes the alias as it is: OpenCode hands it to ssh.
+        assert_eq!(
+            h.address.map(|a| a("instabox-x")).as_deref(),
+            Some("instabox-x")
+        );
+        assert_eq!(h.setup.map(|s| s("2.5.1")), Some(o.setup_script("2.5.1")));
+        assert_eq!(o.ssh_token(), Some(Kind::Background));
+        assert_eq!(o.platforms(), &[Platform::MacOs]);
+        assert_eq!(o.runs_here(), cfg!(target_os = "macos"));
+        assert_eq!(o.missing(), "OpenCode is not installed. Install it first.");
+    }
+
+    #[test]
     fn herdr_parts() {
         let h = Ade::Herdr;
         assert_eq!(
@@ -1355,7 +1438,13 @@ mod tests {
                     assert_eq!(a.url_scheme(), "", "{a:?} takes no links");
                     // An address the user adds by hand holds no token: ssh reads it from the host.
                     if let Some(address) = h.address {
-                        assert_eq!(address("instabox-x"), "ssh://instabox-x", "{a:?}");
+                        // OpenCode's Add SSH server takes a host name, not a URL.
+                        let want = if *a == Ade::OpenCode {
+                            "instabox-x"
+                        } else {
+                            "ssh://instabox-x"
+                        };
+                        assert_eq!(address("instabox-x"), want, "{a:?}");
                     }
                 }
                 Open::Host(h) => {
@@ -1463,13 +1552,13 @@ mod tests {
     }
 
     #[test]
-    fn only_orca_and_paseo_install_their_probe_on_open_for_now() {
+    fn only_orca_paseo_and_opencode_install_their_probe_on_open_for_now() {
         let on_open: Vec<Ade> = ALL
             .iter()
             .copied()
             .filter(|a| a.probe_on_open().is_some())
             .collect();
-        assert_eq!(on_open, [Ade::Orca, Ade::Paseo]);
+        assert_eq!(on_open, [Ade::Orca, Ade::Paseo, Ade::OpenCode]);
         for a in on_open {
             // The probe its setup installs, for an ADE whose Open runs nothing on the sandbox.
             assert_eq!(a.probe_on_open().map(|o| o.probe), a.probe());
@@ -1501,7 +1590,7 @@ mod tests {
         };
         assert_eq!(
             of(Some(Kind::Background)),
-            [Ade::Cmux, Ade::Orca, Ade::Paseo, Ade::Rex]
+            [Ade::Cmux, Ade::Orca, Ade::Paseo, Ade::Rex, Ade::OpenCode]
         );
         assert_eq!(
             of(Some(Kind::Ordinary)),

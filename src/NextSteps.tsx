@@ -86,6 +86,15 @@ const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string) => StepT
     copy: address ? { label: "Copy address", text: address } : null,
     done: null,
   }),
+  // OpenCode 2 adds a remote server over SSH itself, as the host InstaADE writes, and finds
+  // the server InstaADE runs there.
+  opencode: ({ alias, address }) => ({
+    title: `Add ${alias} in OpenCode`,
+    steps: ["Open Settings → Server → Add server → Add SSH server", `Enter ${address} and click Add server`],
+    note: null,
+    copy: address ? { label: "Copy host name", text: address } : null,
+    done: null,
+  }),
   paradev: paradevText,
   // Herdr Desktop without herdr-core: it offers to install it, and InstaADE adds the sandbox
   // once it is there.

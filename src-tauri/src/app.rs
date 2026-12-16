@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::ade::{
     self, Ade, HostAdded, HostSeen, HostSession, MachineAdded, MachineLogin, MachineShown, Open,
-    Project, ProjectAsk, SessionShown, SshLogin, t3,
+    Project, ProjectAsk, SessionShown, SshLogin, opencode, t3,
 };
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
@@ -4444,6 +4444,71 @@ impl Core {
             .ok_or_else(account_changed)
     }
 
+    /// Opens OpenCode's server on sandbox `id` in the default browser: its own web UI, at its
+    /// published port, signed in by a new pairing link (`opencode_pairing`).
+    pub async fn open_opencode_web(self: &Arc<Self>, id: &str) -> Res<()> {
+        let account = self.account();
+        let r = self
+            .opencode_pairing(id, |account, link| self.open_for(account, link))
+            .await
+            .map(|_| ());
+        let r = self.unless_deleted(account, Some(id), r);
+        self.note_ade_error(account, &r);
+        r
+    }
+
+    /// A new pairing link of OpenCode on sandbox `id` for a phone (`opencode_pairing`): the
+    /// server URL, the link and its QR code. Handed to the UI only, never kept in the state.
+    pub async fn opencode_phone_pairing(self: &Arc<Self>, id: &str) -> Res<PhonePairingView> {
+        let account = self.account();
+        let r = self.opencode_pairing(id, |_, _| Ok(())).await;
+        self.note_ade_error(account, &r);
+        let (server_url, code) = r?;
+        let link = opencode::pairing_link(&server_url, &code);
+        Ok(PhonePairingView {
+            qr_svg: t3::qr_svg(&link)
+                .ok_or_else(|| ErrorView::other("Could not make the QR code"))?,
+            server_url,
+            code,
+            pairing_url: link,
+            expires_minutes: opencode::PAIR_MINUTES,
+        })
+    }
+
+    /// A new pairing link of OpenCode on sandbox `id` for a browser or a phone, then `then`
+    /// with the link, inside the sandbox's action: wakes the sandbox, publishes the server's
+    /// port and makes the link (`connect::opencode_pair_code`). It needs OpenCode on the sandbox
+    /// and leaves its SSH host as it is. Returns the published URL and the link's code.
+    async fn opencode_pairing(
+        self: &Arc<Self>,
+        id: &str,
+        then: impl FnOnce(u64, &str) -> Res<()>,
+    ) -> Res<(String, String)> {
+        let (client, account, has) =
+            self.signed_in_with(|i| i.data.ades_of(id).contains(&Ade::OpenCode))?;
+        if !has {
+            return Err(ErrorView::other(
+                "OpenCode is not on this sandbox. Install OpenCode on it first.",
+            ));
+        }
+        let made = std::sync::Mutex::new(None);
+        let r = async {
+            sandbox::ensure_running(&client, id)
+                .await
+                .map_err(ErrorView::from)?;
+            let (url, code) = connect::opencode_pair_code(&client, id)
+                .await
+                .map_err(ErrorView::from)?;
+            then(account, &opencode::pairing_link(&url, &code))?;
+            *made.lock().unwrap_or_else(PoisonError::into_inner) = Some((url, code));
+            Ok(())
+        };
+        self.act_on(account, id, r).await?;
+        made.into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ok_or_else(account_changed)
+    }
+
     /// Shows the T3 switch guide instead of opening the proxy's pairing link, when T3 Code most
     /// likely saved sandbox `id` with its published port: InstaADE paired it from this computer
     /// before (`connected`), yet T3 Code never paired with its proxy (`Hub::switch_guide`). That
@@ -7649,8 +7714,8 @@ mod tests {
     fn ades_hold_the_desktop_versions_and_t3_mirrors_its_own() {
         let core = core_with(Arc::new(MemoryConnectedStore::default()));
         let s = core.state();
-        // Listed from the start; nothing is found before the first look. cmux, Paradev and Rex are
-        // macOS only.
+        // Listed from the start; nothing is found before the first look. cmux, Paradev, Rex and
+        // OpenCode are macOS only.
         if cfg!(target_os = "macos") {
             assert_eq!(
                 s.ades,
@@ -7662,7 +7727,8 @@ mod tests {
                     AdeView::new(Ade::Paseo, None),
                     AdeView::new(Ade::Herdr, None),
                     AdeView::new(Ade::Amp, None),
-                    AdeView::new(Ade::Rex, None)
+                    AdeView::new(Ade::Rex, None),
+                    AdeView::new(Ade::OpenCode, None)
                 ]
             );
         }
@@ -9618,6 +9684,128 @@ mod tests {
         core.open_in_ade("m1", Some(Ade::T3)).await.unwrap();
         let e = core.state().error.expect("error shown");
         assert!(e.message.contains("disk full"), "{e:?}");
+    }
+
+    /// A server whose sandbox m1 has OpenCode, whose `opencode pair` prints `stdout`, and whose
+    /// published port 49374 is `https://49374-m1.example.test`.
+    async fn opencode_server(stdout: &str) -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = cmux_server(serde_json::json!({"instabox-ades": "opencode"})).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains(
+                "pair --url 'https://49374-m1.example.test'",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": stdout, "stderr": "", "exitCode": 0}),
+                ),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/ports"))
+            .and(body_string_contains("49374"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"id": "p1", "port": 49374, "url": "https://49374-m1.example.test/", "access": "public"}
+            )))
+            .mount(&server)
+            .await;
+        (server, base)
+    }
+
+    async fn opencode_core(
+        stdout: &str,
+    ) -> (Arc<Core>, Arc<Mutex<Vec<String>>>, wiremock::MockServer) {
+        let (server, base) = opencode_server(stdout).await;
+        let (core, opened) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        (core, opened, server)
+    }
+
+    const OPENCODE_CODE: &str = "Zq8_xYz-0123456789abcdefghij";
+
+    #[tokio::test]
+    async fn the_opencode_browser_and_phone_pairings_publish_its_port_and_use_a_new_link() {
+        let out = format!(
+            "\n  Open a link to connect.\n\n  https://49374-m1.example.test/auth/connect/{OPENCODE_CODE}\n\n  ██ ▄▄▄ ██\n"
+        );
+        let (core, opened, server) = opencode_core(&out).await;
+        let link = format!("https://49374-m1.example.test/auth/connect/{OPENCODE_CODE}");
+        assert_eq!(core.open_opencode_web("m1").await, Ok(()));
+        assert_eq!(take(&opened), std::slice::from_ref(&link));
+        let p = core.opencode_phone_pairing("m1").await.unwrap();
+        assert_eq!(
+            (
+                p.server_url.as_str(),
+                p.code.as_str(),
+                p.pairing_url.as_str(),
+                p.expires_minutes
+            ),
+            (
+                "https://49374-m1.example.test",
+                OPENCODE_CODE,
+                link.as_str(),
+                5
+            )
+        );
+        assert!(p.qr_svg.contains("<svg"));
+        assert!(take(&opened).is_empty(), "the phone pairing opens nothing");
+        assert!(
+            !serde_json::to_string(&core.state())
+                .unwrap()
+                .contains(OPENCODE_CODE),
+            "the code never enters the state"
+        );
+        assert_eq!(core.state().error, None);
+        let reqs = server.received_requests().await.unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.method.as_str() == "PATCH"),
+            "no mark change"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_opencode_pairing_without_a_link_opens_nothing_and_says_so() {
+        let (core, opened, _server) =
+            opencode_core("https://49374-other.example.test/auth/connect/Zq8_xYz-0123456789abc\n")
+                .await;
+        let e = core.open_opencode_web("m1").await.unwrap_err();
+        assert!(e.message.contains("did not return a pairing link"), "{e:?}");
+        assert!(take(&opened).is_empty());
+        assert!(core.opencode_phone_pairing("m1").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_opencode_pairings_need_opencode_on_the_sandbox() {
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        let (core, opened) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        let e = core.open_opencode_web("m1").await.unwrap_err();
+        assert!(e.message.contains("Install OpenCode"), "{e:?}");
+        assert!(core.opencode_phone_pairing("m1").await.is_err());
+        assert!(opened.lock().unwrap().is_empty());
+        let reqs = server.received_requests().await.unwrap();
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.url.path().ends_with("/exec") || r.url.path().ends_with("/ports")),
+            "nothing ran, nothing published"
+        );
     }
 
     #[tokio::test]

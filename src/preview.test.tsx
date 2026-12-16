@@ -80,7 +80,7 @@ test("preview shows every ADE: all eight in the switcher, Orca, Paradev, Paseo, 
   expect(staging.getByRole("img", { name: "Rex" })).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
   const names = screen.getAllByRole("menuitemradio").map((item) => item.querySelector(".strong")?.textContent);
-  expect(names).toEqual(["No ADE", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr", "Amp", "Rex"]);
+  expect(names).toEqual(["No ADE", "T3 Code", "cmux", "Orca", "Paradev", "Paseo", "Herdr", "Amp", "Rex", "OpenCode"]);
 });
 
 test("preview: Connect in Orca mode marks the sandbox, and its row says how to connect it until Done", async () => {
