@@ -1584,4 +1584,3 @@ mod tests {
         assert!(!err.contains("wrong-secret"), "{err}");
     }
 }
-
