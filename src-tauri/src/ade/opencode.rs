@@ -369,6 +369,10 @@ pub const PORT: u16 = 49375;
 /// the `opencode-instabox-proxy` service.
 pub const PROXY: &str = include_str!("../../assets/opencode-proxy");
 
+/// The exit code of the pairing script on a sandbox whose setup came from an older InstaADE,
+/// with no proxy: the pairing runs this build's setup (`setup_script`), then tries once more.
+pub const PAIR_EXIT_OLD_SETUP: i32 = 75;
+
 /// How long a pairing link works for, once (`opencode pair`).
 pub const PAIR_MINUTES: u32 = 5;
 
@@ -396,8 +400,8 @@ const PAIR_TEMPLATE: &str = r#"set -eu
 state="$HOME/.local/state/opencode/service.json"
 dir="$HOME/.local/share/opencode-instabox"
 if [ ! -f /etc/systemd/system/opencode-instabox-proxy.service ]; then
-  echo "This sandbox's OpenCode setup is older than this InstaADE. Use Reconnect, then try again." >&2
-  exit 1
+  echo "This sandbox's OpenCode setup is older than this InstaADE." >&2
+  exit 75
 fi
 # The proxy sends this origin, and only this one, to the server as its own.
 printf '%s\n' '__URL__' > "$dir/origin.new"
@@ -600,6 +604,7 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("sudo systemctl start opencode-instabox-proxy"));
+        assert!(s.contains(&format!("exit {PAIR_EXIT_OLD_SETUP}")));
         for bad in [
             "http://49374-abc.instabox.tech",
             "https://",

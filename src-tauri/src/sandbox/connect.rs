@@ -545,11 +545,14 @@ pub async fn pair_code(
 }
 
 /// A new pairing link for OpenCode's server on sandbox `id`, for a browser or a phone: publishes
-/// the server's port, then asks `opencode pair` on the sandbox for a link to it. Returns the
-/// published URL and the link's code, which works once.
+/// the server's port, then asks `opencode pair` on the sandbox for a link to it. A sandbox set up
+/// by an older InstaADE, with no proxy, gets this build's setup for the desktop app at `desktop`
+/// first, then the pairing runs once more. With no desktop app found the setup keeps the
+/// sandbox's own version. Returns the published URL and the link's code, which works once.
 pub async fn opencode_pair_code(
     client: &Client,
     id: &str,
+    desktop: Option<&str>,
 ) -> Result<(String, String), SandboxError> {
     let ade = Ade::OpenCode;
     let port = client.publish_port(id, opencode::PORT).await?;
@@ -560,16 +563,29 @@ pub async fn opencode_pair_code(
             stderr_tail: format!("Unexpected address of the published port: {url}"),
         });
     };
-    let pair = client
-        .exec(
-            id,
-            &ExecRequest {
-                cmd: script,
-                timeout_seconds: Some(PAIR_TIMEOUT_SECS),
-                ..Default::default()
-            },
-        )
-        .await?;
+    let request = ExecRequest {
+        cmd: script,
+        timeout_seconds: Some(PAIR_TIMEOUT_SECS),
+        ..Default::default()
+    };
+    let mut pair = client.exec(id, &request).await?;
+    if pair.exit_code == opencode::PAIR_EXIT_OLD_SETUP && !pair.timed_out {
+        // The setup never moves OpenCode to an older version, so "0" keeps the sandbox's.
+        let setup = client
+            .exec(
+                id,
+                &ExecRequest {
+                    cmd: opencode::setup_script(desktop.unwrap_or("0")),
+                    timeout_seconds: Some(SETUP_TIMEOUT_SECS),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if setup.timed_out || setup.exit_code != 0 {
+            return Err(setup_failure(ade, &setup, SETUP_TIMEOUT_SECS));
+        }
+        pair = client.exec(id, &request).await?;
+    }
     let code = if pair.exit_code == 0 && !pair.timed_out {
         opencode::pair_code(&pair.stdout, &url)
     } else {

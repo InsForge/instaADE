@@ -4503,8 +4503,12 @@ impl Core {
         id: &str,
         then: impl FnOnce(u64, &str) -> Res<()>,
     ) -> Res<(String, String)> {
-        let (client, account, has) =
-            self.signed_in_with(|i| i.data.ades_of(id).contains(&Ade::OpenCode))?;
+        let (client, account, (has, desktop)) = self.signed_in_with(|i| {
+            (
+                i.data.ades_of(id).contains(&Ade::OpenCode),
+                i.state.desktop(Ade::OpenCode).map(str::to_string),
+            )
+        })?;
         if !has {
             return Err(ErrorView::other(
                 "OpenCode is not on this sandbox. Install OpenCode on it first.",
@@ -4515,7 +4519,7 @@ impl Core {
             sandbox::ensure_running(&client, id)
                 .await
                 .map_err(ErrorView::from)?;
-            let (url, code) = connect::opencode_pair_code(&client, id)
+            let (url, code) = connect::opencode_pair_code(&client, id, desktop.as_deref())
                 .await
                 .map_err(ErrorView::from)?;
             then(account, &opencode::pairing_link(&url, &code))?;
@@ -9721,7 +9725,7 @@ mod tests {
                     serde_json::json!({"stdout": stdout, "stderr": "", "exitCode": 0}),
                 ),
             )
-            .with_priority(1)
+            .with_priority(2)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -9823,6 +9827,74 @@ mod tests {
                 .contains(OPENCODE_CODE)
         );
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn an_opencode_pairing_on_an_older_setup_runs_the_setup_then_pairs() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let out = format!("  https://49375-m1.example.test/auth/connect/{OPENCODE_CODE}\n");
+        let (server, base) = opencode_server(&out).await;
+        // The first pairing finds no proxy: the sandbox's setup is older than this build's.
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("pair --url"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "stdout": "",
+                "stderr": "This sandbox's OpenCode setup is older than this InstaADE.",
+                "exitCode": ade::opencode::PAIR_EXIT_OLD_SETUP
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("SHA256SUMS"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"stdout": "opencode v2.5.1\n", "stderr": "", "exitCode": 0}),
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let (core, opened) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        assert_eq!(core.open_opencode_web("m1").await, Ok(()));
+        assert_eq!(
+            take(&opened),
+            [format!(
+                "https://49375-m1.example.test/auth/connect/{OPENCODE_CODE}"
+            )]
+        );
+        let execs: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/exec"))
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        let kinds: Vec<&str> = execs
+            .iter()
+            .map(|b| {
+                if b.contains("SHA256SUMS") {
+                    "setup"
+                } else if b.contains("pair --url") {
+                    "pair"
+                } else {
+                    "other"
+                }
+            })
+            .filter(|k| *k != "other")
+            .collect();
+        assert_eq!(kinds, ["pair", "setup", "pair"]);
+        assert_eq!(core.state().error, None);
     }
 
     #[tokio::test]
