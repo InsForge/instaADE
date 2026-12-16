@@ -11,7 +11,9 @@ use tauri::{AppHandle, State};
 
 use crate::ade::Ade;
 use crate::agents::Agent;
-use crate::app::{AppState, Core, CreateArgs, StepsShown, parse_mcp_client, parse_provider};
+use crate::app::{
+    AppState, Core, CreateArgs, PhonePairingView, StepsShown, parse_mcp_client, parse_provider,
+};
 use crate::errors::ErrorView;
 use crate::login;
 use crate::old_app;
@@ -138,16 +140,22 @@ pub fn set_screen(core: Shared<'_>, list: bool, sandbox: Option<String>, ade: Op
     });
 }
 
-/// A new pairing link for a connected sandbox, opened in the ADE's app.
-#[tauri::command]
-pub async fn pair_again(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {
-    core.inner().clone().pair_again(&id, ade).await
-}
-
 /// Opens the sandbox in T3 Code's web app (app.t3.codes) with a new pairing link.
 #[tauri::command]
 pub async fn open_in_t3_web(core: Shared<'_>, id: String) -> Res<()> {
     core.inner().clone().open_in_t3_web(&id).await
+}
+
+/// Opens the sandbox's own T3 server in the browser with a new pairing link: that server only.
+#[tauri::command]
+pub async fn open_t3_server(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().open_t3_server(&id).await
+}
+
+/// A new pairing for T3 Code's mobile app: the server URL, the code and a QR code.
+#[tauri::command]
+pub async fn t3_phone_pairing(core: Shared<'_>, id: String) -> Res<PhonePairingView> {
+    core.inner().clone().t3_phone_pairing(&id).await
 }
 
 /// Copies a new pairing URL of the sandbox's T3 proxy, for T3 Code's Add route (the T3 switch

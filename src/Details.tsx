@@ -4,7 +4,7 @@ import {
   agentStatus,
   openSsh,
   openInT3Web,
-  pairAgain,
+  openT3Server,
   pause,
   reinstallT3,
   resize,
@@ -43,6 +43,8 @@ interface Props {
   /** Opens the repo picker of Paradev's repo step on the sandbox. */
   onChooseRepo: (id: string) => void;
   onDelete: (s: SandboxView) => void;
+  /** Opens the dialog that pairs T3 Code's mobile app with the sandbox. */
+  onPhone: (s: SandboxView) => void;
 }
 
 export function formatMinutes(m: number): string {
@@ -108,13 +110,13 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
 /** The SSH box: nothing asked yet, the login command, or why it could not be made. */
 type Ssh = { command: string } | { error: string } | null;
 
-export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo, onDelete }: Props) {
+export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo, onDelete, onPhone }: Props) {
   const free = isFree(s, state.tier);
   // Pairing and reconnect controls follow the selected ADE; the connection list shows every ADE.
   const ade = mode === "instabox" ? null : mode;
   const has = !!ade && hasAde(s, ade);
   const paired = !!ade && pairs(ade) && has && s.connected;
-  // T3 Code's web app pairs with the sandbox's published port: it needs T3 there, not a pairing from here.
+  // A browser or a phone pairs with the sandbox's published port: it needs T3 there, not a pairing from here.
   const web = ade === "t3" && has;
   const running = s.state === "running";
   const sizeId = useId();
@@ -359,15 +361,18 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
 
           {(paired || web) && (
             <div className="pair">
-              {paired && (
-                <button className="btn md" onClick={() => run(() => pairAgain(s.id))}>
-                  Pair again
-                </button>
-              )}
               {web && (
-                <button className="btn md" onClick={() => run(() => openInT3Web(s.id))}>
-                  Open in T3 Web
-                </button>
+                <>
+                  <button className="btn md" onClick={() => run(() => openInT3Web(s.id))}>
+                    Open in app.t3.codes
+                  </button>
+                  <button className="btn md" onClick={() => run(() => openT3Server(s.id))}>
+                    Open T3 server in browser
+                  </button>
+                  <button className="btn md" onClick={() => onPhone(s)}>
+                    Pair a phone
+                  </button>
+                </>
               )}
               {paired && !s.desktopBehind && (
                 <button className="btn md" onClick={() => run(() => reinstallT3(s.id))}>

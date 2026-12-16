@@ -295,8 +295,9 @@ test("the menu of a running, connected sandbox", async () => {
   await openMenu("dev-1");
   expect(menuItems()).toEqual([
     "Open in T3 Code",
-    "Pair again",
-    "Open in T3 Web",
+    "Open in app.t3.codes",
+    "Open T3 server in browser",
+    "Pair a phone",
     "Pause",
     "Resize4 vCPU / 8 GB",
     "Auto sleepAfter 30 min",
@@ -309,7 +310,7 @@ test("the menu of a running, connected sandbox", async () => {
   // The menu takes focus, so the keyboard can walk it.
   expect(document.activeElement?.textContent).toBe("Open in T3 Code");
   await userEvent.keyboard("{ArrowDown}");
-  expect(document.activeElement?.textContent).toBe("Pair again");
+  expect(document.activeElement?.textContent).toBe("Open in app.t3.codes");
 });
 
 test("the menu of a paused sandbox without T3", async () => {
@@ -846,8 +847,7 @@ test("details of a sandbox without T3 offer Install T3 Code", async () => {
   show({}, [{ connected: false, ades: [] }]);
   await userEvent.click(await screen.findByText("dev-1"));
   expect(screen.queryByRole("button", { name: "Open in T3 Code" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "Pair again" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "Open in T3 Web" })).toBeNull();
+  for (const name of ["Open in app.t3.codes", "Open T3 server in browser", "Pair a phone"]) expect(screen.queryByRole("button", { name })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Install T3 Code" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "t3" });
   await act(async () => {});
@@ -857,33 +857,81 @@ test("details of a sandbox without T3 offer Install T3 Code", async () => {
 test("details of a sandbox T3 is on but not paired from here: Open pairs it", async () => {
   show({}, [{ connected: false }]);
   await userEvent.click(await screen.findByText("dev-1"));
-  // Pair again and Reinstall need a pairing from this computer.
-  expect(screen.queryByRole("button", { name: "Pair again" })).toBeNull();
+  // Reinstall needs a pairing from this computer.
+  expect(screen.queryByRole("button", { name: "Reinstall T3" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Open in T3 Code" }));
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "a", ade: "t3" });
   await act(async () => {});
   expect(screen.queryByText(/Confirm the/)).toBeNull();
 });
 
-test("T3 Web opens a sandbox T3 is on, also one not paired from here", async () => {
-  show({}, [{ connected: false }]);
+const PHONE = {
+  serverUrl: "https://3774-a.instabox.tech",
+  code: "ABCD1234",
+  pairingUrl: "https://3774-a.instabox.tech/pair#token=ABCD1234",
+  qrSvg: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+  expiresMinutes: 5,
+};
+
+test("a browser or a phone pairs with a sandbox T3 is on, also one not paired from here", async () => {
+  show({}, [{ connected: false }], { t3_phone_pairing: () => PHONE });
   await screen.findByText("dev-1");
   await openMenu("dev-1");
-  expect(menuItems()).toContain("Open in T3 Web");
-  expect(menuItems()).not.toContain("Pair again");
-  await userEvent.click(screen.getByRole("menuitem", { name: "Open in T3 Web" }));
+  expect(menuItems()).toEqual(expect.arrayContaining(["Open in app.t3.codes", "Open T3 server in browser", "Pair a phone"]));
+  expect(menuItems()).not.toContain("Reinstall T3");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Open in app.t3.codes" }));
   expect(invoke).toHaveBeenCalledWith("open_in_t3_web", { id: "a" });
+  await openMenu("dev-1");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Open T3 server in browser" }));
+  expect(invoke).toHaveBeenCalledWith("open_t3_server", { id: "a" });
+  // The same from the details.
   await userEvent.click(screen.getByText("dev-1"));
-  await userEvent.click(screen.getByRole("button", { name: "Open in T3 Web" }));
+  await userEvent.click(screen.getByRole("button", { name: "Open in app.t3.codes" }));
+  await userEvent.click(screen.getByRole("button", { name: "Open T3 server in browser" }));
   expect(calls("open_in_t3_web")).toHaveLength(2);
+  expect(calls("open_t3_server")).toHaveLength(2);
 });
 
-test("the menu offers T3 Web only with T3 picked", async () => {
+test("pair a phone: a QR code, the server URL and the code, and a new code on request", async () => {
+  show({}, [{}], { t3_phone_pairing: () => PHONE });
+  await userEvent.click(await screen.findByText("dev-1"));
+  await userEvent.click(screen.getByRole("button", { name: "Pair a phone" }));
+  const dialog = await screen.findByRole("dialog", { name: "Pair a phone with dev-1" });
+  expect(await within(dialog).findByRole("img", { name: "QR code to pair a phone with dev-1" })).toBeTruthy();
+  expect(within(dialog).getByLabelText("Server URL").textContent).toBe(PHONE.serverUrl);
+  expect(within(dialog).getByLabelText("Pairing code").textContent).toBe(PHONE.code);
+  expect(within(dialog).getByText("Works once, within 5 minutes.")).toBeTruthy();
+  expect(calls("t3_phone_pairing")).toEqual([["t3_phone_pairing", { id: "a" }]]);
+  await userEvent.click(within(dialog).getByRole("button", { name: "New code" }));
+  await within(dialog).findByLabelText("Pairing code");
+  expect(calls("t3_phone_pairing")).toHaveLength(2);
+  await userEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  // The code never reaches the app's state.
+  expect(JSON.stringify(shown)).not.toContain(PHONE.code);
+});
+
+test("pair a phone shows why a code could not be made", async () => {
+  show({}, [{}], {
+    t3_phone_pairing: () => {
+      throw { kind: "setup", message: "T3 did not return a pairing code" };
+    },
+  });
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Pair a phone" }));
+  const dialog = await screen.findByRole("dialog");
+  expect((await within(dialog).findByRole("alert")).textContent).toContain("did not return a pairing code");
+  await userEvent.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("the menu offers the browser and phone pairings only with T3 picked", async () => {
   picked("cmux");
   show({}, [{ ades: ["t3", "cmux"] }]);
   await screen.findByText("dev-1");
   await openMenu("dev-1");
-  expect(menuItems()).not.toContain("Open in T3 Web");
+  for (const name of ["Open in app.t3.codes", "Open T3 server in browser", "Pair a phone"]) expect(menuItems()).not.toContain(name);
 });
 
 test("details show the T3 version against this Mac and the free plan line", async () => {
@@ -1012,13 +1060,11 @@ test("details check agent status once for a running sandbox, never for a paused 
   expect(calls("github_status").length).toBe(1);
 });
 
-test("details: Pause, Pair again and a confirmed delete", async () => {
+test("details: Pause and a confirmed delete", async () => {
   show({}, [{}]);
   await userEvent.click(await screen.findByText("dev-1"));
   await userEvent.click(screen.getByRole("button", { name: "Pause" }));
   expect(invoke).toHaveBeenCalledWith("pause", { id: "a" });
-  await userEvent.click(screen.getByRole("button", { name: "Pair again" }));
-  expect(invoke).toHaveBeenCalledWith("pair_again", { id: "a", ade: "t3" });
   await userEvent.click(screen.getByRole("button", { name: "Delete sandbox" }));
   expect(calls("delete").length).toBe(0);
   await userEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
@@ -1470,7 +1516,7 @@ test("plain Instabox shows existing connections in details without selecting an 
 
   await userEvent.click(screen.getByText("dev-1"));
   expect(screen.getByRole("button", { name: "Open in T3 Code" })).toBeTruthy();
-  for (const name of [/^Install/, "Pair again", "Reinstall T3", "Reconnect"]) expect(screen.queryByRole("button", { name })).toBeNull();
+  for (const name of [/^Install/, "Reinstall T3", "Reconnect"]) expect(screen.queryByRole("button", { name })).toBeNull();
   expect(screen.queryByText("ADEs on this sandbox")).toBeNull();
   expect(screen.queryByText("cmux mode")).toBeNull();
 
@@ -1557,7 +1603,7 @@ test("Orca mode: Connect writes the host and its sandbox says how to connect it 
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "orca" });
   expect(await screen.findByRole("region", { name: "Connect instabox-web in Orca" })).toBeTruthy();
   // Orca pairs nothing: no T3 pairing or reinstall.
-  for (const name of ["Pair again", "Reinstall T3"]) expect(screen.queryByRole("button", { name })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reinstall T3" })).toBeNull();
 });
 
 test("Orca mode: a failed open shows the error and no next step", async () => {
@@ -1757,7 +1803,7 @@ test("Paradev rows: Install leaves what to do in Paradev on the sandbox, Open op
   await act(async () => {});
   expect(stepBlock("Set up the host in Paradev")).toBeNull();
   // No T3 pairing or reinstall; Reconnect checks the host again.
-  expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Reinstall/ })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "paradev" });
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
@@ -1894,7 +1940,7 @@ test("Paseo rows: Connect sets it up and its sandbox says where to add the host,
   await userEvent.click(screen.getByRole("button", { name: "Open in Paseo" }));
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "paseo" });
   expect(await screen.findByRole("region", { name: "Add instabox-web in Paseo" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Reinstall/ })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "paseo" });
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
@@ -1997,7 +2043,7 @@ test("Herdr rows: Install sets it up and Open opens it, neither with a notice", 
   await act(async () => {});
   expect(screen.queryByRole("status")).toBeNull();
   // No T3 pairing or reinstall; Reconnect sets Herdr up again and opens it.
-  expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Reinstall/ })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "herdr" });
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
@@ -2187,7 +2233,7 @@ test("Amp rows: Install sets it up and Open opens it, neither with a notice", as
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "amp" });
   await act(async () => {});
   expect(screen.queryByRole("status")).toBeNull();
-  expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Reinstall/ })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "amp" });
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
@@ -2290,7 +2336,7 @@ test("Rex rows: Connect sets it up and its sandbox says where to add the host, O
   await userEvent.click(screen.getByRole("button", { name: "Open in Rex" }));
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "b", ade: "rex" });
   expect(await screen.findByRole("region", { name: "Add instabox-web in Rex" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Reinstall/ })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "b", ade: "rex" });
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
@@ -2629,7 +2675,7 @@ test("a v0.1.x user lands in T3 mode with T3's own actions", async () => {
   await screen.findByText("dev-1");
   expect(picker()).toBeNull();
   await userEvent.click(screen.getByText("dev-1"));
-  for (const name of ["Open in T3 Code", "Pair again", "Reinstall T3"]) expect(screen.getByRole("button", { name })).toBeTruthy();
+  for (const name of ["Open in T3 Code", "Open in app.t3.codes", "Reinstall T3"]) expect(screen.getByRole("button", { name })).toBeTruthy();
 });
 
 test("in T3 mode a plain sandbox offers Install T3 Code, and a v0.1.x one Open", async () => {
@@ -2663,7 +2709,7 @@ test("details show an Open button for each connected ADE and preserve adding ano
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "a", ade: "t3" });
 
   // cmux has nothing to reinstall: Reconnect runs its prep again and opens it.
-  expect(screen.queryByRole("button", { name: /Reinstall|Pair again/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Reinstall/ })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "cmux" });
   await userEvent.click(screen.getByRole("button", { name: "Open in cmux" }));

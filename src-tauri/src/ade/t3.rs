@@ -356,6 +356,24 @@ pub fn pairing_link(port_url: &str, code: &str) -> String {
     out
 }
 
+/// How long a code from `t3 pair` (`PAIR_SCRIPT`, T3's default) works for, once.
+pub const PAIR_MINUTES: u32 = 5;
+
+/// An SVG image of a QR code that holds `text`, black on white with a quiet zone, for a phone
+/// to scan. None when `text` does not fit in a QR code.
+pub fn qr_svg(text: &str) -> Option<String> {
+    use qrcode::render::svg;
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    Some(
+        code.render::<svg::Color>()
+            .min_dimensions(240, 240)
+            .dark_color(svg::Color("#000000"))
+            .light_color(svg::Color("#ffffff"))
+            .quiet_zone(true)
+            .build(),
+    )
+}
+
 /// T3 Code's web app. It keeps the environments it pairs with in the browser and talks to each
 /// one straight from the page, so a sandbox pairs with it at its published HTTPS port.
 pub const WEB_APP: &str = "https://app.t3.codes";
@@ -385,6 +403,16 @@ pub fn web_pairing_link(port_url: &str, code: &str, label: &str) -> String {
 mod tests {
     use super::*;
     use crate::ade::SETUP_EXIT_BUSY;
+
+    #[test]
+    fn qr_svg_is_an_svg_image() {
+        let svg = qr_svg("https://3774-m1.example.test/pair#token=ABCD1234").unwrap();
+        assert!(
+            svg.contains("<svg") && svg.trim_end().ends_with("</svg>"),
+            "{svg}"
+        );
+        assert!(svg.contains("#000000") && svg.contains("#ffffff"));
+    }
 
     #[test]
     fn web_pairing_link_names_the_host_and_keeps_the_code_in_the_fragment() {

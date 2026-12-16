@@ -1,6 +1,6 @@
 import { invoke as nativeInvoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AdeId, AppState, ErrorView, GitHubRepo } from "./types";
+import type { AdeId, AppState, ErrorView, GitHubRepo, PhonePairingView } from "./types";
 
 /** `bun run dev` in a browser: sample data from preview.ts, never the native app. */
 export const isBrowserPreview = import.meta.env.DEV && !isTauri();
@@ -52,9 +52,12 @@ export const hidePopover = () => invoke<void>("hide_popover");
 /** Tells the back end which next steps the screen shows: all (the list), a sandbox's own (its details), or none, each only in the
  * ADE the switcher picks (`ade`; null: No ADE) or the one it came in. Only those hold the popover. */
 export const setScreen = (list: boolean, sandbox: string | null, ade: AdeId | null) => invoke<void>("set_screen", { list, sandbox, ade });
-export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "t3" });
 /** Opens the sandbox in T3 Code's web app (app.t3.codes) in the browser, with a new pairing link. Needs T3 on the sandbox, not a pairing from here. */
 export const openInT3Web = (id: string) => invoke<void>("open_in_t3_web", { id });
+/** Opens the sandbox's own T3 server in the browser with a new pairing link: that server only, not every environment. */
+export const openT3Server = (id: string) => invoke<void>("open_t3_server", { id });
+/** A new pairing for T3 Code's mobile app: the server URL, the code and a QR code. */
+export const t3PhonePairing = (id: string) => invoke<PhonePairingView>("t3_phone_pairing", { id });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });
 export const deleteSandbox = (id: string) => invoke<void>("delete", { id });

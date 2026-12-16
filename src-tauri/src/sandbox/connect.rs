@@ -503,17 +503,13 @@ pub async fn pair_link(client: &Client, ade: Ade, id: &str) -> Result<String, Sa
     Ok((p.link)(&port_url, &code))
 }
 
-/// The link that pairs T3 Code's web app (app.t3.codes) with T3 on sandbox `id`, under
-/// `label`: a new pairing code, and the published port the browser reaches. The web app
-/// needs HTTPS, so it pairs with the published port, never with the local T3 proxy.
-pub async fn web_pair_link(client: &Client, id: &str, label: &str) -> Result<String, SandboxError> {
-    let (port_url, code) = pair_code(client, Ade::T3, id).await?;
-    Ok(crate::ade::t3::web_pairing_link(&port_url, &code, label))
-}
-
 /// A new pairing code from the ADE's server on sandbox `id`, and the URL of its published
 /// port.
-async fn pair_code(client: &Client, ade: Ade, id: &str) -> Result<(String, String), SandboxError> {
+pub async fn pair_code(
+    client: &Client,
+    ade: Ade,
+    id: &str,
+) -> Result<(String, String), SandboxError> {
     let Open::Pair(p) = ade.open() else {
         return Err(SandboxError::Setup {
             ade,
@@ -548,24 +544,9 @@ async fn pair_code(client: &Client, ade: Ade, id: &str) -> Result<(String, Strin
     Ok((port.url, code))
 }
 
-/// Pairs the ADE's desktop app again with a connected sandbox: wakes it, makes a new
-/// pairing link. No setup and no metadata change, unless the sandbox's setup is older than
-/// this build's and the pairing with the desktop app at `desktop` needs it: then it syncs
-/// first like Open (`sync_if_pairing_needs_it`), hands `synced` the version and the result,
-/// and makes no link when that sync could not bring the setup up to date.
-pub async fn pair_again(
-    client: &Client,
-    ade: Ade,
-    id: &str,
-    desktop: Option<&str>,
-    synced: impl FnOnce(&str, Option<&SyncOutcome>),
-) -> Result<String, SandboxError> {
-    ready_for_pairing_again(client, ade, id, desktop, synced).await?;
-    pair_link(client, ade, id).await
-}
-
-/// What Pair again does before it makes a link, whoever makes it (`pair_again`, or the T3
-/// proxy): wakes the sandbox and syncs it when the pairing needs it. An error: no link.
+/// What a pairing that sets nothing up does before it makes a link, whoever makes it (a
+/// browser's or a phone's pairing, or the T3 proxy's): wakes the sandbox and syncs it when the
+/// pairing with T3 Code `desktop` needs it. An error: no link.
 pub async fn ready_for_pairing_again(
     client: &Client,
     ade: Ade,
@@ -1179,8 +1160,21 @@ mod tests {
         );
     }
 
-    /// Pair again with T3 Code `desktop`: its result, the sync it handed on, and the exec bodies.
-    async fn pair_again_with(
+    /// A pairing that sets nothing up: `ready_for_pairing_again`, then a desktop pairing link.
+    async fn pair_without_setup(
+        client: &Client,
+        ade: Ade,
+        id: &str,
+        desktop: Option<&str>,
+        synced: impl FnOnce(&str, Option<&SyncOutcome>),
+    ) -> Result<String, SandboxError> {
+        ready_for_pairing_again(client, ade, id, desktop, synced).await?;
+        pair_link(client, ade, id).await
+    }
+
+    /// A pairing that sets nothing up, with T3 Code `desktop`: its result, the sync it handed
+    /// on, and the exec bodies.
+    async fn pair_without_setup_with(
         server: &MockServer,
         desktop: &str,
     ) -> (
@@ -1189,7 +1183,7 @@ mod tests {
         Vec<String>,
     ) {
         let synced = Mutex::new(None);
-        let r = pair_again(&client(server), Ade::T3, "m1", Some(desktop), |v, out| {
+        let r = pair_without_setup(&client(server), Ade::T3, "m1", Some(desktop), |v, out| {
             *synced.lock().unwrap() = Some((v.to_string(), out.map(|o| o.decision)))
         })
         .await;
@@ -1209,10 +1203,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pair_again_does_not_pair_a_busy_t3_whose_old_setup_refuses_dpop() {
+    async fn pairing_without_setup_does_not_pair_a_busy_t3_whose_old_setup_refuses_dpop() {
         let server = MockServer::start().await;
         running_with_old_setup(&server, "t3 v0.1.12\n", "0.1.12", 3).await;
-        let (r, synced, execs) = pair_again_with(&server, "0.1.12").await;
+        let (r, synced, execs) = pair_without_setup_with(&server, "0.1.12").await;
         assert_eq!(r, Err(SandboxError::AdeBusy(Ade::T3)));
         assert_eq!(synced, Some(("0.1.12".into(), Some(Decision::Defer))));
         assert!(
@@ -1223,10 +1217,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pair_again_refreshes_an_old_setup_with_dpop_then_pairs() {
+    async fn pairing_without_setup_refreshes_an_old_setup_with_dpop_then_pairs() {
         let server = MockServer::start().await;
         running_with_old_setup(&server, "t3 v0.1.12\n", "0.1.12", 0).await;
-        let (r, synced, execs) = pair_again_with(&server, "0.1.12").await;
+        let (r, synced, execs) = pair_without_setup_with(&server, "0.1.12").await;
         assert!(r.unwrap().starts_with("t3code://pair?pairingUrl="));
         assert_eq!(synced, Some(("0.1.12".into(), Some(Decision::UpToDate))));
         let refresh = execs.iter().position(|e| e.contains(REFRESH)).unwrap();
@@ -1238,12 +1232,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pair_again_pairs_as_before_when_the_server_takes_it() {
+    async fn pairing_without_setup_pairs_as_before_when_the_server_takes_it() {
         // T3 Code 0.1.10 with an old setup, busy or failing: a bearer pairing, so no sync.
         for answer in [3, 1] {
             let server = MockServer::start().await;
             running_with_old_setup(&server, "t3 v0.1.10\n", "0.1.10", answer).await;
-            let (r, synced, execs) = pair_again_with(&server, "0.1.10").await;
+            let (r, synced, execs) = pair_without_setup_with(&server, "0.1.10").await;
             assert!(r.unwrap().starts_with("t3code://pair?pairingUrl="));
             assert_eq!(synced, None);
             assert!(!execs.iter().any(|e| e.contains(REFRESH)));
@@ -1253,7 +1247,7 @@ mod tests {
         let current = format!("t3 v0.1.12\n{}\n", crate::ade::t3::setup_line());
         running_with_remote(&server, &current, ok_setup(), 0).await;
         refresh_mock(&server, ok_setup(), 0).await;
-        let (r, synced, execs) = pair_again_with(&server, "0.1.12").await;
+        let (r, synced, execs) = pair_without_setup_with(&server, "0.1.12").await;
         assert!(r.unwrap().starts_with("t3code://pair?pairingUrl="));
         assert_eq!(synced, None);
         assert_eq!(execs.len(), 2, "{execs:?}");
@@ -1261,11 +1255,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pair_again_makes_no_setup_and_no_patch() {
+    async fn pairing_without_setup_makes_no_setup_and_no_patch() {
         let server = MockServer::start().await;
         running_with_remote(&server, "t3 v9.9.9\n", ok_setup(), 0).await;
         // No desktop version known: nothing to check, so no version script either.
-        let link = pair_again(&client(&server), Ade::T3, "m1", None, |_, _| {
+        let link = pair_without_setup(&client(&server), Ade::T3, "m1", None, |_, _| {
             panic!("synced")
         })
         .await

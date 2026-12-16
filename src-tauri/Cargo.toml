@@ -42,6 +42,7 @@ futures-util = "0.3"
 bytes = "1"
 # DPoP proofs (base64url JWTs) for the proxy's session upstream.
 base64 = "0.22"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"

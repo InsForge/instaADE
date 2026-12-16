@@ -127,7 +127,7 @@ pub async fn sync_before_pairing(
     sync_found(client, ade, machine_id, desktop_version, &found).await
 }
 
-/// Before a pairing that sets nothing up (Pair again): the sync of `sync_before_pairing`, but
+/// Before a pairing that sets nothing up (a browser's or a phone's): the sync of `sync_before_pairing`, but
 /// only when the sandbox's setup is older than this build's and the pairing needs it. None:
 /// the pairing goes ahead as it is, with no sync, also when the version script failed.
 pub async fn sync_if_pairing_needs_it(

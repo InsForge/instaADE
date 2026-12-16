@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::ade::{
     self, Ade, HostAdded, HostSeen, HostSession, MachineAdded, MachineLogin, MachineShown, Open,
-    Project, ProjectAsk, SessionShown, SshLogin,
+    Project, ProjectAsk, SessionShown, SshLogin, t3,
 };
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
@@ -309,6 +309,31 @@ pub struct AppView {
     pub version: Option<String>,
     /// It passes its check (identifier and signature), so Open uses it.
     pub verified: bool,
+}
+
+/// What T3 Code's mobile app needs to pair with a sandbox's T3: the server URL and the code to
+/// type in, or the QR code of the pairing URL to scan. A new code each time; the command that
+/// makes it returns it to the UI, and it never enters the state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhonePairingView {
+    /// The published T3 port, `https://3774-<id>.<domain>`.
+    pub server_url: String,
+    pub code: String,
+    /// `<server_url>/pair#token=<code>`, which the QR code holds.
+    pub pairing_url: String,
+    /// An SVG image of the QR code.
+    pub qr_svg: String,
+    /// How long the code works for, once.
+    pub expires_minutes: u32,
+}
+
+/// A new pairing of a sandbox's T3 for a client that is not T3 Code on this computer.
+struct T3Pairing {
+    server_url: String,
+    code: String,
+    /// The sandbox's name, the label the web app shows.
+    name: String,
 }
 
 /// A sandbox T3 Code saved with its published port, which it should reach through the T3 proxy
@@ -791,7 +816,7 @@ pub fn sizes_for(orgs: &[Org], org_id: Option<&str>, me: &Me) -> Vec<SizeChoice>
 /// in the order they were added, else the default when it has no mark at all. Empty when the
 /// mark names only ADEs this build does not know, such as one a newer app connected: such a
 /// sandbox never counts as the default, and neither does a sandbox of Amp orbs (`orbs::role`).
-/// Only for picking an ADE to act with (connect, pair again, reinstall, resume, sync). What a
+/// Only for picking an ADE to act with (connect, reinstall, resume, sync). What a
 /// sandbox has is its mark alone (`Data::ades_of`).
 fn action_ades(m: &Machine) -> Vec<Ade> {
     if crate::orbs::role(&m.metadata).is_some() {
@@ -4311,72 +4336,70 @@ impl Core {
             .map_err(ErrorView::other)
     }
 
-    /// Makes a new pairing link for a connected sandbox and opens it. Like Open, it makes none
-    /// when the sandbox's old setup would refuse the pairing and could not be brought up to date.
-    pub async fn pair_again(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
-        let account = self.account();
-        let r = self.pair_again_now(id, ade).await;
-        let r = self.unless_deleted(account, Some(id), r);
-        self.note_ade_error(account, &r);
-        r
-    }
-
-    async fn pair_again_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
-        let (client, account) = self.signed_in()?;
-        let linked = std::sync::atomic::AtomicBool::new(false);
-        let r = async {
-            let ade = self.ade_for(id, ade)?;
-            // Like Open: a sandbox whose old setup would refuse this pairing is synced first,
-            // and gets no link when that could not bring its setup up to date.
-            let desktop = self.read_in(account, |i| i.sync_version(ade)).flatten();
-            let link = if let Some(hub) = self.t3_proxy_for(ade, id, desktop.as_deref()).await {
-                // T3 Code pairs with the sandbox's local proxy. The proxy pairs with
-                // T3 there with DPoP, which needs the current setup just as T3 Code would: the
-                // same sync first, the same errors.
-                connect::ready_for_pairing_again(&client, ade, id, desktop.as_deref(), |v, out| {
-                    self.record_sync(id, v, out, account)
-                })
-                .await
-                .map_err(ErrorView::from)?;
-                let link = self.proxy_pair_link(&hub, &client, id, account).await?;
-                if self.offer_t3_switch(&hub, id, account).await {
-                    return Ok(());
-                }
-                link
-            } else {
-                let link = connect::pair_again(&client, ade, id, desktop.as_deref(), |v, out| {
-                    self.record_sync(id, v, out, account)
-                })
-                .await
-                .map_err(ErrorView::from)?;
-                self.t3_paired_directly(ade, id).await;
-                link
-            };
-            linked.store(true, std::sync::atomic::Ordering::SeqCst);
-            self.open_for(account, &link)
-        };
-        let out = self.act_on(account, id, r).await;
-        if linked.load(std::sync::atomic::Ordering::SeqCst) {
-            // After `act`, which clears the error: a failed save stays visible.
-            self.remember(id, account).await;
-        }
-        out
-    }
-
-    /// Opens sandbox `id` in T3 Code's web app (app.t3.codes) in the default browser: wakes it,
-    /// syncs it when T3 Code on this computer needs that for a pairing (as Pair again does),
-    /// makes a new pairing code and opens the web app's pairing link with the published port.
-    /// It needs T3 on the sandbox, not a pairing from this computer, and leaves the desktop
-    /// app's pairing, the local proxy and the connected list as they are.
+    /// Opens sandbox `id` in T3 Code's web app (app.t3.codes) in the default browser, with a
+    /// new pairing link for its published port (`t3_pairing`). The web app lists every
+    /// environment it paired with.
     pub async fn open_in_t3_web(self: &Arc<Self>, id: &str) -> Res<()> {
+        self.open_t3_pairing(id, |p| {
+            t3::web_pairing_link(&p.server_url, &p.code, &p.name)
+        })
+        .await
+    }
+
+    /// Opens the T3 server on sandbox `id` itself in the default browser: its own web UI, at
+    /// its published port, which shows that server only. With a new pairing code
+    /// (`t3_pairing`).
+    pub async fn open_t3_server(self: &Arc<Self>, id: &str) -> Res<()> {
+        self.open_t3_pairing(id, |p| t3::pairing_url(&p.server_url, &p.code))
+            .await
+    }
+
+    /// A new pairing for T3 Code's mobile app (`t3_pairing`): the server URL and code to type
+    /// in, and a QR code of the pairing URL, which T3's own `t3 pair` shows too. The code is
+    /// handed to the UI only, never kept in the state.
+    pub async fn t3_phone_pairing(self: &Arc<Self>, id: &str) -> Res<PhonePairingView> {
         let account = self.account();
-        let r = self.open_in_t3_web_now(id).await;
+        let r = self.t3_pairing(id, |_, _| Ok(())).await;
+        self.note_ade_error(account, &r);
+        let p = r?;
+        let url = t3::pairing_url(&p.server_url, &p.code);
+        Ok(PhonePairingView {
+            qr_svg: t3::qr_svg(&url)
+                .ok_or_else(|| ErrorView::other("Could not make the QR code"))?,
+            server_url: p.server_url,
+            code: p.code,
+            pairing_url: url,
+            expires_minutes: t3::PAIR_MINUTES,
+        })
+    }
+
+    /// `t3_pairing`, then opens the link `link` makes of it.
+    async fn open_t3_pairing(
+        self: &Arc<Self>,
+        id: &str,
+        link: impl FnOnce(&T3Pairing) -> String,
+    ) -> Res<()> {
+        let account = self.account();
+        let r = self
+            .t3_pairing(id, |account, p| self.open_for(account, &link(p)))
+            .await
+            .map(|_| ());
         let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
         r
     }
 
-    async fn open_in_t3_web_now(self: &Arc<Self>, id: &str) -> Res<()> {
+    /// A new pairing of T3 on sandbox `id` for a client that is not T3 Code on this computer (a
+    /// browser, a phone), then `then` with it, inside the sandbox's action: wakes the sandbox,
+    /// syncs it when T3 Code on this computer needs that for a pairing, as Open does, and makes
+    /// a new code. It pairs with the published port, which those clients reach over HTTPS,
+    /// never with the local T3 proxy. It needs T3 on the sandbox, not a pairing from this
+    /// computer, and leaves T3 Code's pairing, the proxy and the connected set as they are.
+    async fn t3_pairing(
+        self: &Arc<Self>,
+        id: &str,
+        then: impl FnOnce(u64, &T3Pairing) -> Res<()>,
+    ) -> Res<T3Pairing> {
         let (client, account, (has_t3, name, desktop)) = self.signed_in_with(|i| {
             let name = i
                 .state
@@ -4396,18 +4419,29 @@ impl Core {
                 "T3 is not on this sandbox. Install T3 Code on it first.",
             ));
         }
+        let made = std::sync::Mutex::new(None);
         let r = async {
             connect::ready_for_pairing_again(&client, Ade::T3, id, desktop.as_deref(), |v, out| {
                 self.record_sync(id, v, out, account)
             })
             .await
             .map_err(ErrorView::from)?;
-            let link = connect::web_pair_link(&client, id, &name)
+            let (server_url, code) = connect::pair_code(&client, Ade::T3, id)
                 .await
                 .map_err(ErrorView::from)?;
-            self.open_for(account, &link)
+            let p = T3Pairing {
+                server_url,
+                code,
+                name,
+            };
+            then(account, &p)?;
+            *made.lock().unwrap_or_else(PoisonError::into_inner) = Some(p);
+            Ok(())
         };
-        self.act_on(account, id, r).await
+        self.act_on(account, id, r).await?;
+        made.into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ok_or_else(account_changed)
     }
 
     /// Shows the T3 switch guide instead of opening the proxy's pairing link, when T3 Code most
@@ -8333,74 +8367,6 @@ mod tests {
         })
     }
 
-    /// A mock API for one running sandbox `m1` that can pair; `delay` slows the pairing.
-    async fn pairing_server(delay: Duration) -> (wiremock::MockServer, Url) {
-        use wiremock::matchers::{body_string_contains, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/machines/m1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(machine_json()))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/machines"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"machines": [], "nextCursor": null})),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/v1/machines/m1/exec"))
-            .and(body_string_contains("t3 pair"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!(
-                        {"stdout": "Token: abc123\n", "stderr": "", "exitCode": 0}
-                    ))
-                    .set_delay(delay),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/v1/machines/m1/ports"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!(
-                {"id": "p1", "port": 3774, "url": "https://m1.example.test", "access": "public"}
-            )))
-            .mount(&server)
-            .await;
-        let base = Url::parse(&server.uri()).unwrap();
-        (server, base)
-    }
-
-    #[tokio::test]
-    async fn a_failed_connected_list_save_stays_visible_after_pair_again() {
-        let (_server, base) = pairing_server(Duration::ZERO).await;
-        let core = core_on(base.clone(), Arc::new(FailingConnected));
-        sign_in_as(&core, &base, 7);
-        core.pair_again("m1", None).await.unwrap();
-        let e = core.state().error.expect("error shown");
-        assert!(e.message.contains("disk full"), "{e:?}");
-    }
-
-    #[tokio::test]
-    async fn pair_again_in_flight_during_sign_out_remembers_nothing() {
-        let (_server, base) = pairing_server(Duration::from_millis(600)).await;
-        let store = Arc::new(MemoryConnectedStore::default());
-        let core = core_on(base.clone(), store.clone());
-        sign_in_as(&core, &base, 7);
-        let c = core.clone();
-        let call = tokio::spawn(async move { c.pair_again("m1", None).await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        core.sign_out().await.unwrap();
-        let _ = call.await.unwrap();
-        // Another account signs in meanwhile.
-        sign_in_as(&core, &base, 8);
-        assert!(store.load(7).is_empty() && store.load(8).is_empty());
-        assert!(core.lock().data.connected.is_empty());
-    }
-
     #[tokio::test]
     async fn a_connect_result_after_sign_out_is_dropped() {
         let store = Arc::new(MemoryConnectedStore::default());
@@ -8476,33 +8442,6 @@ mod tests {
         );
         assert!(core.lock().data.connected.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
-    }
-
-    #[tokio::test]
-    async fn a_pair_again_that_fails_after_sign_out_leaves_no_error_for_the_next_account() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/machines/m1"))
-            .respond_with(
-                ResponseTemplate::new(500)
-                    .set_body_json(serde_json::json!({"error": {
-                        "code": "boom", "message": "failed", "retryable": false}}))
-                    .set_delay(Duration::from_millis(500)),
-            )
-            .mount(&server)
-            .await;
-        let base = Url::parse(&server.uri()).unwrap();
-        let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
-        sign_in_as(&core, &base, 7);
-        let c = core.clone();
-        let call = tokio::spawn(async move { c.pair_again("m1", None).await });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        core.sign_out().await.unwrap();
-        sign_in_as(&core, &base, 8);
-        assert!(call.await.unwrap().is_err(), "the caller still sees it");
-        assert_eq!(core.state().error, None, "the new account shows no error");
     }
 
     #[tokio::test]
@@ -8624,25 +8563,6 @@ mod tests {
     ) -> (Arc<Core>, Arc<Mutex<Vec<String>>>) {
         let (core, opened) = recording_core(base, keys, ssh, home);
         (Arc::new(core), opened)
-    }
-
-    #[tokio::test]
-    async fn pair_again_after_an_account_switch_opens_nothing() {
-        let (_server, base) = pairing_server(Duration::from_millis(600)).await;
-        let (core, opened) = core_full(
-            base.clone(),
-            Arc::new(MemoryKeyStore::default()),
-            Arc::new(MemorySshStore::default()),
-            PathBuf::from("/nonexistent"),
-        );
-        sign_in_as(&core, &base, 7);
-        let c = core.clone();
-        let call = tokio::spawn(async move { c.pair_again("m1", None).await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        core.sign_out().await.unwrap();
-        sign_in_as(&core, &base, 8);
-        let _ = call.await.unwrap();
-        assert!(opened.lock().unwrap().is_empty(), "no pairing link opened");
     }
 
     /// The reply to a new SSH token `token` of `m1`, a background one when `background`.
@@ -9551,22 +9471,33 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn open_in_t3_web_pairs_the_web_app_with_the_published_port() {
+    /// A sandbox marked with T3, not connected from here, whose T3 answers with a current
+    /// setup at 0.1.11 and gives the pairing code `abc123` after `delay`, at the published
+    /// port `https://3774-m1.example.test`.
+    async fn t3_elsewhere_server(delay: Duration) -> (wiremock::MockServer, Url) {
         use wiremock::matchers::{body_string_contains, method, path};
         use wiremock::{Mock, ResponseTemplate};
-        // T3 is on the sandbox, but no pairing from this computer: the web app needs none.
         let (server, base) =
             cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})).await;
-        Mock::given(method("POST"))
-            .and(path("/v1/machines/m1/exec"))
-            .and(body_string_contains("t3 pair"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"stdout": "Token: abc123\n", "stderr": "", "exitCode": 0}),
-            ))
-            .with_priority(1)
-            .mount(&server)
-            .await;
+        let version = format!("t3 v0.1.11\n{}\n", crate::ade::t3::setup_line());
+        for (cmd, stdout, delay) in [
+            ("t3 --version", version.as_str(), Duration::ZERO),
+            ("t3 pair", "Token: abc123\n", delay),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains(cmd))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(
+                            serde_json::json!({"stdout": stdout, "stderr": "", "exitCode": 0}),
+                        )
+                        .set_delay(delay),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("POST"))
             .and(path("/v1/machines/m1/ports"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
@@ -9574,6 +9505,15 @@ mod tests {
             )))
             .mount(&server)
             .await;
+        (server, base)
+    }
+
+    /// A signed-in core on `t3_elsewhere_server`, with T3 Code 0.1.11 on this computer, and
+    /// what it opened.
+    async fn t3_elsewhere_core(
+        delay: Duration,
+    ) -> (Arc<Core>, Arc<Mutex<Vec<String>>>, wiremock::MockServer) {
+        let (server, base) = t3_elsewhere_server(delay).await;
         let (core, opened) = core_full(
             base.clone(),
             Arc::new(MemoryKeyStore::default()),
@@ -9581,26 +9521,103 @@ mod tests {
             PathBuf::from("/nonexistent"),
         );
         sign_in_as(&core, &base, 7);
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.11".into())));
         core.refresh(false).await;
         assert!(!core.state().sandboxes[0].connected);
+        (core, opened, server)
+    }
 
+    #[tokio::test]
+    async fn the_browser_and_phone_pairings_use_the_published_port_and_leave_t3_code_alone() {
+        let (core, opened, server) = t3_elsewhere_core(Duration::ZERO).await;
+        // app.t3.codes, with every environment the browser paired.
         assert_eq!(core.open_in_t3_web("m1").await, Ok(()));
+        // The sandbox's own T3 server: that server only.
+        assert_eq!(core.open_t3_server("m1").await, Ok(()));
         assert_eq!(
-            *opened.lock().unwrap(),
+            take(&opened),
             [
-                "https://app.t3.codes/pair?host=https%3A%2F%2F3774-m1.example.test&label=dev+1#token=abc123"
+                "https://app.t3.codes/pair?host=https%3A%2F%2F3774-m1.example.test&label=dev+1#token=abc123",
+                "https://3774-m1.example.test/pair#token=abc123",
             ]
+        );
+        // A phone: the server URL and code to type in, and a QR code of the pairing URL.
+        let p = core.t3_phone_pairing("m1").await.unwrap();
+        assert_eq!(
+            (
+                p.server_url.as_str(),
+                p.code.as_str(),
+                p.pairing_url.as_str(),
+                p.expires_minutes
+            ),
+            (
+                "https://3774-m1.example.test",
+                "abc123",
+                "https://3774-m1.example.test/pair#token=abc123",
+                5
+            )
+        );
+        assert!(p.qr_svg.starts_with("<?xml") || p.qr_svg.contains("<svg"));
+        assert!(take(&opened).is_empty(), "the phone pairing opens nothing");
+        assert!(
+            !serde_json::to_string(&core.state())
+                .unwrap()
+                .contains("abc123"),
+            "the code never enters the state"
         );
         assert_eq!(core.state().error, None);
         assert!(
             !core.state().sandboxes[0].connected,
-            "the desktop pairing is untouched"
+            "T3 Code's pairing is untouched"
         );
         let reqs = server.received_requests().await.unwrap();
         assert!(
             !reqs.iter().any(|r| r.method.as_str() == "PATCH"),
             "no mark change"
         );
+    }
+
+    #[tokio::test]
+    async fn a_browser_pairing_after_an_account_switch_opens_nothing() {
+        let (core, opened, server) = t3_elsewhere_core(Duration::from_millis(600)).await;
+        let base = Url::parse(&server.uri()).unwrap();
+        let c = core.clone();
+        let call = tokio::spawn(async move { c.open_t3_server("m1").await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        core.sign_out().await.unwrap();
+        sign_in_as(&core, &base, 8);
+        let _ = call.await.unwrap();
+        assert!(take(&opened).is_empty(), "no pairing link opened");
+        assert_eq!(core.state().error, None, "the new account shows no error");
+    }
+
+    #[tokio::test]
+    async fn an_open_of_a_sandbox_set_up_elsewhere_during_sign_out_remembers_nothing() {
+        let (server, base) = t3_elsewhere_server(Duration::from_millis(600)).await;
+        let store = Arc::new(MemoryConnectedStore::default());
+        let core = core_on(base.clone(), store.clone());
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        let c = core.clone();
+        let call = tokio::spawn(async move { c.open_in_ade("m1", Some(Ade::T3)).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        core.sign_out().await.unwrap();
+        let _ = call.await.unwrap();
+        sign_in_as(&core, &base, 8);
+        assert!(store.load(7).is_empty() && store.load(8).is_empty());
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_failed_connected_list_save_stays_visible_after_an_open_of_a_sandbox_set_up_elsewhere()
+     {
+        let (_server, base) = t3_elsewhere_server(Duration::ZERO).await;
+        let core = core_on(base.clone(), Arc::new(FailingConnected));
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        core.open_in_ade("m1", Some(Ade::T3)).await.unwrap();
+        let e = core.state().error.expect("error shown");
+        assert!(e.message.contains("disk full"), "{e:?}");
     }
 
     #[tokio::test]
@@ -9742,118 +9759,6 @@ mod tests {
         assert!(opened.is_empty() && !paired(&execs));
     }
 
-    #[tokio::test]
-    async fn pair_again_follows_the_same_rule_as_open() {
-        let pairs = |s: &[wiremock::Request]| {
-            s.iter()
-                .filter(|r| String::from_utf8_lossy(&r.body).contains(r#""cmd":"t3 pair"#))
-                .count()
-        };
-        // Both sides use DPoP and the old setup cannot be refreshed: no link, the busy error.
-        let (core, _, _, _, server) =
-            open_after_refresh("0.1.12", "t3 v0.1.12\n", 3, "T3 is busy, update deferred").await;
-        let e = core.pair_again("m1", None).await.unwrap_err();
-        assert_eq!(
-            (e.kind, e.message.as_str()),
-            (crate::errors::ErrorKind::AdeBusy, BUSY)
-        );
-        assert_eq!(core.state().error.map(|e| e.message).as_deref(), Some(BUSY));
-        assert_eq!(pairs(&server.received_requests().await.unwrap()), 0);
-        // T3 Code 0.1.10 pairs with a bearer token: Pair again pairs as before.
-        let (core, _, _, _, server) =
-            open_after_refresh("0.1.10", "t3 v0.1.10\n", 3, "T3 is busy, update deferred").await;
-        assert_eq!(core.pair_again("m1", None).await, Ok(()));
-        assert_eq!(pairs(&server.received_requests().await.unwrap()), 2);
-    }
-
-    /// Pair again through the T3 proxy (on by default, T3 Code 0.1.13) on a sandbox
-    /// with T3 0.1.13 and an older setup, whose refresh exits `code` with `stderr`. The proxy's
-    /// own pairing fails here (the sandbox's descriptor answers 404): what matters is whether
-    /// the refresh came first. The core's result and the API requests, in order.
-    async fn pair_again_through_the_proxy(
-        code: i32,
-        stderr: &str,
-    ) -> (Arc<Core>, Res<()>, Vec<wiremock::Request>) {
-        use wiremock::matchers::{body_string_contains, method, path};
-        use wiremock::{Mock, ResponseTemplate};
-        let (server, base) =
-            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})).await;
-        for (cmd, stdout, code, stderr) in [
-            ("t3 --version", "t3 v0.1.13\n", 0, ""),
-            (r#""cmd":"set -eu\nprobe="#, "", code, stderr),
-        ] {
-            Mock::given(method("POST"))
-                .and(path("/v1/machines/m1/exec"))
-                .and(body_string_contains(cmd))
-                .respond_with(ResponseTemplate::new(200).set_body_json(
-                    serde_json::json!({"stdout": stdout, "stderr": stderr, "exitCode": code}),
-                ))
-                .with_priority(1)
-                .mount(&server)
-                .await;
-        }
-        Mock::given(method("POST"))
-            .and(path("/v1/machines/m1/ports"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
-                {"id": "p1", "port": 3774, "url": server.uri(), "access": "public"}
-            )))
-            .mount(&server)
-            .await;
-        let (core, _opened) = core_full(
-            base.clone(),
-            Arc::new(MemoryKeyStore::default()),
-            Arc::new(MemorySshStore::default()),
-            PathBuf::from("/nonexistent"),
-        );
-        sign_in_as(&core, &base, 7);
-        core.update(|i| {
-            i.state.set_desktop(Ade::T3, Some("0.1.13".into()));
-            i.data.connected.insert("m1".into());
-        });
-        core.refresh(false).await;
-        let dir = tempfile::tempdir().unwrap();
-        let hub = t3proxy::Hub::new(
-            dir.path().to_path_buf(),
-            Arc::new(t3proxy::hub::Instabox::new(Arc::new(|| None::<Client>))),
-            Arc::new(t3proxy::hub::MemoryTokenStore::default()),
-            t3proxy::runtime::Tuning::default(),
-            false,
-        );
-        core.set_t3_proxy(hub, t3proxy::Gate::parse(None));
-        let r = core.pair_again("m1", None).await;
-        (core, r, server.received_requests().await.unwrap())
-    }
-
-    #[tokio::test]
-    async fn pair_again_through_the_t3_proxy_brings_an_old_setup_up_to_date_first() {
-        let refresh = |r: &wiremock::Request| {
-            String::from_utf8_lossy(&r.body).contains(r#""cmd":"set -eu\nprobe="#)
-        };
-        let publish = |r: &wiremock::Request| r.url.path().ends_with("/ports");
-        // T3 busy: the established busy error, and the proxy is not asked to pair.
-        let (core, r, requests) =
-            pair_again_through_the_proxy(3, "T3 is busy, update deferred").await;
-        let e = r.unwrap_err();
-        assert_eq!(
-            (e.kind, e.message.as_str()),
-            (crate::errors::ErrorKind::AdeBusy, BUSY)
-        );
-        assert_eq!(core.state().error.map(|e| e.message).as_deref(), Some(BUSY));
-        assert!(requests.iter().any(refresh), "the refresh ran");
-        assert!(!requests.iter().any(publish), "no pairing");
-        // T3 idle: the setup is refreshed, then the proxy pairs.
-        let (_core, r, requests) = pair_again_through_the_proxy(0, "").await;
-        let refreshed = requests.iter().position(refresh).expect("the refresh ran");
-        let published = requests.iter().position(publish).expect("the proxy paired");
-        assert!(refreshed < published, "refreshed before the pairing");
-        assert!(
-            r.unwrap_err()
-                .message
-                .starts_with("The T3 proxy could not pair"),
-            "the proxy's own pairing, against a fake descriptor"
-        );
-    }
-
     /// A signed-in core with T3 Code 0.1.13 and sandbox m1 marked with T3 at its current
     /// setup, `connected` from this computer or not, and a recording clipboard. With `proxy`,
     /// the T3 proxy is on (the default) with its state in `proxy`'s folder, and the
@@ -9981,7 +9886,7 @@ mod tests {
         );
         core.set_t3_proxy(hub, t3proxy::Gate::Tested);
 
-        let e = core.pair_again("m1", None).await.unwrap_err();
+        let e = core.open_in_ade("m1", Some(Ade::T3)).await.unwrap_err();
         assert_eq!(e, ErrorView::no_connection());
         assert_eq!(core.state().error, Some(e));
         assert!(take(&opened).is_empty(), "nothing opens");
@@ -10011,8 +9916,8 @@ mod tests {
     }
 
     /// The user denies the keychain when the T3 proxy pairs, then picks another ADE: the error
-    /// is T3's own (its proxy's pairing), so it goes. A new sandbox in T3 mode, Install, Open
-    /// and Pair again all pair through the proxy.
+    /// is T3's own (its proxy's pairing), so it goes. A new sandbox in T3 mode, Install and
+    /// Open all pair through the proxy.
     #[tokio::test]
     async fn switching_the_ade_clears_a_t3_proxy_pairing_the_keychain_refused() {
         use wiremock::matchers::{method, path};
@@ -10055,11 +9960,10 @@ mod tests {
         core.ade_switched();
         assert_eq!(error(), None, "the new sandbox's pairing is T3's");
 
-        for action in ["install", "open", "pair again"] {
+        for action in ["install", "open"] {
             let r = match action {
                 "install" => core.connect_sandbox("m1", Some(Ade::T3)).await,
-                "open" => core.open_in_ade("m1", Some(Ade::T3)).await,
-                _ => core.pair_again("m1", None).await,
+                _ => core.open_in_ade("m1", Some(Ade::T3)).await,
             };
             assert_eq!(r.unwrap_err().message, refused, "{action}");
             assert_eq!(error().as_deref(), Some(refused.as_str()), "{action}");
@@ -10118,10 +10022,10 @@ mod tests {
                 .unwrap()
                 .contains("token=")
         );
-        // Closed for now: Pair again shows it again.
+        // Closed for now: the next Open shows it again.
         core.close_t3_switch("m1", false).await;
         assert_eq!(core.state().t3_switch, None);
-        assert_eq!(core.pair_again("m1", None).await, Ok(()));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(take(&opened).is_empty());
         assert!(core.state().t3_switch.is_some(), "shown again");
         // T3 Code added the proxy as a route: switched, the guide is not due any more.
@@ -10134,7 +10038,7 @@ mod tests {
         // T3 Code updated itself to a version the proxy was not tried with. It reaches this
         // sandbox through the proxy, so it keeps it: T3 Code would refuse the published port.
         core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.14".into())));
-        assert_eq!(core.pair_again("m1", None).await, Ok(()));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(proxy_link(&take(&opened)), "still the proxy's pairing link");
         core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
 
@@ -10157,7 +10061,7 @@ mod tests {
         // A sandbox InstaADE never paired from here: T3 Code has not saved it, no guide.
         let dir = tempfile::tempdir().unwrap();
         let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
-        assert_eq!(core.pair_again("m1", None).await, Ok(()));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(proxy_link(&take(&opened)));
         assert_eq!(core.state().t3_switch, None);
     }
@@ -10222,7 +10126,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_direct_pairing_after_a_first_proxy_pairing_brings_the_switch_guide_back() {
-        for direct in ["open", "pair again", "connect"] {
+        for direct in ["open", "connect"] {
             let dir = tempfile::tempdir().unwrap();
             let (core, opened, _, _server) = t3_switch_core(false, Some(dir.path())).await;
             assert_eq!(core.connect_sandbox("m1", Some(Ade::T3)).await, Ok(()));
@@ -10230,7 +10134,6 @@ mod tests {
             core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
             let r = match direct {
                 "open" => core.open_in_ade("m1", Some(Ade::T3)).await,
-                "pair again" => core.pair_again("m1", Some(Ade::T3)).await,
                 _ => core.connect_sandbox("m1", Some(Ade::T3)).await,
             };
             assert_eq!(r, Ok(()), "{direct}");
@@ -10319,7 +10222,7 @@ mod tests {
     async fn the_t3_switch_guide_never_shows_with_the_proxy_off() {
         let (core, opened, _, _server) = t3_switch_core(true, None).await;
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
-        assert_eq!(core.pair_again("m1", None).await, Ok(()));
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         let opened = take(&opened);
         assert_eq!(opened.len(), 2);
         assert!(

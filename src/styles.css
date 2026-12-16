@@ -1140,6 +1140,19 @@ pre.banner-text {
   gap: 6px;
 }
 
+/* The phone pairing dialog: the QR code white for any camera, then the fields to type in */
+.phone-qr {
+  align-self: center;
+  width: 200px;
+  height: 200px;
+  border-radius: 6px;
+  background: #fff;
+  image-rendering: pixelated;
+}
+.phone-field .dialog-copy {
+  margin-top: 2px;
+}
+
 /* Details, settings and the new sandbox form */
 .stack {
   display: flex;
