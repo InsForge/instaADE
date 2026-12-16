@@ -3101,10 +3101,13 @@ impl Core {
         });
     }
 
-    /// Open in the ADE's app. A pairing ADE (T3) on a sandbox connected from here and marked
-    /// with it: wake it, sync the ADE, then open a new pairing link (no setup, no mark change),
-    /// so the app gets the sandbox back even when it lost it. No link when the sync left a setup
-    /// that would refuse the pairing (`sync_before_pairing`). A link ADE (cmux) on a sandbox
+    /// Open in the ADE's app. A pairing ADE (T3) on a sandbox marked with it: wake it, sync the
+    /// ADE, then open a new pairing link (no setup, no mark change), so the app gets the sandbox
+    /// back even when it lost it. No link when the sync left a setup that would refuse the
+    /// pairing (`sync_before_pairing`). A sandbox this computer did not connect asks the sandbox
+    /// first: when the ADE answers with its version there, it opens the same way and joins the
+    /// connected set; when it does not (not there, or the sandbox could not be asked), Open goes
+    /// through the connect flow, as Install does. A link ADE (cmux) on a sandbox
     /// marked with it: wake it, since its SSH link does not wake a paused one, then open its
     /// link with an SSH token. An SSH host ADE (Orca, Paseo) on a sandbox marked with it: wake
     /// it, write its host and start the app.
@@ -3119,20 +3122,38 @@ impl Core {
             let ready = ade.is_some_and(|a| {
                 i.data.ades_of(id).contains(&a)
                     && match a.open() {
-                        Open::Pair(_) => connected,
+                        // Not connected from here: the sandbox says below whether it is set up.
+                        Open::Pair(_) => true,
                         Open::Link(_) => true,
                         Open::SshHost(_) => true,
                         Open::Host(_) => true,
                         Open::Terminal(_) => true,
                     }
             });
-            (ready, ade, ade.and_then(|a| i.sync_version(a)))
+            (ready, ade, ade.and_then(|a| i.sync_version(a)), connected)
         });
-        let (client, account, ade, version) = match snapshot {
-            Ok((client, account, (true, Some(ade), version))) => (client, account, ade, version),
+        let (client, account, ade, version, connected) = match snapshot {
+            Ok((client, account, (true, Some(ade), version, connected))) => {
+                (client, account, ade, version, connected)
+            }
             // `open_in_ade` notes its error and turns it into Ok when the sandbox was deleted.
             _ => return self.connect_sandbox_now(id, asked).await,
         };
+        // A pairing ADE this computer did not connect: the sandbox's mark says the ADE was set
+        // up from somewhere (another computer, another build of this app, or a copy whose
+        // connected set was lost). Its version there says whether it still is; only a sandbox
+        // without it needs the setup of the connect flow.
+        let unlisted = matches!(ade.open(), Open::Pair(_)) && !connected;
+        if unlisted {
+            let found = match sandbox::ensure_running(&client, id).await {
+                Ok(_) => sandbox::sync::installed_version(&client, ade, id).await,
+                Err(_) => None,
+            };
+            if found.is_none() {
+                return self.connect_sandbox_now(id, asked).await;
+            }
+        }
+        let paired = std::sync::atomic::AtomicBool::new(false);
         let r = async {
             if let Open::Terminal(_) = ade.open() {
                 return self.open_terminal(ade, id, account).await;
@@ -3180,9 +3201,14 @@ impl Core {
                     link
                 }
             };
+            paired.store(true, std::sync::atomic::Ordering::SeqCst);
             self.open_for(account, &link)
         };
         let out = self.act_on(account, id, r).await;
+        if unlisted && paired.load(std::sync::atomic::Ordering::SeqCst) {
+            // After `act`, which clears the error: a failed save stays visible.
+            self.remember(id, account).await;
+        }
         if out.is_ok() {
             self.refresh_probe(ade, id, account);
             self.finish_claude_onboarding(ade, id, account);
@@ -9358,6 +9384,99 @@ mod tests {
             .map(|r| String::from_utf8_lossy(&r.body).to_string())
             .collect();
         assert!(execs.iter().any(|e| e.contains("v=0.1.11")), "T3 setup ran");
+    }
+
+    #[tokio::test]
+    async fn open_in_t3_of_a_marked_sandbox_without_t3_there_sets_it_up() {
+        // Marked with T3, not connected from here, and T3 does not answer (the default exec
+        // reply prints no version): the mark is stale, so Open sets T3 up as Install does.
+        let (server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})).await;
+        let (core, _opened) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.11".into())));
+        core.refresh(false).await;
+        let _ = core.open_in_ade("m1", Some(Ade::T3)).await;
+        let execs: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/exec"))
+            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+            .collect();
+        assert!(execs.iter().any(|e| e.contains("v=0.1.11")), "T3 setup ran");
+    }
+
+    #[tokio::test]
+    async fn open_in_t3_of_a_sandbox_set_up_elsewhere_pairs_without_a_setup() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        // Marked with T3 but not connected from here (another computer, another build of the
+        // app, a lost connected set). T3 answers with a current setup at the desktop's
+        // version, so Open pairs right away: no setup, and the sandbox joins the connected set.
+        let (server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})).await;
+        let version = format!("t3 v0.1.11\n{}\n", crate::ade::t3::setup_line());
+        for (cmd, stdout) in [
+            ("t3 --version", version.as_str()),
+            ("t3 pair", "Token: abc123\n"),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains(cmd))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": stdout, "stderr": "", "exitCode": 0}),
+                ))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/ports"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"id": "p1", "port": 3774, "url": "https://3774-m1.example.test", "access": "public"}
+            )))
+            .mount(&server)
+            .await;
+        let (core, opened) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.11".into())));
+        core.refresh(false).await;
+        assert!(!core.state().sandboxes[0].connected);
+
+        assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
+        assert_eq!(
+            *opened.lock().unwrap(),
+            ["t3code://pair?pairingUrl=https%3A%2F%2F3774-m1.example.test%2Fpair%23token%3Dabc123"]
+        );
+        assert_eq!(core.state().error, None);
+        assert_eq!(core.state().progress, None, "no setup progress");
+        assert!(
+            core.state().sandboxes[0].connected,
+            "connected from here now"
+        );
+        let reqs = server.received_requests().await.unwrap();
+        let execs: Vec<String> = reqs
+            .iter()
+            .filter(|r| r.url.path().ends_with("/exec"))
+            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+            .collect();
+        assert!(!execs.iter().any(|e| e.contains("v=0.1.11")), "no setup");
+        assert!(
+            !reqs.iter().any(|r| r.method.as_str() == "PATCH"),
+            "no mark change"
+        );
     }
 
     #[tokio::test]

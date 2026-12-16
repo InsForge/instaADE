@@ -148,6 +148,18 @@ pub async fn sync_if_pairing_needs_it(
     Some(sync_found(client, ade, machine_id, desktop_version, &found).await)
 }
 
+/// The ADE's version on sandbox `id`, read by its version script. None when the ADE has no
+/// version script, the script could not run or failed, or it found no version: then the ADE
+/// is not set up there, whatever the sandbox's mark says.
+pub async fn installed_version(client: &Client, ade: Ade, id: &str) -> Option<String> {
+    let script = ade.version_script()?;
+    let out = run(client, id, script, QUERY_TIMEOUT_SECS).await.ok()?;
+    if out.exit_code != 0 || out.timed_out {
+        return None;
+    }
+    ade.parse_version(&out.stdout)
+}
+
 fn nothing_installed() -> SyncOutcome {
     SyncOutcome {
         decision: Decision::UpToDate,
