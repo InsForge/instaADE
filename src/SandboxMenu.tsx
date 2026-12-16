@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
+import { openInT3Web, openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
@@ -135,6 +135,8 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
   const thread = s.role === "ampOrb" ? threadUrl(s.name) : null;
   const has = !!ade && hasAde(s, ade);
   const paired = !!ade && pairs(ade) && has && s.connected;
+  // T3 Code's web app pairs with the sandbox's published port: it needs T3 there, not a pairing from here.
+  const web = ade === "t3" && has;
   const copySsh = () => {
     close(true);
     // The command is asked for only now: each new one may mint a 30-day token.
@@ -178,6 +180,11 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
         </Item>
       )}
       {paired && <Item onClick={() => act(() => pairAgain(s.id))}>Pair again</Item>}
+      {web && (
+        <Item disabled={busy} onClick={() => act(() => openInT3Web(s.id))}>
+          Open in T3 Web
+        </Item>
+      )}
       {s.role === "ampOrbProvider" && (
         <Item
           onClick={() => {

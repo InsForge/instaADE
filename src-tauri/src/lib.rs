@@ -280,6 +280,7 @@ pub fn run() {
             commands::open_in_t3,
             commands::open_ade_in_terminal,
             commands::pair_again,
+            commands::open_in_t3_web,
             commands::copy_t3_switch_url,
             commands::close_t3_switch,
             commands::dismiss_next_step,

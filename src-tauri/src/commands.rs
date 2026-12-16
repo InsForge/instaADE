@@ -144,6 +144,12 @@ pub async fn pair_again(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<(
     core.inner().clone().pair_again(&id, ade).await
 }
 
+/// Opens the sandbox in T3 Code's web app (app.t3.codes) with a new pairing link.
+#[tauri::command]
+pub async fn open_in_t3_web(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().open_in_t3_web(&id).await
+}
+
 /// Copies a new pairing URL of the sandbox's T3 proxy, for T3 Code's Add route (the T3 switch
 /// guide). It is cleared from the clipboard a minute later.
 #[tauri::command]

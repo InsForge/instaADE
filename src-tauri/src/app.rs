@@ -4337,6 +4337,53 @@ impl Core {
         out
     }
 
+    /// Opens sandbox `id` in T3 Code's web app (app.t3.codes) in the default browser: wakes it,
+    /// syncs it when T3 Code on this computer needs that for a pairing (as Pair again does),
+    /// makes a new pairing code and opens the web app's pairing link with the published port.
+    /// It needs T3 on the sandbox, not a pairing from this computer, and leaves the desktop
+    /// app's pairing, the local proxy and the connected list as they are.
+    pub async fn open_in_t3_web(self: &Arc<Self>, id: &str) -> Res<()> {
+        let account = self.account();
+        let r = self.open_in_t3_web_now(id).await;
+        let r = self.unless_deleted(account, Some(id), r);
+        self.note_ade_error(account, &r);
+        r
+    }
+
+    async fn open_in_t3_web_now(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (client, account, (has_t3, name, desktop)) = self.signed_in_with(|i| {
+            let name = i
+                .state
+                .sandboxes
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            (
+                i.data.ades_of(id).contains(&Ade::T3),
+                name,
+                i.sync_version(Ade::T3),
+            )
+        })?;
+        if !has_t3 {
+            return Err(ErrorView::other(
+                "T3 is not on this sandbox. Install T3 Code on it first.",
+            ));
+        }
+        let r = async {
+            connect::ready_for_pairing_again(&client, Ade::T3, id, desktop.as_deref(), |v, out| {
+                self.record_sync(id, v, out, account)
+            })
+            .await
+            .map_err(ErrorView::from)?;
+            let link = connect::web_pair_link(&client, id, &name)
+                .await
+                .map_err(ErrorView::from)?;
+            self.open_for(account, &link)
+        };
+        self.act_on(account, id, r).await
+    }
+
     /// Shows the T3 switch guide instead of opening the proxy's pairing link, when T3 Code most
     /// likely saved sandbox `id` with its published port: InstaADE paired it from this computer
     /// before (`connected`), yet T3 Code never paired with its proxy (`Hub::switch_guide`). That
@@ -9382,6 +9429,79 @@ mod tests {
         assert!(
             !reqs.iter().any(|r| r.method.as_str() == "PATCH"),
             "no mark change"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_in_t3_web_pairs_the_web_app_with_the_published_port() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        // T3 is on the sandbox, but no pairing from this computer: the web app needs none.
+        let (server, base) =
+            cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .and(body_string_contains("t3 pair"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"stdout": "Token: abc123\n", "stderr": "", "exitCode": 0}),
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/ports"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"id": "p1", "port": 3774, "url": "https://3774-m1.example.test", "access": "public"}
+            )))
+            .mount(&server)
+            .await;
+        let (core, opened) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        assert!(!core.state().sandboxes[0].connected);
+
+        assert_eq!(core.open_in_t3_web("m1").await, Ok(()));
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [
+                "https://app.t3.codes/pair?host=https%3A%2F%2F3774-m1.example.test&label=dev+1#token=abc123"
+            ]
+        );
+        assert_eq!(core.state().error, None);
+        assert!(
+            !core.state().sandboxes[0].connected,
+            "the desktop pairing is untouched"
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.method.as_str() == "PATCH"),
+            "no mark change"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_in_t3_web_needs_t3_on_the_sandbox() {
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        let (core, opened) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        let e = core.open_in_t3_web("m1").await.unwrap_err();
+        assert!(e.message.contains("Install T3 Code"), "{e:?}");
+        assert!(opened.lock().unwrap().is_empty());
+        let reqs = server.received_requests().await.unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.url.path().ends_with("/exec")),
+            "nothing ran"
         );
     }
 

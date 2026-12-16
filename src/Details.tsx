@@ -3,6 +3,7 @@ import {
   agentSignIn,
   agentStatus,
   openSsh,
+  openInT3Web,
   pairAgain,
   pause,
   reinstallT3,
@@ -113,6 +114,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
   const ade = mode === "instabox" ? null : mode;
   const has = !!ade && hasAde(s, ade);
   const paired = !!ade && pairs(ade) && has && s.connected;
+  // T3 Code's web app pairs with the sandbox's published port: it needs T3 there, not a pairing from here.
+  const web = ade === "t3" && has;
   const running = s.state === "running";
   const sizeId = useId();
   const sleepId = useId();
@@ -354,12 +357,19 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
             )}
           </section>
 
-          {paired && (
+          {(paired || web) && (
             <div className="pair">
-              <button className="btn md" onClick={() => run(() => pairAgain(s.id))}>
-                Pair again
-              </button>
-              {!s.desktopBehind && (
+              {paired && (
+                <button className="btn md" onClick={() => run(() => pairAgain(s.id))}>
+                  Pair again
+                </button>
+              )}
+              {web && (
+                <button className="btn md" onClick={() => run(() => openInT3Web(s.id))}>
+                  Open in T3 Web
+                </button>
+              )}
+              {paired && !s.desktopBehind && (
                 <button className="btn md" onClick={() => run(() => reinstallT3(s.id))}>
                   Reinstall T3
                 </button>

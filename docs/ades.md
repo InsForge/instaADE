@@ -74,6 +74,14 @@ An older setup refuses a DPoP pairing. T3 Code pairs with DPoP only when both th
 
 T3 Code keeps a sandbox you delete in InstaADE, keeps trying to reach it, and shows that it "did not answer". T3 Code has no way for another app to remove it. So after you delete a sandbox that T3 Code on this computer paired with, InstaADE shows "T3 Code still lists <name>. In T3 Code, open Settings → Environments and remove it."
 
+### T3 Code on the web
+
+**Open in T3 Web**, in a sandbox's … menu and its details, opens the sandbox in T3 Code's web app, [app.t3.codes](https://app.t3.codes), in your default browser. It shows on every sandbox T3 is on, whether or not T3 Code on this computer paired with it.
+
+- It wakes the sandbox and, like **Pair again**, brings an old setup up to date first when the T3 Code app on this computer needs that for a pairing. It then makes a new pairing code and opens `https://app.t3.codes/pair?host=<published port>&label=<sandbox name>#token=<code>`. The code sits after the `#`, so the browser never sends it to app.t3.codes. It works once, for 5 minutes.
+- The web app keeps its environments in the browser and talks to the sandbox straight from the page. It needs HTTPS, so it pairs with the published port, never with the local proxy. A sandbox with app.t3.codes open in a tab stays awake.
+- It leaves T3 Code on this computer as it is: no change to its pairing, the proxy or the connected list. A sandbox you delete stays in the web app until you remove it there.
+
 ### Local proxy
 
 T3 Code keeps a WebSocket open to the sandbox's published port, and instabox counts an open connection to a published port as use, so a sandbox with T3 Code open never sleeps. The local proxy fixes this. It is on by default for the T3 Code versions it was tried with. InstaADE started with `INSTAADE_T3_PROXY=0` in its environment runs no proxy and pairs as before.

@@ -356,10 +356,54 @@ pub fn pairing_link(port_url: &str, code: &str) -> String {
     out
 }
 
+/// T3 Code's web app. It keeps the environments it pairs with in the browser and talks to each
+/// one straight from the page, so a sandbox pairs with it at its published HTTPS port.
+pub const WEB_APP: &str = "https://app.t3.codes";
+
+/// The link that pairs T3 Code's web app (`WEB_APP`) with the T3 server at the published
+/// `port_url`, under `label`, with a pairing `code`: `/pair?host=…&label=…#token=…`, the
+/// shape T3 Code's own hosted pairing links have. The code goes in the fragment, which the
+/// browser never sends to the web app's server.
+pub fn web_pairing_link(port_url: &str, code: &str, label: &str) -> String {
+    let mut url = url::Url::parse(WEB_APP).expect("WEB_APP is a URL");
+    url.set_path("/pair");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("host", port_url.trim_end_matches('/'));
+        if !label.trim().is_empty() {
+            q.append_pair("label", label.trim());
+        }
+    }
+    let token: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("token", code)
+        .finish();
+    url.set_fragment(Some(&token));
+    url.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ade::SETUP_EXIT_BUSY;
+
+    #[test]
+    fn web_pairing_link_names_the_host_and_keeps_the_code_in_the_fragment() {
+        let link = web_pairing_link("https://3774-m1.example.test/", "ABCD1234", "my box");
+        assert_eq!(
+            link,
+            "https://app.t3.codes/pair?host=https%3A%2F%2F3774-m1.example.test&label=my+box#token=ABCD1234"
+        );
+        let url = url::Url::parse(&link).unwrap();
+        assert_eq!(url.origin().ascii_serialization(), WEB_APP);
+        assert!(
+            !url.query().unwrap().contains("ABCD1234"),
+            "code only in the fragment"
+        );
+        assert_eq!(
+            web_pairing_link("https://3774-m1.example.test", "c", "  "),
+            "https://app.t3.codes/pair?host=https%3A%2F%2F3774-m1.example.test#token=c"
+        );
+    }
 
     #[test]
     fn parses_stable() {

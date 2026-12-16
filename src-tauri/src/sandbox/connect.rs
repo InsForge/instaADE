@@ -499,6 +499,27 @@ pub async fn pair_link(client: &Client, ade: Ade, id: &str) -> Result<String, Sa
             stderr_tail: format!("{} does not pair", ade.name()),
         });
     };
+    let (port_url, code) = pair_code(client, ade, id).await?;
+    Ok((p.link)(&port_url, &code))
+}
+
+/// The link that pairs T3 Code's web app (app.t3.codes) with T3 on sandbox `id`, under
+/// `label`: a new pairing code, and the published port the browser reaches. The web app
+/// needs HTTPS, so it pairs with the published port, never with the local T3 proxy.
+pub async fn web_pair_link(client: &Client, id: &str, label: &str) -> Result<String, SandboxError> {
+    let (port_url, code) = pair_code(client, Ade::T3, id).await?;
+    Ok(crate::ade::t3::web_pairing_link(&port_url, &code, label))
+}
+
+/// A new pairing code from the ADE's server on sandbox `id`, and the URL of its published
+/// port.
+async fn pair_code(client: &Client, ade: Ade, id: &str) -> Result<(String, String), SandboxError> {
+    let Open::Pair(p) = ade.open() else {
+        return Err(SandboxError::Setup {
+            ade,
+            stderr_tail: format!("{} does not pair", ade.name()),
+        });
+    };
     let pair = client
         .exec(
             id,
@@ -524,7 +545,7 @@ pub async fn pair_link(client: &Client, ade: Ade, id: &str) -> Result<String, Sa
         });
     };
     let port = client.publish_port(id, p.port).await?;
-    Ok((p.link)(&port.url, &code))
+    Ok((port.url, code))
 }
 
 /// Pairs the ADE's desktop app again with a connected sandbox: wakes it, makes a new

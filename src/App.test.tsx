@@ -296,6 +296,7 @@ test("the menu of a running, connected sandbox", async () => {
   expect(menuItems()).toEqual([
     "Open in T3 Code",
     "Pair again",
+    "Open in T3 Web",
     "Pause",
     "Resize4 vCPU / 8 GB",
     "Auto sleepAfter 30 min",
@@ -846,6 +847,7 @@ test("details of a sandbox without T3 offer Install T3 Code", async () => {
   await userEvent.click(await screen.findByText("dev-1"));
   expect(screen.queryByRole("button", { name: "Open in T3 Code" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Pair again" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Open in T3 Web" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Install T3 Code" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "t3" });
   await act(async () => {});
@@ -861,6 +863,27 @@ test("details of a sandbox T3 is on but not paired from here: Open pairs it", as
   expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "a", ade: "t3" });
   await act(async () => {});
   expect(screen.queryByText(/Confirm the/)).toBeNull();
+});
+
+test("T3 Web opens a sandbox T3 is on, also one not paired from here", async () => {
+  show({}, [{ connected: false }]);
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  expect(menuItems()).toContain("Open in T3 Web");
+  expect(menuItems()).not.toContain("Pair again");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Open in T3 Web" }));
+  expect(invoke).toHaveBeenCalledWith("open_in_t3_web", { id: "a" });
+  await userEvent.click(screen.getByText("dev-1"));
+  await userEvent.click(screen.getByRole("button", { name: "Open in T3 Web" }));
+  expect(calls("open_in_t3_web")).toHaveLength(2);
+});
+
+test("the menu offers T3 Web only with T3 picked", async () => {
+  picked("cmux");
+  show({}, [{ ades: ["t3", "cmux"] }]);
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  expect(menuItems()).not.toContain("Open in T3 Web");
 });
 
 test("details show the T3 version against this Mac and the free plan line", async () => {

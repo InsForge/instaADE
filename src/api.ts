@@ -53,6 +53,8 @@ export const hidePopover = () => invoke<void>("hide_popover");
  * ADE the switcher picks (`ade`; null: No ADE) or the one it came in. Only those hold the popover. */
 export const setScreen = (list: boolean, sandbox: string | null, ade: AdeId | null) => invoke<void>("set_screen", { list, sandbox, ade });
 export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "t3" });
+/** Opens the sandbox in T3 Code's web app (app.t3.codes) in the browser, with a new pairing link. Needs T3 on the sandbox, not a pairing from here. */
+export const openInT3Web = (id: string) => invoke<void>("open_in_t3_web", { id });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });
 export const deleteSandbox = (id: string) => invoke<void>("delete", { id });
