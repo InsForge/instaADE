@@ -69,6 +69,8 @@ Every **Open in** wakes the sandbox first.
 - **[T3 Code](docs/ades.md#t3-code)** · macOS, Windows, Linux
   - **Install T3 Code** installs T3 on the sandbox and pairs it with the app.
   - **Open in T3 Code** pairs again, so T3 Code finds the sandbox even if it lost it.
+  - **Open in app.t3.codes** opens the sandbox in T3 Code's web app, with every environment your browser paired. **Open T3 server in browser** opens the sandbox's own T3, that server only.
+  - **Pair a phone** shows a QR code, and the server URL and pairing code, for T3 Code's mobile app.
 - **[cmux](docs/ades.md#cmux-macos)** · macOS
   - Opens the sandbox in cmux over SSH. Nothing is installed on the sandbox.
 - **[Orca](docs/ades.md#orca)** · macOS, Windows

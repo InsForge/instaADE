@@ -120,6 +120,23 @@ export interface OldAppView {
 }
 
 /**
+ * A new pairing for T3 Code's mobile app (Rust: `app::PhonePairingView`): the server URL and the
+ * code to type in, or the QR code of the pairing URL to scan. Returned by t3PhonePairing only,
+ * never part of the app's state.
+ */
+export interface PhonePairingView {
+  /** The published T3 port, https://3774-<id>.<domain>. */
+  serverUrl: string;
+  code: string;
+  /** <serverUrl>/pair#token=<code>, which the QR code holds. */
+  pairingUrl: string;
+  /** An SVG image of the QR code. */
+  qrSvg: string;
+  /** How long the code works for, once. */
+  expiresMinutes: number;
+}
+
+/**
  * A sandbox T3 Code saved with its published port, which it should reach through the local T3
  * proxy instead (Rust: `app::T3SwitchView`). The pairing URL to paste is never here:
  * copyT3SwitchUrl copies a new one.

@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
+import { openInT3Web, openSsh, openT3Server, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
@@ -24,6 +24,8 @@ interface Props {
   onDelete: (s: SandboxView) => void;
   /** Opens the Amp orbs page. */
   onOrbs: () => void;
+  /** Opens the dialog that pairs T3 Code's mobile app with the sandbox. */
+  onPhone: (s: SandboxView) => void;
   onClose: () => void;
 }
 
@@ -40,7 +42,7 @@ function Item({ children, onClick, disabled, danger }: { children: ReactNode; on
 
 const Sep = () => <div className="menu-sep" role="separator" />;
 
-export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onDelete, onOrbs, onClose }: Props) {
+export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onDelete, onOrbs, onPhone, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const hint = useId();
   const [sub, setSub] = useState<"size" | "sleep" | null>(null);
@@ -128,13 +130,15 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
 
   const busy = BUSY.includes(s.state);
   const free = isFree(s, state.tier);
-  // Plain Instabox has no ADE actions. T3 pairs from this computer: Pair again and Reinstall
-  // need that pairing; cmux has neither.
+  // Plain Instabox has no ADE actions. T3 pairs from this computer: Reinstall needs that
+  // pairing; cmux has none.
   // Amp runs the sandboxes of Amp orbs: no ADE, power, size, auto sleep or delete here.
   const ade = mode === "instabox" || s.role ? null : mode;
   const thread = s.role === "ampOrb" ? threadUrl(s.name) : null;
   const has = !!ade && hasAde(s, ade);
   const paired = !!ade && pairs(ade) && has && s.connected;
+  // A browser or a phone pairs with the sandbox's published port: it needs T3 there, not a pairing from here.
+  const web = ade === "t3" && has;
   const copySsh = () => {
     close(true);
     // The command is asked for only now: each new one may mint a 30-day token.
@@ -177,7 +181,25 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           {has ? "Open in" : "Install"} {adeName(state, ade)}
         </Item>
       )}
-      {paired && <Item onClick={() => act(() => pairAgain(s.id))}>Pair again</Item>}
+      {web && (
+        <>
+          <Item disabled={busy} onClick={() => act(() => openInT3Web(s.id))}>
+            Open in app.t3.codes
+          </Item>
+          <Item disabled={busy} onClick={() => act(() => openT3Server(s.id))}>
+            Open T3 server in browser
+          </Item>
+          <Item
+            disabled={busy}
+            onClick={() => {
+              close(true);
+              onPhone(s);
+            }}
+          >
+            Pair a phone
+          </Item>
+        </>
+      )}
       {s.role === "ampOrbProvider" && (
         <Item
           onClick={() => {

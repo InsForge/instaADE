@@ -22,6 +22,7 @@ import SandboxMenu from "./SandboxMenu";
 import Settings from "./Settings";
 import Setup from "./Setup";
 import T3SwitchGuide from "./T3SwitchGuide";
+import PhonePairing from "./PhonePairing";
 import type { AdeId, AppState, ErrorView, SandboxView } from "./types";
 
 /** repos: the repo picker of Paradev's repo step on sandbox `id`, opened from the list or its details (`from`). */
@@ -53,6 +54,9 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   // it. What the user does next in an ADE is not one: it stays in state.nextSteps.
   const [notice, setNotice] = useState<string | null>(null);
   const [menu, setMenu] = useState<Menu>(null);
+  // The sandbox whose phone pairing dialog shows.
+  const [phone, setPhone] = useState<{ id: string; name: string } | null>(null);
+  const closePhone = useCallback(() => setPhone(null), []);
   const [agents, setAgents] = useState<AgentCache>({});
   const [pending, setPending] = useState<PendingCreate | null>(null);
   const [switcher, setSwitcher] = useState(false);
@@ -360,6 +364,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         onConnect={connect}
         onChooseRepo={chooseRepo}
         onDelete={remove}
+        onPhone={(s) => setPhone({ id: s.id, name: s.name })}
       />
     );
   } else {
@@ -414,10 +419,12 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
           onCopied={() => setNotice(SSH_COPIED)}
           onDelete={remove}
           onOrbs={() => go({ name: "orbs" })}
+          onPhone={(s) => setPhone({ id: s.id, name: s.name })}
           onClose={closeMenu}
         />
       )}
       {/* Not keyed by the bare id: Details, a sibling, is, and React duplicates siblings with one key. */}
+      {phone && !needSetup && <PhonePairing key={`phone-${phone.id}`} id={phone.id} name={phone.name} onClose={closePhone} />}
       {state.t3Switch && !needSetup && <T3SwitchGuide key={`t3-switch-${state.t3Switch.id}`} guide={state.t3Switch} run={run} />}
     </main>
   );
