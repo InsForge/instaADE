@@ -98,8 +98,8 @@ Every **Open in** wakes the sandbox first.
   - With **Remote Control** on in Rex (**Settings** → **General**), Open in Rex goes straight to the sandbox's session.
 - **[OpenCode](docs/ades.md#opencode-macos)** · macOS · OpenCode 2
   - Installs OpenCode 2's server on the sandbox, at your app's version or newer, and removes the OpenCode 1 the sandbox comes with. Adds the sandbox as an SSH host, copies the host name and starts OpenCode.
-  - First time: in OpenCode, open **Settings** → **Server** → **Add server** → **Add SSH server**, paste the host name and click **Add server**.
-  - **Open OpenCode in browser** opens the sandbox's OpenCode web UI, signed in. **Pair a phone** shows a QR code of a sign-in link for your phone's browser.
+  - First time: in OpenCode, open **Settings** → **Servers** → **Add server** → **Add SSH server**, paste the host name and click **Add server**.
+  - **Open OpenCode in browser** opens the sandbox's OpenCode web UI, signed in. **Pair a phone** shows a QR code of a sign-in link for your phone's browser. **Copy pairing link** copies a link that OpenCode's **Add server** takes in place of SSH.
 
 > [!NOTE]
 > If a sandbox stays awake while cmux, Orca, Paseo or T3 Code is open, update InstaADE to 0.1.14 or later, then open the sandbox from InstaADE again.

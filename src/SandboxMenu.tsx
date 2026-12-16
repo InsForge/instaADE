@@ -1,7 +1,7 @@
 import type { PhoneAde } from "./PhonePairing";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { openInT3Web, openOpenCodeWeb, openSsh, openT3Server, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
+import { copyOpenCodePairingLink, openInT3Web, openOpenCodeWeb, openSsh, openT3Server, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
@@ -216,6 +216,9 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
             }}
           >
             Pair a phone
+          </Item>
+          <Item disabled={busy} onClick={() => act(() => copyOpenCodePairingLink(s.id))}>
+            Copy pairing link
           </Item>
         </>
       )}

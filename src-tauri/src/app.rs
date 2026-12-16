@@ -4457,6 +4457,25 @@ impl Core {
         r
     }
 
+    /// Copies a new pairing link of OpenCode on sandbox `id` (`opencode_pairing`), for another
+    /// OpenCode app's Settings → Servers → Add server, which takes it in place of an SSH host.
+    /// Like Paradev's address, it is cleared from the clipboard a minute later.
+    pub async fn copy_opencode_pairing_link(self: &Arc<Self>, id: &str) -> Res<()> {
+        let account = self.account();
+        let core = self.clone();
+        let r = self
+            .opencode_pairing(id, |account, link| {
+                guarded(&core.gate(account), || core.clipboard.copy(link))
+                    .ok_or_else(account_changed)?
+                    .map_err(ErrorView::other)
+            })
+            .await
+            .map(|_| ());
+        let r = self.unless_deleted(account, Some(id), r);
+        self.note_ade_error(account, &r);
+        r
+    }
+
     /// A new pairing link of OpenCode on sandbox `id` for a phone (`opencode_pairing`): the
     /// server URL, the link and its QR code. Handed to the UI only, never kept in the state.
     pub async fn opencode_phone_pairing(self: &Arc<Self>, id: &str) -> Res<PhonePairingView> {
@@ -9687,7 +9706,7 @@ mod tests {
     }
 
     /// A server whose sandbox m1 has OpenCode, whose `opencode pair` prints `stdout`, and whose
-    /// published port 49374 is `https://49374-m1.example.test`.
+    /// published port 49375 (the proxy) is `https://49375-m1.example.test`.
     async fn opencode_server(stdout: &str) -> (wiremock::MockServer, Url) {
         use wiremock::matchers::{body_string_contains, method, path};
         use wiremock::{Mock, ResponseTemplate};
@@ -9695,7 +9714,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/machines/m1/exec"))
             .and(body_string_contains(
-                "pair --url 'https://49374-m1.example.test'",
+                "pair --url 'https://49375-m1.example.test'",
             ))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(
@@ -9707,9 +9726,9 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/v1/machines/m1/ports"))
-            .and(body_string_contains("49374"))
+            .and(body_string_contains("49375"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
-                {"id": "p1", "port": 49374, "url": "https://49374-m1.example.test/", "access": "public"}
+                {"id": "p1", "port": 49375, "url": "https://49375-m1.example.test/", "access": "public"}
             )))
             .mount(&server)
             .await;
@@ -9736,10 +9755,10 @@ mod tests {
     #[tokio::test]
     async fn the_opencode_browser_and_phone_pairings_publish_its_port_and_use_a_new_link() {
         let out = format!(
-            "\n  Open a link to connect.\n\n  https://49374-m1.example.test/auth/connect/{OPENCODE_CODE}\n\n  ██ ▄▄▄ ██\n"
+            "\n  Open a link to connect.\n\n  https://49375-m1.example.test/auth/connect/{OPENCODE_CODE}\n\n  ██ ▄▄▄ ██\n"
         );
         let (core, opened, server) = opencode_core(&out).await;
-        let link = format!("https://49374-m1.example.test/auth/connect/{OPENCODE_CODE}");
+        let link = format!("https://49375-m1.example.test/auth/connect/{OPENCODE_CODE}");
         assert_eq!(core.open_opencode_web("m1").await, Ok(()));
         assert_eq!(take(&opened), std::slice::from_ref(&link));
         let p = core.opencode_phone_pairing("m1").await.unwrap();
@@ -9751,7 +9770,7 @@ mod tests {
                 p.expires_minutes
             ),
             (
-                "https://49374-m1.example.test",
+                "https://49375-m1.example.test",
                 OPENCODE_CODE,
                 link.as_str(),
                 5
@@ -9771,6 +9790,39 @@ mod tests {
             !reqs.iter().any(|r| r.method.as_str() == "PATCH"),
             "no mark change"
         );
+    }
+
+    #[tokio::test]
+    async fn copying_an_opencode_pairing_link_puts_a_new_one_on_the_clipboard_only() {
+        let out = format!("  https://49375-m1.example.test/auth/connect/{OPENCODE_CODE}\n");
+        let (server, base) = opencode_server(&out).await;
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        let core = Arc::new(core.with_clipboard(SecretClipboard::new(
+            Arc::new(RecordingClipboard(copied.clone())),
+            Arc::new(|_| Box::pin(std::future::pending())),
+        )));
+        sign_in_as(&core, &base, 7);
+        core.refresh(false).await;
+        assert_eq!(core.copy_opencode_pairing_link("m1").await, Ok(()));
+        assert_eq!(
+            *copied.lock().unwrap(),
+            [format!(
+                "https://49375-m1.example.test/auth/connect/{OPENCODE_CODE}"
+            )]
+        );
+        assert!(take(&opened).is_empty(), "it opens nothing");
+        assert!(
+            !serde_json::to_string(&core.state())
+                .unwrap()
+                .contains(OPENCODE_CODE)
+        );
+        drop(server);
     }
 
     #[tokio::test]

@@ -164,6 +164,13 @@ pub async fn open_opencode_web(core: Shared<'_>, id: String) -> Res<()> {
     core.inner().clone().open_opencode_web(&id).await
 }
 
+/// Copies a new pairing link of OpenCode on the sandbox, for another OpenCode app's Add server.
+/// It is cleared from the clipboard a minute later.
+#[tauri::command]
+pub async fn copy_opencode_pairing_link(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().copy_opencode_pairing_link(&id).await
+}
+
 /// A new pairing link of OpenCode on the sandbox for a phone: the server URL, the link and a QR
 /// code.
 #[tauri::command]

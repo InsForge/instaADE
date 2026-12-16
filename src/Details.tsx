@@ -6,6 +6,7 @@ import {
   openSsh,
   openInT3Web,
   openOpenCodeWeb,
+  copyOpenCodePairingLink,
   openT3Server,
   pause,
   reinstallT3,
@@ -385,6 +386,9 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                   </button>
                   <button className="btn md" onClick={() => onPhone(s, "opencode")}>
                     Pair a phone
+                  </button>
+                  <button className="btn md" onClick={() => run(() => copyOpenCodePairingLink(s.id))}>
+                    Copy pairing link
                   </button>
                 </>
               )}

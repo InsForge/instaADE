@@ -398,9 +398,9 @@ InstaADE works with OpenCode 2 only. OpenCode 2 runs one background server on ea
 
 1. **Install OpenCode** wakes the sandbox and installs OpenCode 2 at your app's version, from OpenCode's GitHub release for Linux, in `/opt/opencode/<version>`. It checks the download against the release's `SHA256SUMS` first. When the sandbox has a newer OpenCode 2, it keeps that one: it never goes back to an older version. The download stops after 10 minutes.
 2. It removes OpenCode 1, which the standard sandbox gets from npm (`opencode-ai`), and links `/usr/local/bin/opencode` to OpenCode 2. OpenCode 2 reads OpenCode 1's `opencode.json` and keeps its sessions.
-3. It runs the server as the `opencode-instabox` service. The service runs `opencode serve --service` in a login shell, so the server finds your tools on your PATH. The server listens on `127.0.0.1:49374` only, with OpenCode's own password, starts at boot and restarts when it fails. It is the background server `opencode` commands on the sandbox use. A server that `opencode service start` left running stops first. Once the server answers, the sandbox gets `opencode` in its mark. When it does not answer within 60 seconds, the error says "The OpenCode server did not start".
+3. It runs the server as the `opencode-instabox` service. The service runs `opencode serve --service` in a login shell, so the server finds your tools on your PATH. The server listens on `127.0.0.1:49374` only, with OpenCode's own password, starts at boot and restarts when it fails. It is the background server `opencode` commands on the sandbox use. A server that `opencode service start` left running stops first. Once the server answers, the sandbox gets `opencode` in its mark. When it does not answer within 60 seconds, the error says "The OpenCode server did not start". It also runs the proxy for a browser or a phone (below) as the `opencode-instabox-proxy` service, on `127.0.0.1:49375`.
 4. InstaADE writes the sandbox as a host in `~/.ssh/instabox/config`, the same host as for [Orca](#orca), with the same `Include` line, token renewal and cleanup. Then it copies the host name, `instabox-<name>`, and starts OpenCode. The host name holds no token: ssh reads the login from the host.
-5. In OpenCode, open **Settings** → **Server** → **Add server** → **Add SSH server**. Paste the host name and click **Add server**. OpenCode keeps the server. The sandbox shows this as its [next step](#next-steps), whose **Copy** copies the host name.
+5. In OpenCode, open **Settings** → **Servers** → **Add server** → **Add SSH server**. Paste the host name and click **Add server**. OpenCode keeps the server. The sandbox shows this as its [next step](#next-steps), whose **Copy** copies the host name.
 
 **Open in OpenCode** wakes the sandbox, writes the host, copies the host name and starts OpenCode. On the sandbox it only brings the probe up to date, in the background. **Reconnect** runs the setup again: it installs OpenCode 2 at your app's version when the sandbox has an older one, and restarts the server on it only while no session works. A server at work keeps its version until the next **Reconnect**. When a server that InstaADE did not start works on a session, the setup stops and says so, so its agents go on.
 
@@ -408,15 +408,25 @@ OpenCode reads the host, which holds an SSH token, so InstaADE starts only the r
 
 ### OpenCode in a browser or on a phone
 
-A sandbox OpenCode is on has two more actions while OpenCode is picked, in its … menu and its details:
+A sandbox OpenCode is on has three more actions while OpenCode is picked, in its … menu and its details:
 
 - **Open OpenCode in browser** opens the OpenCode server on the sandbox, its own web UI, in your default browser, signed in.
 - **Pair a phone** shows a QR code to scan with your phone's camera, and the link to open on the phone instead. The phone's browser opens OpenCode, signed in. **New link** makes another. The link stays in that dialog: it never enters the app's state.
+- **Copy pairing link** copies a new link for another OpenCode app: in its **Settings** → **Servers** → **Add server**, paste it as the **Pairing link**. That app then reaches the sandbox over HTTPS, without SSH. Like Paradev's address, the link is cleared from the clipboard a minute later.
 
-Each one wakes the sandbox, publishes the server's port, 49374, and runs `opencode pair --url <published port>` on the sandbox, which makes a link `<published port>/auth/connect/<code>`. When the server is stopped, it starts the `opencode-instabox` service first. A link works once, for 5 minutes. It signs the browser in with a cookie of OpenCode's own, which lasts up to 400 days.
+Each one wakes the sandbox, publishes port 49375, and runs `opencode pair --url <published port>` on the sandbox, which makes a link `<published port>/auth/connect/<code>`. When the server is stopped, it starts the `opencode-instabox` service first.
+
+Port 49375 is InstaADE's proxy in front of the server, the `opencode-instabox-proxy` service, which the setup installs. instabox's public port tells the server it is `127.0.0.1:<port>`, while a browser names the public origin, `https://49375-<id>.<domain>`, on each change it makes. OpenCode takes a pairing link's sign-in only from a request whose origin matches, so it would refuse every change: a prompt, a connected provider. The proxy sends the published origin, which the pairing step records in `~/.local/share/opencode-instabox/origin`, and that one only, to the server as its own. A page from any other origin, such as another port of the sandbox, is refused as before. A link works once, for 5 minutes. It signs the browser in with a cookie of OpenCode's own, which lasts up to 400 days.
 
 - The published port is open to anyone with its address, so the server answers only a browser that signed in by a link, or a client with its password. A sandbox with a browser or a phone connected stays awake.
 - They leave the SSH server you added in OpenCode as it is.
+
+### Claude and Codex in OpenCode
+
+OpenCode on the sandbox uses its own sign-ins, not those of T3:
+
+- **Claude:** in **Settings** → **Providers**, connect **Claude Agent**. It uses Claude Code's login on the sandbox (`claude auth login`), and stores no secret of its own. Each **Connect** adds another account to the list, so connect it once.
+- **Codex:** connect **OpenAI** with **Codex device code**: it shows a code to enter at OpenAI from any device. **Sign in with ChatGPT** sends your browser back to `127.0.0.1` on the sandbox, which only works in a browser on the sandbox itself. OpenCode does not use Codex's own login.
 
 ### The OpenCode probe
 

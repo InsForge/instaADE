@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""InstaADE's proxy in front of OpenCode's server, for the sandbox's published port.
+
+instabox's public port reaches a service on 127.0.0.1 and sends it Host 127.0.0.1:<port>, while a
+browser sends the public origin (https://<port>-<id>.<domain>). OpenCode takes the cookie of a
+pairing link only from a request whose Origin, when it has one, names the Host it sees, so every
+write a signed-in browser makes is refused. This proxy listens on 127.0.0.1:LISTEN, sends each
+request to OpenCode on 127.0.0.1:SERVER as Host 127.0.0.1:SERVER, and sends its Origin as
+http://127.0.0.1:SERVER only when it is exactly the published origin InstaADE recorded (ORIGIN_FILE,
+written by its pairing step). Any other Origin passes unchanged, so OpenCode still refuses pages
+from other origins, as it does on its own.
+
+Each connection carries one request (Connection: close) or one upgrade (WebSocket), so only the
+first request head is read; the rest is copied both ways as it is.
+"""
+import asyncio
+import os
+import sys
+
+LISTEN = int(os.environ.get("INSTABOX_OPENCODE_PROXY_PORT", "49375"))
+SERVER = int(os.environ.get("INSTABOX_OPENCODE_PORT", "49374"))
+ORIGIN_FILE = os.environ.get("INSTABOX_OPENCODE_ORIGIN") or os.path.expanduser(
+    "~/.local/share/opencode-instabox/origin"
+)
+MAX_HEAD = 64 * 1024
+
+
+def published_origin():
+    """The published origin InstaADE recorded, or None."""
+    try:
+        with open(ORIGIN_FILE, encoding="utf-8") as f:
+            origin = f.read().strip()
+    except OSError:
+        return None
+    return origin if origin.startswith("https://") and "/" not in origin[8:] else None
+
+
+def rewrite(head):
+    """The request head (bytes, without the blank line) as OpenCode should see it."""
+    lines = head.split(b"\r\n")
+    origin = published_origin()
+    upstream = f"127.0.0.1:{SERVER}".encode()
+    out = [lines[0]]
+    upgrade = False
+    for line in lines[1:]:
+        name, sep, value = line.partition(b":")
+        if not sep:
+            continue
+        key = name.strip().lower()
+        value = value.strip()
+        if key == b"host":
+            continue
+        if key == b"origin" and origin is not None and value.decode("latin-1") == origin:
+            value = b"http://" + upstream
+        if key == b"connection":
+            if b"upgrade" in value.lower():
+                upgrade = True
+            else:
+                continue
+        if key == b"keep-alive":
+            continue
+        out.append(name + b": " + value)
+    out.insert(1, b"Host: " + upstream)
+    if not upgrade:
+        out.append(b"Connection: close")
+    return b"\r\n".join(out) + b"\r\n\r\n"
+
+
+async def pipe(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, OSError):
+        pass
+
+
+async def handle(client_r, client_w):
+    server_w = None
+    try:
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            data = await client_r.read(65536)
+            if not data:
+                return
+            buf += data
+            if len(buf) > MAX_HEAD:
+                client_w.write(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
+                return
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        try:
+            server_r, server_w = await asyncio.open_connection("127.0.0.1", SERVER)
+        except OSError:
+            client_w.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        server_w.write(rewrite(head) + rest)
+        await server_w.drain()
+        # The connection ends when OpenCode ends it: after its response, or when an upgraded
+        # connection closes on either side (a client that leaves makes OpenCode close too).
+        up = asyncio.ensure_future(pipe(client_r, server_w))
+        await pipe(server_r, client_w)
+        up.cancel()
+    except (ConnectionError, OSError):
+        pass
+    finally:
+        for w in (client_w, server_w):
+            if w is not None:
+                try:
+                    w.close()
+                except (ConnectionError, OSError):
+                    pass
+
+
+async def main():
+    server = await asyncio.start_server(handle, "127.0.0.1", LISTEN)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

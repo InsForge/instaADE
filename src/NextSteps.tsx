@@ -90,8 +90,9 @@ const TEXT: Partial<Record<AdeId, (step: NextStepView, connect: string) => StepT
   // the server InstaADE runs there.
   opencode: ({ alias, address }) => ({
     title: `Add ${alias} in OpenCode`,
-    steps: ["Open Settings → Server → Add server → Add SSH server", `Enter ${address} and click Add server`],
-    note: null,
+    steps: ["Open Settings → Servers → Add server → Add SSH server", `Enter ${address} and click Add server`],
+    // Add server also takes a pairing link, which reaches the sandbox over HTTPS without SSH.
+    note: "Or use Copy pairing link in the sandbox's menu, and paste the link in Add server.",
     copy: address ? { label: "Copy host name", text: address } : null,
     done: null,
   }),

@@ -284,6 +284,7 @@ pub fn run() {
             commands::t3_phone_pairing,
             commands::open_opencode_web,
             commands::opencode_phone_pairing,
+            commands::copy_opencode_pairing_link,
             commands::copy_t3_switch_url,
             commands::close_t3_switch,
             commands::dismiss_next_step,

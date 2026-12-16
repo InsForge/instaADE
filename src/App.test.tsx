@@ -2397,10 +2397,11 @@ test("OpenCode rows: Connect sets it up and its sandbox says where to add the SS
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "opencode" });
   const step = await within(rowOf("dev-1")).findByRole("region", { name: "Add instabox-dev-1 in OpenCode" });
   expect(within(step).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-    "Open Settings → Server → Add server → Add SSH server",
+    "Open Settings → Servers → Add server → Add SSH server",
     "Enter instabox-dev-1 and click Add server",
   ]);
   expect(within(step).getByRole("button", { name: "Copy host name" }).title).toBe("instabox-dev-1");
+  expect(within(step).getByText("Or use Copy pairing link in the sandbox's menu, and paste the link in Add server.")).toBeTruthy();
 
   // Details open it in OpenCode and say where to add it.
   await userEvent.click(screen.getByText("web"));
@@ -2429,7 +2430,10 @@ test("OpenCode opens in a browser and pairs a phone by a link, from the menu and
   expect(menuItems()).not.toContain("Pair a phone");
   await userEvent.keyboard("{Escape}");
   await openMenu("web");
-  expect(menuItems()).toEqual(expect.arrayContaining(["Open OpenCode in browser", "Pair a phone"]));
+  expect(menuItems()).toEqual(expect.arrayContaining(["Open OpenCode in browser", "Pair a phone", "Copy pairing link"]));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Copy pairing link" }));
+  expect(invoke).toHaveBeenCalledWith("copy_opencode_pairing_link", { id: "b" });
+  await openMenu("web");
   expect(menuItems()).not.toContain("Open in app.t3.codes");
   await userEvent.click(screen.getByRole("menuitem", { name: "Open OpenCode in browser" }));
   expect(invoke).toHaveBeenCalledWith("open_opencode_web", { id: "b" });

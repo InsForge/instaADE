@@ -235,6 +235,24 @@ cat > "$new/opencode-probe" <<'__PROBE_EOF__'
 __PROBE__
 __PROBE_EOF__
 chmod 0755 "$new/opencode-probe"
+cat > "$new/opencode-proxy" <<'__PROBE_EOF__'
+__PROXY__
+__PROBE_EOF__
+cat > "$new/opencode-instabox-proxy.service" <<U
+[Unit]
+Description=InstaADE proxy for OpenCode's published port
+After=network-online.target instabox-data-init.service
+RequiresMountsFor=/data
+[Service]
+User=$(id -u)
+Environment=HOME=$HOME
+WorkingDirectory=$HOME
+ExecStart=/usr/bin/env python3 -I $dir/proxy
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+U
 cat > "$new/opencode-instabox.service" <<U
 [Unit]
 Description=OpenCode server on Instabox
@@ -256,12 +274,18 @@ U
 mkdir -p "$dir"
 printf '#!/bin/bash -l\nexec %s serve --service\n' "$link" > "$dir/start.new"
 chmod 0700 "$dir/start.new"
-mv -f "$dir/start.new" "$dir/start")
+mv -f "$dir/start.new" "$dir/start"
+install -m 0700 "$new/opencode-proxy" "$dir/proxy.new"
+mv -f "$dir/proxy.new" "$dir/proxy")
 sudo install -d -m 0755 /usr/local/lib/instabox/activity.d
 sudo install -m 0755 "$new/opencode-probe" "$probe"
 sudo install -m 0644 "$new/opencode-instabox.service" /etc/systemd/system/opencode-instabox.service
+sudo install -m 0644 "$new/opencode-instabox-proxy.service" /etc/systemd/system/opencode-instabox-proxy.service
 sudo systemctl daemon-reload
 sudo systemctl enable -q opencode-instabox
+# The proxy holds no state: a restart takes up a new version and only drops open browser streams.
+sudo systemctl enable -q opencode-instabox-proxy
+sudo systemctl restart opencode-instabox-proxy
 # Whether the server that runs now works on a session, by the probe this setup installs.
 works() { "$new/opencode-probe" 2>/dev/null | grep -q '"busy": true'; }
 active=0
@@ -319,24 +343,38 @@ fn setup_script_at(version: &str, link: &str, root: &str) -> String {
         !PROBE.script.contains(PROBE_EOF),
         "{PROBE_EOF} is in the probe"
     );
+    assert!(!PROXY.contains(PROBE_EOF), "{PROBE_EOF} is in the proxy");
     let probe = PROBE.script.strip_suffix('\n').unwrap_or(PROBE.script);
+    let proxy = PROXY.strip_suffix('\n').unwrap_or(PROXY);
     SETUP_TEMPLATE
         .replace("__VERSION__", version)
         .replace("__LINK__", link)
         .replace("__ROOT__", root)
         .replace("__PROBE_EOF__", PROBE_EOF)
         .replace("__PROBE__", probe)
+        .replace("__PROXY__", proxy)
 }
 
-/// The port of OpenCode's background server, which a browser or a phone reaches as the
-/// sandbox's published port.
-pub const PORT: u16 = 49374;
+/// The port of OpenCode's background server, on 127.0.0.1 only.
+pub const SERVER_PORT: u16 = 49374;
+
+/// The port of InstaADE's proxy in front of the server (`assets/opencode-proxy`), which a browser,
+/// a phone or another OpenCode app reaches as the sandbox's published port. instabox's public port
+/// sends Host 127.0.0.1:<port>, so OpenCode would refuse each write of a browser signed in by a
+/// pairing link: its Origin, the published one, does not name that Host. The proxy sends the
+/// published origin, and that one only, as the server's own.
+pub const PORT: u16 = 49375;
+
+/// The proxy, which the setup installs as `~/.local/share/opencode-instabox/proxy` and runs as
+/// the `opencode-instabox-proxy` service.
+pub const PROXY: &str = include_str!("../../assets/opencode-proxy");
 
 /// How long a pairing link works for, once (`opencode pair`).
 pub const PAIR_MINUTES: u32 = 5;
 
 /// Makes a pairing link for the server on the sandbox with `opencode pair`, for the published
-/// port at `url` (`https://<port>-<id>.<domain>`). Starts the service first when it is stopped,
+/// port at `url` (`https://<port>-<id>.<domain>`). Records `url` as the origin the proxy lets
+/// through and starts the proxy when it is stopped. Starts the service first when it is stopped,
 /// so `opencode pair` never starts a server of its own. None for a URL that is not a plain
 /// HTTPS origin, so nothing else reaches the shell.
 pub fn pair_script(url: &str) -> Option<String> {
@@ -356,6 +394,15 @@ pub fn pair_script(url: &str) -> Option<String> {
 
 const PAIR_TEMPLATE: &str = r#"set -eu
 state="$HOME/.local/state/opencode/service.json"
+dir="$HOME/.local/share/opencode-instabox"
+if [ ! -f /etc/systemd/system/opencode-instabox-proxy.service ]; then
+  echo "This sandbox's OpenCode setup is older than this InstaADE. Use Reconnect, then try again." >&2
+  exit 1
+fi
+# The proxy sends this origin, and only this one, to the server as its own.
+printf '%s\n' '__URL__' > "$dir/origin.new"
+mv -f "$dir/origin.new" "$dir/origin"
+systemctl is-active -q opencode-instabox-proxy || sudo systemctl start opencode-instabox-proxy
 if ! systemctl is-active -q opencode-instabox; then
   sudo systemctl reset-failed opencode-instabox 2>/dev/null || true
   sudo systemctl start opencode-instabox
@@ -528,7 +575,11 @@ mod tests {
         assert!(!s.contains("hostname"));
         // The probe is Python and has `__name__`: every placeholder outside it is filled.
         let probe = PROBE.script.strip_suffix('\n').unwrap();
-        assert!(!s.replace(probe, "").contains("__"));
+        let proxy = PROXY.strip_suffix('\n').unwrap();
+        assert!(!s.replace(probe, "").replace(proxy, "").contains("__"));
+        assert!(s.contains(&format!(
+            "cat > \"$new/opencode-proxy\" <<'{PROBE_EOF}'\n{proxy}\n{PROBE_EOF}\n"
+        )));
         assert_eq!(PROBE.path(), "/usr/local/lib/instabox/activity.d/opencode");
         assert!(s.contains(&format!("\nprobe={}\n", PROBE.path())));
         assert!(s.contains(&format!(
@@ -544,6 +595,11 @@ mod tests {
             "exec /usr/local/bin/opencode pair --url 'https://49374-abc.instabox.tech'"
         ));
         assert!(s.contains("sudo systemctl start opencode-instabox"));
+        assert!(
+            s.contains("printf '%s\\n' 'https://49374-abc.instabox.tech' > \"$dir/origin.new\""),
+            "{s}"
+        );
+        assert!(s.contains("sudo systemctl start opencode-instabox-proxy"));
         for bad in [
             "http://49374-abc.instabox.tech",
             "https://",
@@ -664,6 +720,9 @@ mod tests {
         probe: String,
         start: String,
         unit: String,
+        proxy_unit: String,
+        /// The proxy the setup put in `~/.local/share/opencode-instabox`.
+        proxy: String,
     }
 
     #[cfg(unix)]
@@ -777,10 +836,10 @@ mod tests {
             &format!(
                 "case \"$1 $2 $3\" in\n\
                  'install -m 0755') case \"$4\" in */opencode-probe) cp \"$4\" '{staged}'; exit 0;; esac;;\n\
-                 'install -m 0644') cp \"$4\" '{t}/unit'; exit 0;;\n\
+                 'install -m 0644') cp \"$4\" '{t}/'\"$(basename \"$5\")\"; exit 0;;\n\
                  esac\n\
                  case \"$1\" in\n\
-                 systemctl) case \"$2\" in start|restart) {started};; esac; exit 0;;\n\
+                 systemctl) case \"$2 $3\" in 'start opencode-instabox'|'restart opencode-instabox') {started};; esac; exit 0;;\n\
                  install) case \"$*\" in *'{t}'*) exec \"$@\";; esac; exit 0;;\n\
                  ln) exec \"$@\";;\n\
                  esac\nexit 0",
@@ -842,7 +901,10 @@ mod tests {
             link: std::fs::read_link(&link).ok(),
             probe: std::fs::read_to_string(&staged).unwrap_or_default(),
             start: std::fs::read_to_string(dir.join("start")).unwrap_or_default(),
-            unit: std::fs::read_to_string(t.join("unit")).unwrap_or_default(),
+            unit: std::fs::read_to_string(t.join("opencode-instabox.service")).unwrap_or_default(),
+            proxy_unit: std::fs::read_to_string(t.join("opencode-instabox-proxy.service"))
+                .unwrap_or_default(),
+            proxy: std::fs::read_to_string(dir.join("proxy")).unwrap_or_default(),
             root: {
                 // Keep the folder for the assertions that read it.
                 let keep = tmp.keep();
@@ -886,7 +948,10 @@ mod tests {
             log.contains("sudo systemctl start opencode-instabox\n"),
             "{log}"
         );
-        assert!(!log.contains("systemctl restart"), "{log}");
+        assert!(
+            !log.contains("systemctl restart opencode-instabox\n"),
+            "{log}"
+        );
         // It waits for the server, and says the version last.
         assert!(log.contains("curl -s -o /dev/null -w %{http_code} --max-time 2 http://127.0.0.1:49374/api/info\n"), "{log}");
         assert_eq!(r.stdout, "opencode v2.5.1\n");
@@ -902,6 +967,23 @@ mod tests {
         assert!(r.unit.contains("/.local/share/opencode-instabox/start\n"));
         assert!(r.unit.contains("WantedBy=multi-user.target"));
         assert_eq!(r.probe, PROBE.script);
+        // The proxy for the published port, as its own service, restarted on its new version.
+        assert_eq!(r.proxy, PROXY);
+        assert!(
+            r.proxy_unit
+                .contains("/.local/share/opencode-instabox/proxy\n"),
+            "{}",
+            r.proxy_unit
+        );
+        assert!(r.proxy_unit.contains("ExecStart=/usr/bin/env python3 -I "));
+        assert!(
+            log.contains("sudo systemctl enable -q opencode-instabox-proxy\n"),
+            "{log}"
+        );
+        assert!(
+            log.contains("sudo systemctl restart opencode-instabox-proxy\n"),
+            "{log}"
+        );
     }
 
     #[cfg(unix)]
@@ -919,7 +1001,10 @@ mod tests {
             "nothing to download: {log}"
         );
         assert!(!log.contains("systemctl start"), "{log}");
-        assert!(!log.contains("systemctl restart"), "{log}");
+        assert!(
+            !log.contains("systemctl restart opencode-instabox\n"),
+            "{log}"
+        );
         assert!(!log.contains("service stop"), "{log}");
         assert!(!log.contains("npm uninstall"), "no version 1 here: {log}");
         // The probe still comes up to date.
@@ -941,7 +1026,11 @@ mod tests {
             r.link.as_deref(),
             Some(r.root.join("2.6.0").join("opencode").as_path())
         );
-        assert!(!r.log.contains("systemctl restart"), "{}", r.log);
+        assert!(
+            !r.log.contains("systemctl restart opencode-instabox\n"),
+            "{}",
+            r.log
+        );
         assert_eq!(r.stdout, "opencode v2.6.0\n");
     }
 
@@ -986,7 +1075,10 @@ mod tests {
             r.link.as_deref(),
             Some(r.root.join("2.4.6").join("opencode").as_path())
         );
-        assert!(!log.contains("systemctl restart"), "{log}");
+        assert!(
+            !log.contains("systemctl restart opencode-instabox\n"),
+            "{log}"
+        );
         assert!(r.stderr.contains("stays at its version"), "{}", r.stderr);
         assert_eq!(r.stdout, "opencode v2.4.6\n");
     }
@@ -1045,6 +1137,214 @@ mod tests {
             Some(r.root.join("2.5.1").join("opencode").as_path())
         );
         assert_eq!(r.stdout, "opencode v2.5.1\n");
+    }
+
+    // ---- the proxy, run with python3 in front of a stand-in server ----
+
+    #[test]
+    fn the_proxy_is_python_and_ends_no_heredoc_early() {
+        assert!(PROXY.starts_with("#!/usr/bin/env python3\n"));
+        assert!(!PROXY.contains(PROBE_EOF));
+        assert!(!PROXY.contains('\r'));
+        const { assert!(PORT != SERVER_PORT) };
+    }
+
+    /// A stand-in server on 127.0.0.1 that answers each connection with `reply` once it has read
+    /// the request head and `body_len` more bytes, and sends back the request it got.
+    #[cfg(unix)]
+    fn upstream(
+        body_len: usize,
+        reply: &'static [u8],
+    ) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let mut s = s;
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n")
+                    || got.len() - (got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4)
+                        < body_len
+                {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                let _ = s.write_all(reply);
+                let _ = tx.send(got);
+            }
+        });
+        (port, rx)
+    }
+
+    /// Starts the proxy in front of `server`, with `origin` recorded (None: no file), and waits
+    /// until it listens. Killed on drop.
+    #[cfg(unix)]
+    struct Proxy {
+        child: std::process::Child,
+        port: u16,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn proxy(python: &Path, server: u16, origin: Option<&str>) -> Proxy {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("proxy");
+        std::fs::write(&script, PROXY).unwrap();
+        let file = dir.path().join("origin");
+        if let Some(o) = origin {
+            std::fs::write(&file, format!("{o}\n")).unwrap();
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = std::process::Command::new(python)
+            .arg("-I")
+            .arg(&script)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("INSTABOX_OPENCODE_PROXY_PORT", port.to_string())
+            .env("INSTABOX_OPENCODE_PORT", server.to_string())
+            .env("INSTABOX_OPENCODE_ORIGIN", &file)
+            .spawn()
+            .unwrap();
+        let p = Proxy {
+            child,
+            port,
+            _dir: dir,
+        };
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return p;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the proxy did not listen");
+    }
+
+    /// Sends `request` through the proxy and returns what came back, until the proxy closed.
+    #[cfg(unix)]
+    fn send(port: u16, request: &[u8]) -> Vec<u8> {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(request).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        out
+    }
+
+    const PUBLISHED: &str = "https://49375-abc.instabox.tech";
+
+    #[cfg(unix)]
+    fn head_of(got: &[u8]) -> String {
+        let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        String::from_utf8_lossy(&got[..end]).into_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_proxy_names_the_published_origin_as_the_servers_own_and_no_other() {
+        let Some(python) = python() else { return };
+        let reply: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (server, got) = upstream(2, reply);
+        let p = proxy(&python, server, Some(PUBLISHED));
+        let up = format!("127.0.0.1:{server}");
+        let listen = p.port;
+        let req = move |origin: &str| {
+            format!(
+                "POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nCookie: opencode_session_49374=x\r\nContent-Length: 2\r\n\r\n{{}}",
+                listen
+            )
+        };
+        // The published origin: OpenCode sees its own, at its own Host, for one request.
+        assert!(send(p.port, req(PUBLISHED).as_bytes()).ends_with(b"\r\n\r\nok"));
+        let r = got.recv_timeout(Duration::from_secs(5)).unwrap();
+        let head = head_of(&r);
+        assert!(head.starts_with("POST /api/session HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains(&format!("\r\nHost: {up}\r\n")), "{head}");
+        assert!(
+            head.contains(&format!("\r\nOrigin: http://{up}\r\n")),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nCookie: opencode_session_49374=x\r\n"),
+            "{head}"
+        );
+        assert!(head.ends_with("\r\nConnection: close"), "{head}");
+        assert!(!head.to_lowercase().contains("keep-alive"), "{head}");
+        assert_eq!(head.matches("Host:").count(), 1, "{head}");
+        assert!(r.ends_with(b"\r\n\r\n{}"), "the body passes as it is");
+        // Any other origin passes unchanged, so OpenCode refuses it as it does on its own: another
+        // port of the same sandbox, a lookalike, the published origin over HTTP.
+        for other in [
+            "https://3774-abc.instabox.tech",
+            "https://49375-abc.instabox.tech.evil.example",
+            "http://49375-abc.instabox.tech",
+            "https://49375-abc.instabox.tech:443",
+        ] {
+            send(p.port, req(other).as_bytes());
+            let head = head_of(&got.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert!(head.contains(&format!("\r\nOrigin: {other}\r\n")), "{head}");
+            assert!(head.contains(&format!("\r\nHost: {up}\r\n")), "{head}");
+        }
+        drop(p);
+        // Without a recorded origin, none is changed.
+        let p = proxy(&python, server, None);
+        send(p.port, req(PUBLISHED).as_bytes());
+        let head = head_of(&got.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(
+            head.contains(&format!("\r\nOrigin: {PUBLISHED}\r\n")),
+            "{head}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_proxy_passes_an_upgrade_both_ways_and_answers_502_without_a_server() {
+        let Some(python) = python() else { return };
+        let reply: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nframe";
+        let (server, got) = upstream(0, reply);
+        let p = proxy(&python, server, Some(PUBLISHED));
+        let out = send(
+            p.port,
+            format!("GET /api/pty/connect HTTP/1.1\r\nHost: x\r\nOrigin: {PUBLISHED}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").as_bytes(),
+        );
+        assert!(
+            out.ends_with(b"\r\n\r\nframe"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        let head = head_of(&got.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(head.contains("\r\nConnection: Upgrade\r\n"), "{head}");
+        assert!(!head.contains("Connection: close"), "{head}");
+        assert!(head.contains("\r\nOrigin: http://127.0.0.1:"), "{head}");
+        drop(p);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = closed.local_addr().unwrap().port();
+        drop(closed);
+        let p = proxy(&python, gone, Some(PUBLISHED));
+        let out = send(p.port, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(
+            out.starts_with(b"HTTP/1.1 502 "),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
     }
 
     // ---- the probe, run with python3 against a stand-in server ----
@@ -1284,3 +1584,4 @@ mod tests {
         assert!(!err.contains("wrong-secret"), "{err}");
     }
 }
+
