@@ -1393,6 +1393,8 @@ mod tests {
             if rex::this_mac_runs_rex() {
                 all.push(Ade::Rex);
             }
+            // OpenCode's app is for every Mac it installs on (macOS 13 or later).
+            all.push(Ade::OpenCode);
             assert_eq!(local(), all);
         }
         if cfg!(windows) {
@@ -1400,7 +1402,7 @@ mod tests {
             assert_eq!(
                 local(),
                 vec![Ade::T3, Ade::Orca, Ade::Paseo, Ade::Herdr, Ade::Amp],
-                "no cmux, Paradev or Rex on Windows"
+                "no cmux, Paradev, Rex or OpenCode on Windows"
             );
         }
         if cfg!(target_os = "linux") {
