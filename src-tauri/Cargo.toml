@@ -51,6 +51,11 @@ windows-registry = "0.6"
 [target.'cfg(not(windows))'.dependencies]
 tauri-plugin-autostart = "2"
 
+# Linux blur suppression inspects GTK's active popup grab and toplevel activation state.
+# Tauri already depends on gtk 0.18 with v3_24.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", features = ["v3_24"] }
+
 # Start at login through SMAppService on macOS 13 and later, and the old app: asking it to
 # quit (NSRunningApplication) and moving it to the Trash (NSFileManager, libc). Also whether
 # cmux runs (NSRunningApplication). Tauri and the autostart plugin already depend on these.
