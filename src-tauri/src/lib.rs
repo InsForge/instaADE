@@ -71,6 +71,10 @@ pub fn run() {
     // and on Windows the current user's Run entry.
     #[cfg(not(windows))]
     let builder = builder.plugin(autostart(&context.config().identifier));
+    #[cfg(target_os = "linux")]
+    let builder = builder
+        .plugin(tray::linux_drag_plugin())
+        .manage(tray::LinuxBlurGuard::default());
     let app = builder
         .manage(tray::TrayMemo::default())
         .manage(tray::HiddenAt::default())
@@ -237,6 +241,8 @@ pub fn run() {
             app.manage(updates.clone());
             tauri::async_runtime::spawn(updates.run());
             tray::build(&handle, core.clone())?;
+            #[cfg(target_os = "linux")]
+            tray::watch_linux_blur(&handle);
             // Opened by hand: show where the app lives. Started at login: stay in the menu bar.
             if !at_login {
                 let h = handle.clone();
@@ -264,6 +270,8 @@ pub fn run() {
                 tray::release(window.app_handle());
                 let _ = window.hide();
             }
+            #[cfg(target_os = "linux")]
+            WindowEvent::Focused(true) => tray::on_focus(window),
             WindowEvent::Focused(false) => tray::hide_on_blur(window),
             _ => {}
         })
@@ -284,6 +292,8 @@ pub fn run() {
             commands::close_t3_switch,
             commands::dismiss_next_step,
             commands::hide_popover,
+            tray::start_window_drag,
+            tray::end_window_drag,
             commands::set_screen,
             commands::pause,
             commands::resume,
