@@ -6,6 +6,7 @@ import type { Mode } from "./ades";
 import { thisComputer } from "./common";
 import type { Run } from "./common";
 import Progress from "./Progress";
+import SelectMenu from "./SelectMenu";
 import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
 
 export type CreateArgs = Parameters<typeof createSandbox>[0];
@@ -105,6 +106,16 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     );
   };
 
+  const snapshot = state.snapshots.find((s) => s.id === snapshotId);
+  const sleepLabel = free ? "After 30 min" : (state.sleepChoices.find((c) => c.seconds === sleep)?.label ?? "");
+  const sleepOptions = free
+    ? [{ value: "free", label: "After 30 min", content: <span className="selection-label">After 30 min</span> }]
+    : state.sleepChoices.map((s) => ({
+        value: String(s.seconds),
+        label: s.label,
+        content: <span className="selection-label">{s.label}</span>,
+      }));
+
   return (
     <form className="view-form" onSubmit={submit}>
       <div className="scroll">
@@ -129,13 +140,20 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
               </button>
             </div>
             {fromSnapshot && (
-              <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
-                {state.snapshots.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
+              <SelectMenu
+                label="Snapshot"
+                className="select wide"
+                value={snapshotId}
+                disabled={state.snapshots.length === 0}
+                onChange={setPickedSnapshot}
+                options={state.snapshots.map((s) => ({
+                  value: s.id,
+                  label: s.name,
+                  content: <span className="selection-label">{s.name}</span>,
+                }))}
+              >
+                <span className="select-label">{snapshot?.name ?? ""}</span>
+              </SelectMenu>
             )}
           </div>
 
@@ -163,23 +181,17 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
               <label htmlFor="sb-sleep" className="section-label">
                 Auto sleep
               </label>
-              <select
+              <SelectMenu
                 id="sb-sleep"
+                label="Auto sleep"
                 className="select"
                 disabled={free}
-                value={free ? "free" : sleep}
-                onChange={(e) => setPickedSleep(Number(e.target.value))}
+                value={free ? "free" : String(sleep)}
+                onChange={(v) => setPickedSleep(Number(v))}
+                options={sleepOptions}
               >
-                {free ? (
-                  <option value="free">After 30 min</option>
-                ) : (
-                  state.sleepChoices.map((s) => (
-                    <option key={s.seconds} value={s.seconds}>
-                      {s.label}
-                    </option>
-                  ))
-                )}
-              </select>
+                <span className="select-label">{sleepLabel}</span>
+              </SelectMenu>
             </div>
           </div>
 

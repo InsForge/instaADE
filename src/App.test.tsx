@@ -528,17 +528,23 @@ test("connecting an existing sandbox starts at Waking, not Creating", async () =
 
 // ---- new sandbox ----
 
+async function pickOption(label: string, option: string) {
+  await userEvent.click(screen.getByRole("combobox", { name: label }));
+  await userEvent.click(within(screen.getByRole("listbox", { name: label })).getByRole("option", { name: option }));
+}
+
 test("free plan: size and auto sleep are disabled and fixed", async () => {
   picked("t3");
   show({ tier: "free" });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   const size = within(screen.getByRole("group", { name: "Size" })).getByRole("button") as HTMLButtonElement;
-  const sleep = screen.getByLabelText("Auto sleep") as HTMLSelectElement;
+  const sleep = screen.getByLabelText("Auto sleep") as HTMLButtonElement;
   expect(size.disabled).toBe(true);
   expect(size.textContent).toBe("4 vCPU / 8 GB");
   expect(size.getAttribute("aria-pressed")).toBe("true");
   expect(sleep.disabled).toBe(true);
-  expect(sleep.selectedOptions[0].textContent).toContain("30 min");
+  expect(sleep.getAttribute("role")).toBe("combobox");
+  expect(sleep.textContent).toContain("30 min");
   expect(screen.getByText("Installs T3 0.1.10, the same version as T3 Code on this Mac. Then the sandbox opens in T3 Code.")).toBeTruthy();
 });
 
@@ -549,11 +555,15 @@ test("paid plan with always on: auto sleep defaults to 30 min, size to the first
   show({ tier: "pro", sleepChoices: [...paidSleep, { seconds: 0, label: "Never" }] });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   const sizes = within(screen.getByRole("group", { name: "Size" }));
-  const sleep = screen.getByLabelText("Auto sleep") as HTMLSelectElement;
-  expect(sleep.value).toBe("1800");
-  expect(sleep.selectedOptions[0].textContent).toBe("After 30 min");
-  expect([...sleep.options].map((o) => o.textContent)).toContain("Never");
-  expect([...sleep.options].some((o) => /After Never|Off/.test(o.textContent ?? ""))).toBe(false);
+  const sleep = screen.getByLabelText("Auto sleep") as HTMLButtonElement;
+  expect(sleep.textContent).toBe("After 30 min");
+  await userEvent.click(sleep);
+  const options = within(screen.getByRole("listbox", { name: "Auto sleep" })).getAllByRole("option");
+  expect(options.map((o) => o.textContent)).toContain("Never");
+  expect(options.some((o) => /After Never|Off/.test(o.textContent ?? ""))).toBe(false);
+  await userEvent.keyboard("{Escape}");
+  expect(screen.queryByRole("listbox", { name: "Auto sleep" })).toBeNull();
+  expect(calls("hide_popover")).toHaveLength(0);
   expect(sizes.getByRole("button", { name: "2 vCPU / 4 GB" }).getAttribute("aria-pressed")).toBe("true");
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
@@ -573,7 +583,7 @@ test("a picked size and auto sleep go into the create", async () => {
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "4 vCPU / 8 GB" }));
-  await userEvent.selectOptions(screen.getByLabelText("Auto sleep"), "600");
+  await pickOption("Auto sleep", "After 10 min");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 600 }));
 });
@@ -582,7 +592,7 @@ test("without 30 min the default is the first choice that sleeps", async () => {
   picked("t3");
   show({ tier: "pro", sleepChoices: [{ seconds: 0, label: "Never" }, ...paidSleep.slice(0, 2)] });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
-  expect((screen.getByLabelText("Auto sleep") as HTMLSelectElement).value).toBe("300");
+  expect(screen.getByLabelText("Auto sleep").textContent).toBe("After 5 min");
 });
 
 test("My snapshot never creates a Standard sandbox and picks the first snapshot that arrives", async () => {
@@ -597,10 +607,42 @@ test("My snapshot never creates a Standard sandbox and picks the first snapshot 
   act(() => emit({ ...sample, tier: "pro", snapshots: [] }));
   expect(create.disabled).toBe(true);
   act(() => emit({ ...sample, tier: "pro", snapshots: [{ id: "s2", name: "snap-s2" }] }));
-  expect((screen.getByLabelText("Snapshot") as HTMLSelectElement).value).toBe("s2");
+  expect(screen.getByLabelText("Snapshot").textContent).toBe("snap-s2");
   expect(create.disabled).toBe(false);
   await userEvent.click(create);
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ snapshotId: "s2" }));
+});
+
+test("New sandbox and Details dropdowns render as in-webview SelectMenu comboboxes, never native selects", async () => {
+  picked("t3");
+  show({ tier: "pro", sleepChoices: paidSleep, snapshots: [{ id: "s1", name: "base" }, { id: "s2", name: "custom" }] }, [{ free: false }]);
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  await userEvent.click(screen.getByRole("button", { name: "My snapshot" }));
+  expect(document.querySelectorAll("select")).toHaveLength(0);
+  for (const label of ["Snapshot", "Auto sleep"]) {
+    const trigger = screen.getByRole("combobox", { name: label });
+    await userEvent.click(trigger);
+    const list = screen.getByRole("listbox", { name: label });
+    expect(list.classList.contains("selection-menu")).toBe(true);
+    expect(trigger.closest(".popover")?.contains(list)).toBe(true);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox", { name: label })).toBeNull();
+  }
+  await pickOption("Snapshot", "custom");
+  expect(screen.getByRole("combobox", { name: "Snapshot" }).textContent).toBe("custom");
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await userEvent.click(await screen.findByText("dev-1"));
+  expect(document.querySelectorAll("select")).toHaveLength(0);
+  for (const label of ["Auto sleep", "Size"]) {
+    const trigger = screen.getByRole("combobox", { name: label });
+    await userEvent.click(trigger);
+    const list = screen.getByRole("listbox", { name: label });
+    expect(list.classList.contains("selection-menu")).toBe(true);
+    expect(trigger.closest(".popover")?.contains(list)).toBe(true);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox", { name: label })).toBeNull();
+  }
+  expect(calls("hide_popover")).toHaveLength(0);
 });
 
 test("My snapshot is off without snapshots", async () => {
@@ -901,10 +943,10 @@ test("a failed SSH command shows as an error", async () => {
 test("details: a resize starts at the current size and asks before the restart", async () => {
   show({ tier: "pro" }, [{ free: false, size: "4 vCPU / 8 GB" }]);
   await userEvent.click(await screen.findByText("dev-1"));
-  const select = screen.getByLabelText("Size") as HTMLSelectElement;
-  expect(select.value).toBe("4 vCPU / 8 GB");
+  const select = screen.getByLabelText("Size");
+  expect(select.textContent).toBe("4 vCPU / 8 GB");
   expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
-  await userEvent.selectOptions(select, "2 vCPU / 4 GB");
+  await pickOption("Size", "2 vCPU / 4 GB");
   expect(screen.getByText("Restarts the sandbox")).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: "Apply" }));
   expect(invoke).toHaveBeenCalledWith("resize", { id: "a", vcpus: 2, memMiB: 4096 });
@@ -913,11 +955,11 @@ test("details: a resize starts at the current size and asks before the restart",
 test("details: an applied resize shows no pending change, before or after the new size arrives", async () => {
   const { state } = show({ tier: "pro" }, [{ free: false, size: "4 vCPU / 8 GB" }]);
   await userEvent.click(await screen.findByText("dev-1"));
-  await userEvent.selectOptions(screen.getByLabelText("Size"), "2 vCPU / 4 GB");
+  await pickOption("Size", "2 vCPU / 4 GB");
   await userEvent.click(screen.getByRole("button", { name: "Apply" }));
   await waitFor(() => expect(screen.queryByText("Restarts the sandbox")).toBeNull());
   act(() => emit({ ...state, sandboxes: [{ ...state.sandboxes[0], size: "2 vCPU / 4 GB" }] }));
-  expect((screen.getByLabelText("Size") as HTMLSelectElement).value).toBe("2 vCPU / 4 GB");
+  expect(screen.getByLabelText("Size").textContent).toBe("2 vCPU / 4 GB");
   expect(screen.queryByText("Restarts the sandbox")).toBeNull();
 });
 
@@ -928,10 +970,10 @@ test("details: a failed resize goes back to the current size", async () => {
     },
   });
   await userEvent.click(await screen.findByText("dev-1"));
-  const select = screen.getByLabelText("Size") as HTMLSelectElement;
-  await userEvent.selectOptions(select, "2 vCPU / 4 GB");
+  const select = screen.getByLabelText("Size");
+  await pickOption("Size", "2 vCPU / 4 GB");
   await userEvent.click(screen.getByRole("button", { name: "Apply" }));
-  await waitFor(() => expect(select.value).toBe("4 vCPU / 8 GB"));
+  await waitFor(() => expect(select.textContent).toBe("4 vCPU / 8 GB"));
   expect(screen.queryByText("Restarts the sandbox")).toBeNull();
 });
 
@@ -948,13 +990,13 @@ test("progress buttons never submit the New sandbox form", async () => {
 test("details: auto sleep applies on change; the free plan cannot change it", async () => {
   show({ tier: "pro", sleepChoices: paidSleep }, [{ free: false }]);
   await userEvent.click(await screen.findByText("dev-1"));
-  await userEvent.selectOptions(screen.getByLabelText("Auto sleep"), "600");
+  await pickOption("Auto sleep", "After 10 min");
   expect(invoke).toHaveBeenCalledWith("set_auto_sleep", { id: "a", seconds: 600 });
   cleanup();
   show({}, [{}]);
   await userEvent.click(await screen.findByText("dev-1"));
-  expect((screen.getByLabelText("Auto sleep") as HTMLSelectElement).disabled).toBe(true);
-  expect((screen.getByLabelText("Size") as HTMLSelectElement).disabled).toBe(true);
+  expect((screen.getByLabelText("Auto sleep") as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByLabelText("Size") as HTMLButtonElement).disabled).toBe(true);
 });
 
 test("desktopBehind Update opens the desktop download", async () => {
