@@ -43,3 +43,33 @@ test('outside clicks dismiss without selecting and disabled triggers stay closed
   await userEvent.click(disabled.trigger);
   expect(screen.queryByRole('listbox')).toBeNull();
 });
+
+test('supports htmlFor labels, closes on outer scroll, and handles unknown values or empty options', async () => {
+  const change = vi.fn();
+  render(
+    <div className="popover">
+      <div className="scroll" data-testid="scroller">
+        <label htmlFor="sleep-field">Auto sleep</label>
+        <SelectMenu id="sleep-field" label="Auto sleep" value="current" className="select" onChange={change}
+          options={[{ value: '300', label: 'After 5 min', content: 'After 5 min' }]}>
+          Custom
+        </SelectMenu>
+        <SelectMenu label="Empty" value="" className="select" onChange={change} options={[]}>
+          None
+        </SelectMenu>
+      </div>
+    </div>,
+  );
+  const trigger = screen.getByLabelText('Auto sleep');
+  expect(trigger.getAttribute('title')).toBeNull();
+  await userEvent.click(screen.getByText('Auto sleep'));
+  expect(screen.getByRole('listbox', { name: 'Auto sleep' })).toBeTruthy();
+  await userEvent.click(screen.getByText('Auto sleep'));
+  expect(screen.queryByRole('listbox', { name: 'Auto sleep' })).toBeNull();
+  await userEvent.click(trigger);
+  expect(screen.getByRole('listbox', { name: 'Auto sleep' })).toBeTruthy();
+  fireEvent.scroll(screen.getByTestId('scroller'));
+  expect(screen.queryByRole('listbox', { name: 'Auto sleep' })).toBeNull();
+  await userEvent.click(screen.getByRole('combobox', { name: 'Empty' }));
+  expect(screen.queryByRole('listbox', { name: 'Empty' })).toBeNull();
+});

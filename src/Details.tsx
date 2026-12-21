@@ -24,6 +24,7 @@ import codexLogo from "./assets/agents/codex.svg";
 import { GitHubSection, GitHubStep } from "./GitHubSignIn";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
+import SelectMenu from "./SelectMenu";
 import TerminalOpen from "./TerminalOpen";
 import type { AdeId, AppState, SandboxView } from "./types";
 import AdeLogo from "./AdeLogo";
@@ -156,6 +157,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
 
   const sleepKnown = state.sleepChoices.some((c) => c.seconds === s.autoSleep.seconds);
   const sleepValue = sleepPick !== null ? String(sleepPick) : sleepKnown ? String(s.autoSleep.seconds) : "current";
+  const sleepLabel = state.sleepChoices.find((c) => String(c.seconds) === sleepValue)?.label ?? s.autoSleep.label;
   const pickSleep = (v: number) => {
     setSleepPick(v);
     void run(() => setAutoSleep(s.id, v)).then(() => setSleepPick(null));
@@ -176,33 +178,39 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
               </div>
               <div className="group-row">
                 <label htmlFor={sleepId}>Auto sleep</label>
-                <select id={sleepId} className="select" value={sleepValue} disabled={free} onChange={(e) => pickSleep(Number(e.target.value))}>
-                  {!sleepKnown && (
-                    <option value="current" disabled>
-                      {s.autoSleep.label}
-                    </option>
-                  )}
-                  {state.sleepChoices.map((c) => (
-                    <option key={c.seconds} value={c.seconds}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
+                <SelectMenu
+                  id={sleepId}
+                  label="Auto sleep"
+                  className="select"
+                  value={sleepValue}
+                  disabled={free}
+                  onChange={(v) => pickSleep(Number(v))}
+                  options={state.sleepChoices.map((c) => ({
+                    value: String(c.seconds),
+                    label: c.label,
+                    content: <span className="selection-label">{c.label}</span>,
+                  }))}
+                >
+                  <span className="select-label">{sleepLabel}</span>
+                </SelectMenu>
               </div>
               <div className="group-row">
                 <label htmlFor={sizeId}>Size</label>
-                <select id={sizeId} className="select" value={newSize} disabled={free} onChange={(e) => setNewSize(e.target.value)}>
-                  {!state.sizes.some((z) => z.label === s.size) && (
-                    <option value={s.size} disabled>
-                      {s.size}
-                    </option>
-                  )}
-                  {state.sizes.map((z) => (
-                    <option key={z.label} value={z.label}>
-                      {z.label}
-                    </option>
-                  ))}
-                </select>
+                <SelectMenu
+                  id={sizeId}
+                  label="Size"
+                  className="select"
+                  value={newSize}
+                  disabled={free}
+                  onChange={setNewSize}
+                  options={state.sizes.map((z) => ({
+                    value: z.label,
+                    label: z.label,
+                    content: <span className="selection-label">{z.label}</span>,
+                  }))}
+                >
+                  <span className="select-label">{newSize}</span>
+                </SelectMenu>
               </div>
               {resizePending && (
                 <div className="group-row">
