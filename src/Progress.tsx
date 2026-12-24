@@ -80,7 +80,7 @@ export default function Progress({ state, run, mode, onConnect }: Props) {
             Connect
           </button>
         )}
-        <button type="button" className="btn sm" onClick={() => run(() => dismissProgress())}>
+        <button type="button" className="btn sm" onClick={() => run(() => dismissProgress(state.accountId))}>
           Dismiss
         </button>
       </span>

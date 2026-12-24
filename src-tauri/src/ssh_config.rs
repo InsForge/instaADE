@@ -619,7 +619,7 @@ fn split_option(line: &str) -> (&str, &str) {
 /// host: the apps that use the hosts stay connected, so they get the background one. Clearing
 /// every token (an account boundary) leaves the hosts: the file holds the hosts of every
 /// account, and a sign-out removes the signed-out account's (`remove_account`, from
-/// `Core::transition`).
+/// `Accounts::settle_hosts`).
 pub struct SyncedStore<S> {
     inner: S,
     home: PathBuf,

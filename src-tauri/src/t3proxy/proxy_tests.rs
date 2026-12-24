@@ -531,6 +531,7 @@ async fn proxy_with(
         upstream_url,
         client_tokens: vec![token_hash(CLIENT_TOKEN)],
         switch_guide_done: false,
+        account: None,
     };
     let tokens = Arc::new(MemoryTokenStore::default());
     let rt = Arc::new(Runtime::new(
@@ -761,6 +762,7 @@ async fn a_saved_bearer_session_starts_only_when_bearer_is_allowed() {
             upstream_url: upstream_url.into(),
             client_tokens: vec![],
             switch_guide_done: false,
+            account: None,
         };
         let at = dir.path().join(id);
         std::fs::create_dir_all(&at).unwrap();

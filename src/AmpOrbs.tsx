@@ -302,6 +302,7 @@ export default function AmpOrbs({ state, run }: { state: AppState; run: Run }) {
   const provider = orbsProvider(state);
   const orbs = orbSandboxes(state);
   const { step } = state.orbs;
+  const { accountId } = state;
   const status = provider && state.orbs.providerId === provider.id ? state.orbs.status : null;
   const connected = isConnected(status);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -312,23 +313,23 @@ export default function AmpOrbs({ state, run }: { state: AppState; run: Run }) {
   // Read the provider's status now, and again every 10 s until it is connected and its image built.
   useEffect(() => {
     if (!providerId || step) return;
-    void orbsRefresh().catch(() => {});
+    void orbsRefresh(accountId).catch(() => {});
     if (settled) return;
-    const t = setInterval(() => void orbsRefresh().catch(() => {}), 10_000);
+    const t = setInterval(() => void orbsRefresh(accountId).catch(() => {}), 10_000);
     return () => clearInterval(t);
-  }, [providerId, providerRunning, step, settled]);
+  }, [accountId, providerId, providerRunning, step, settled]);
 
   if (!state.orbs.allowed && !provider) return <div className="scroll orbs-view"><PaidOnly /></div>;
 
   const smallest = state.sizes[0]?.label ?? "";
   const providerSize = provider?.size ?? smallest;
   const orbSize = state.sizes.find((z) => z.vcpus === 4 && z.memMiB === 8192)?.label ?? smallest;
-  const setUp = () => void run(() => orbsSetUp());
-  const signIn = () => void run(() => orbsSignIn());
+  const setUp = () => void run(() => orbsSetUp(accountId));
+  const signIn = () => void run(() => orbsSignIn(accountId));
 
   const remove = (
     <div className="orbs-remove">
-      <button className="btn text red" disabled={!!step} onClick={() => (confirmRemove ? void run(() => orbsRemove()) : setConfirmRemove(true))}>
+      <button className="btn text red" disabled={!!step} onClick={() => (confirmRemove ? void run(() => orbsRemove(accountId)) : setConfirmRemove(true))}>
         {confirmRemove ? "Confirm remove" : "Remove Amp orbs"}
       </button>
       <span className="small muted">Delete the threads in Amp first, so Amp deletes their sandboxes too.</span>
@@ -389,7 +390,7 @@ export default function AmpOrbs({ state, run }: { state: AppState; run: Run }) {
             <button className="btn primary" onClick={() => openExternal(AMP_URL)}>
               Open Amp
             </button>
-            <button className="btn" disabled={status?.image.status === "building"} onClick={() => void run(() => orbsRebuildImage())}>
+            <button className="btn" disabled={status?.image.status === "building"} onClick={() => void run(() => orbsRebuildImage(accountId))}>
               Rebuild image
             </button>
           </div>
@@ -423,7 +424,7 @@ export default function AmpOrbs({ state, run }: { state: AppState; run: Run }) {
       title: "Build the orb image",
       detail: status?.image.status === "failed" ? (status.image.error ?? "The image did not build") : "About 5 minutes. It updates every day.",
       state: imageState,
-      action: status?.image.status === "failed" && !step ? { label: "Build again", onClick: () => void run(() => orbsRebuildImage()) } : undefined,
+      action: status?.image.status === "failed" && !step ? { label: "Build again", onClick: () => void run(() => orbsRebuildImage(accountId)) } : undefined,
     },
     { title: "Connect to Amp", detail: "Then pick instabox for a thread in Amp.", state: connected ? "done" : "todo" },
   ];
@@ -452,7 +453,7 @@ export default function AmpOrbs({ state, run }: { state: AppState; run: Run }) {
           </button>
         ) : (
           <div className="row-buttons orbs-actions">
-            <button className="btn" onClick={() => void orbsRefresh().catch(() => {})}>
+            <button className="btn" onClick={() => void orbsRefresh(accountId).catch(() => {})}>
               Check again
             </button>
             <button className="btn" onClick={setUp}>

@@ -1,4 +1,5 @@
 import { signIn } from "./api";
+import { SignInExits, SignInLink, signInPurpose } from "./Accounts";
 import type { Run } from "./common";
 import type { AppState } from "./types";
 import { SignedOutUpdate } from "./UpdatesSection";
@@ -7,7 +8,7 @@ import github from "./assets/sign-in/github.svg";
 import google from "./assets/sign-in/google.svg";
 
 /** Sign-in. An ADE is never asked for here: AdePicker asks once, after sign-in. */
-export default function Setup({ state, run }: { state: Pick<AppState, "signInCode" | "update">; run: Run }) {
+export default function Setup({ state, run }: { state: Pick<AppState, "signInCode" | "signInUrl" | "accounts" | "accountId" | "update">; run: Run }) {
   // Sign-in has no bar: its empty space drags the window. Its text and buttons do not.
   return (
     <div className="setup" data-tauri-drag-region>
@@ -16,16 +17,16 @@ export default function Setup({ state, run }: { state: Pick<AppState, "signInCod
           <img className="sign-in-symbol" src={symbol} alt="" />
           <span className="sign-in-name" aria-hidden="true">InstaADE</span>
         </div>
-        <p className="muted">Run any ADE on an InstaBox Sandbox.</p>
+        <p className="muted">{signInPurpose(state) ?? "Run any ADE on an InstaBox Sandbox."}</p>
       </div>
       <div className="sign-in">
-        <button className="btn primary sign-in-provider" onClick={() => run(() => signIn("github"))}>
+        <button className="btn primary sign-in-provider" onClick={() => run(() => signIn(state.accountId, "github"))}>
           <span className="sign-in-provider-label">
             <img src={github} alt="" />
             Sign in with GitHub
           </span>
         </button>
-        <button className="btn primary sign-in-provider" onClick={() => run(() => signIn("google"))}>
+        <button className="btn primary sign-in-provider" onClick={() => run(() => signIn(state.accountId, "google"))}>
           <span className="sign-in-provider-label">
             <img src={google} alt="" />
             Sign in with Google
@@ -36,6 +37,9 @@ export default function Setup({ state, run }: { state: Pick<AppState, "signInCod
             Waiting for sign-in in your browser. Your code is <strong className="code">{state.signInCode}</strong>
           </p>
         )}
+        {/* The first sign-in on a computer has no other account to keep apart. */}
+        {state.signInUrl && state.accounts.length > 0 && <SignInLink url={state.signInUrl} run={run} />}
+        <SignInExits state={state} run={run} />
       </div>
       <SignedOutUpdate update={state.update} />
     </div>

@@ -1,0 +1,220 @@
+import { useState } from "react";
+import { addAccount, cancelAddAccount, signOut, switchAccount } from "./api";
+import { copyText } from "./common";
+import type { Run } from "./common";
+import { Plus } from "./icons";
+import SelectMenu from "./SelectMenu";
+import type { AccountView, AppState } from "./types";
+import unfold from "./assets/main-view/unfold.svg";
+
+type Accounts = Pick<AppState, "accounts" | "accountId">;
+
+/** The login, or what stands for it until the server named the user. */
+const nameOf = (a: AccountView) => a.login ?? (a.status === "signedOut" ? "Unknown account" : "Signed in");
+/** None while a new account signs in. */
+const shownIn = (s: Accounts) => s.accounts.find((a) => a.id === s.accountId);
+const ADD = "add";
+
+/** What the list says of an account beside its name; null: nothing to say. */
+function statusOf(a: AccountView, shown: boolean): string | null {
+  if (a.status === "signedOut") return "Signed out";
+  if (a.status === "starting") return "Starting";
+  // An error or a next step in the account on the screen shows by itself.
+  return a.attention && !shown ? "Needs you" : null;
+}
+
+function Avatar({ account, small = false }: { account: AccountView | undefined; small?: boolean }) {
+  return (
+    <span className={`account-avatar${small ? " small" : ""}`} aria-hidden="true">
+      {(account ? nameOf(account) : "?").trim().charAt(0).toUpperCase()}
+    </span>
+  );
+}
+
+/** The account on the screen, in the list's footer: switches to another, or adds one. `name` is
+ * the text beside its circle, when no workspace picker stands there. */
+export function AccountSwitcher({ state, run, name }: { state: Accounts; run: Run; name?: string }) {
+  const waiting = state.accounts.some((a) => a.attention && a.id !== state.accountId);
+  return (
+    <SelectMenu
+      className="account-picker"
+      label={waiting ? "Account, another account needs you" : "Account"}
+      value={state.accountId}
+      above
+      onChange={(id) => {
+        void run(() => (id === ADD ? addAccount() : switchAccount(id)));
+      }}
+      options={[
+        ...state.accounts.map((a) => {
+          const status = statusOf(a, a.id === state.accountId);
+          return {
+            value: a.id,
+            label: status ? `${nameOf(a)}, ${status.toLowerCase()}` : nameOf(a),
+            content: (
+              <>
+                <Avatar account={a} small />
+                <span className="selection-label" title={nameOf(a)}>
+                  {nameOf(a)}
+                  {status && <span className="account-status">{status}</span>}
+                </span>
+              </>
+            ),
+          };
+        }),
+        {
+          value: ADD,
+          label: "Add account",
+          content: (
+            <>
+              <span className="account-avatar small plain" aria-hidden="true">
+                <Plus />
+              </span>
+              <span className="selection-label">Add account</span>
+            </>
+          ),
+        },
+      ]}
+    >
+      <span className="account-mark">
+        <Avatar account={shownIn(state)} small />
+        {waiting && <span className="badge" aria-hidden="true" />}
+      </span>
+      {name && <span className="workspace-name">{name}</span>}
+      <img src={unfold} alt="" />
+    </SelectMenu>
+  );
+}
+
+/** Settings > Accounts: every account of this computer. All of them run at the same time. */
+export function AccountsSection({ state, run }: { state: Accounts; run: Run }) {
+  const several = state.accounts.length > 1;
+  // With others in the list, the first click only asks. Once an account is gone, its button is
+  // that of the next one, so the second click of a double click never counts.
+  const [asked, setAsked] = useState<string | null>(null);
+  return (
+    <section className="section">
+      <div className="section-head">
+        <h2 className="section-label">{several ? "Accounts" : "Account"}</h2>
+        <button className="btn" onClick={() => run(() => addAccount())}>
+          Add account
+        </button>
+      </div>
+      <ul className="group" aria-label="Accounts">
+        {state.accounts.map((a) => {
+          const name = nameOf(a);
+          const shown = a.id === state.accountId;
+          const status = statusOf(a, shown) ?? (several && shown ? "On screen now" : null);
+          const out = a.status === "signedOut";
+          const sure = several && asked === a.id;
+          const end = out ? (sure ? "Confirm remove" : "Remove") : sure ? "Confirm sign out" : "Sign out";
+          return (
+            <li key={a.id} className="group-row account-profile">
+              <Avatar account={a} />
+              <div className="account-identity">
+                <span className="account-name" title={name}>
+                  {name}
+                </span>
+                {status && <span className="small muted">{status}</span>}
+              </div>
+              <div className="row-buttons">
+                {!shown && (
+                  <button
+                    className="btn"
+                    aria-label={out ? `Sign in again as ${name}` : `Switch to ${name}`}
+                    onClick={() => run(() => switchAccount(a.id))}
+                  >
+                    {out ? "Sign in" : "Switch"}
+                  </button>
+                )}
+                <button
+                  className="btn"
+                  aria-label={several ? `${end} ${name}` : undefined}
+                  onClick={(e) => {
+                    if (e.detail > 1) return;
+                    if (several && !sure) setAsked(a.id);
+                    else void run(() => signOut(a.id));
+                  }}
+                >
+                  {end}
+                </button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+/** What the sign-in is for, when it is not the first one on this computer. */
+export function signInPurpose(state: Accounts): string | null {
+  const own = shownIn(state);
+  if (own) return own.login ? `You are signed out of ${own.login}.` : null;
+  return state.accounts.length ? "Add another account. The others stay signed in." : null;
+}
+
+function Switches({ accounts, run }: { accounts: AccountView[]; run: Run }) {
+  return accounts.map((a) => (
+    <button key={a.id} className="btn" title={nameOf(a)} onClick={() => run(() => switchAccount(a.id))}>
+      <span className="selection-label">Switch to {nameOf(a)}</span>
+    </button>
+  ));
+}
+
+/** While the saved sign-in of the account on the screen is not read yet: the way to those that
+ * are ready. It shows after a second (styles.css), so a start does not flash it. */
+export function StartingExits({ state, run }: { state: Accounts; run: Run }) {
+  const own = shownIn(state);
+  const ready = state.accounts.filter((a) => a.id !== state.accountId && a.status !== "starting");
+  if (!ready.length) return null;
+  return (
+    <div className="setup starting" data-tauri-drag-region>
+      <div className="sign-in">
+        <p className="sign-in-code" role="status">
+          InstaADE waits for the keychain to give it the sign-in{own?.login ? ` of ${own.login}` : ""}.
+        </p>
+        <Switches accounts={ready} run={run} />
+      </div>
+    </div>
+  );
+}
+
+/** Under the sign-in buttons: the way back to the accounts already here. */
+export function SignInExits({ state, run }: { state: Accounts; run: Run }) {
+  const own = shownIn(state);
+  const others = state.accounts.filter((a) => a.id !== state.accountId);
+  if (!others.length) return null;
+  if (!own) {
+    return (
+      <button className="btn" onClick={() => run(() => cancelAddAccount())}>
+        Cancel
+      </button>
+    );
+  }
+  return (
+    <>
+      <Switches accounts={others} run={run} />
+      <button className="btn" title={nameOf(own)} onClick={() => run(() => signOut(own.id))}>
+        <span className="selection-label">Remove {nameOf(own)}</span>
+      </button>
+    </>
+  );
+}
+
+/** The page the sign-in opened, to open it where the browser is not signed in as somebody else. */
+export function SignInLink({ url, run }: { url: string; run: Run }) {
+  const [copied, setCopied] = useState<string | null>(null);
+  return (
+    <div className="sign-in-link">
+      <p className="sign-in-code">Is your browser signed in to another account? Open the link in a private window.</p>
+      <button
+        className="btn sm"
+        onClick={() => {
+          void run(() => copyText(Promise.resolve(url))).then((ok) => ok && setCopied(url));
+        }}
+      >
+        {copied === url ? "Link copied" : "Copy sign-in link"}
+      </button>
+    </div>
+  );
+}

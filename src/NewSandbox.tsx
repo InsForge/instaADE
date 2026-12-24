@@ -8,7 +8,7 @@ import type { Run } from "./common";
 import Progress from "./Progress";
 import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
 
-export type CreateArgs = Parameters<typeof createSandbox>[0];
+export type CreateArgs = Parameters<typeof createSandbox>[1];
 
 /** The server's default idle time (30 min), else the first choice that sleeps at all. */
 export function defaultSleep(choices: SleepChoice[]): number {

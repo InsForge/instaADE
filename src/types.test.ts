@@ -8,10 +8,14 @@ describe("AppState fixture", () => {
     const state: AppState = fixture as AppState;
     expect(Object.keys(state).sort()).toEqual(
       [
+        "seq",
+        "accountId",
+        "accounts",
         "signedIn",
         "starting",
         "login",
         "signInCode",
+        "signInUrl",
         "orgs",
         "orgId",
         "tier",
