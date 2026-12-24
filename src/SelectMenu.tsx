@@ -6,9 +6,9 @@ import { Check } from './icons';
 type Option = { value: string; label: string; content: ReactNode };
 
 /** A select with rich options, kept inside the desktop window. Focus stays on its trigger. */
-export default function SelectMenu({ label, value, options, onChange, children, className, disabled = false, above = false }: {
+export default function SelectMenu({ label, value, options, onChange, children, className, above = false }: {
   label: string; value: string; options: Option[]; onChange: (value: string) => void;
-  children: ReactNode; className: string; disabled?: boolean; above?: boolean;
+  children: ReactNode; className: string; above?: boolean;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -91,7 +91,7 @@ export default function SelectMenu({ label, value, options, onChange, children, 
   return <>
     <button ref={trigger} type="button" role="combobox" className={className}
       aria-label={label} aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? id : undefined}
-      aria-activedescendant={open ? `${id}-${active}` : undefined} disabled={disabled}
+      aria-activedescendant={open ? `${id}-${active}` : undefined}
       title={options[selected]?.label} onKeyDown={keyDown} onBlur={(event) => {
         if (event.relatedTarget && !menu.current?.contains(event.relatedTarget)) setOpen(false);
       }}

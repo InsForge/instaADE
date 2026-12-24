@@ -21,10 +21,14 @@ import App from "./App";
 
 /** Typed literal: tsc checks every nested field against AppState. */
 const sample: AppState = {
+  seq: 0,
+  accountId: "main",
+  accounts: [{ id: "main", login: "alex", status: "signedIn", attention: false }],
   signedIn: true,
   starting: false,
   login: "alex",
   signInCode: null,
+  signInUrl: null,
   orgs: [{ id: "org-me", name: "org-me", tier: "free", personal: true }],
   orgId: "org-me",
   tier: "free",
@@ -175,7 +179,7 @@ test("a row shows state, connected ADEs and compact power controls", async () =>
     .map((b) => b.getAttribute("aria-label") ?? b.textContent);
   expect(labels).toEqual(["Pause dev-1", "More actions for dev-1"]);
   expect(screen.getByRole("heading", { name: "Sandboxes 3" })).toBeTruthy();
-  expect(screen.getByRole("combobox", { name: "Workspace" }).textContent).toBe("org-me");
+  expect(screen.getByRole("combobox", { name: "Account" }).textContent).toContain("org-me");
 });
 
 test("row power controls call the correct APIs without opening details", async () => {
@@ -209,16 +213,18 @@ test("the workspace footer switches the organization and opens the dashboard and
   expect(workspace.textContent).toBe("org-me");
   await userEvent.click(workspace);
   await userEvent.click(screen.getByRole("option", { name: "team" }));
-  expect(invoke).toHaveBeenCalledWith("switch_org", { orgId: "org-team" });
+  expect(invoke).toHaveBeenCalledWith("switch_org", { account: "main", orgId: "org-team" });
   await userEvent.click(screen.getByRole("button", { name: "Open InstaBox dashboard" }));
   expect(invoke).toHaveBeenCalledWith("open_url", { url: "https://dashboard.instabox.sh/dashboard/machines" });
   await userEvent.click(screen.getByRole("button", { name: "Settings" }));
   expect(screen.getByRole("heading", { name: "Account" })).toBeTruthy();
 });
 
-test("one organization leaves the workspace picker disabled", async () => {
+test("with one organization its name opens the account menu, and there is no workspace picker", async () => {
   show({}, [{}]);
-  expect(((await screen.findByRole("combobox", { name: "Workspace" })) as HTMLButtonElement).disabled).toBe(true);
+  await userEvent.click(await screen.findByText("org-me"));
+  expect(screen.getAllByRole("option").at(-1)!.getAttribute("aria-label")).toBe("Add account");
+  expect(screen.queryByRole("combobox", { name: "Workspace" })).toBeNull();
 });
 
 test("clicking a row opens its details and Back returns to the list", async () => {
@@ -558,6 +564,7 @@ test("paid plan with always on: auto sleep defaults to 30 min, size to the first
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", {
+    account: "main",
     name: "dev-2",
     snapshotId: undefined,
     vcpus: 2,
@@ -814,7 +821,7 @@ test("a different state.error still shows next to a progress error", async () =>
 test("Dismiss closes a failed progress", async () => {
   show({ progress: { kind: "create", step: "installing", machineId: "m9", ade: "t3", error: tarBad } }, [{}]);
   await userEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
-  expect(invoke).toHaveBeenCalledWith("dismiss_progress");
+  expect(invoke).toHaveBeenCalledWith("dismiss_progress", { account: "main" });
 });
 
 test("a rejected connect that is the progress error shows once", async () => {
@@ -1037,7 +1044,7 @@ test("settings: account, the ADEs on this Mac and start at login", async () => {
   expect(invoke).toHaveBeenCalledWith("refresh_t3");
 
   await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
-  expect(invoke).toHaveBeenCalledWith("sign_out");
+  expect(invoke).toHaveBeenCalledWith("sign_out", { account: "main" });
 
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
   expect(screen.getByText("dev-1")).toBeTruthy();
@@ -1188,13 +1195,13 @@ test("updates: signed out with nothing on offer, the sign-in page shows no updat
 // ---- first run ----
 
 test("sign-in asks for no ADE", async () => {
-  show({ ...noT3, signedIn: false, login: null });
+  show({ ...noT3, signedIn: false, login: null, accounts: [] });
   await userEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }));
-  expect(invoke).toHaveBeenCalledWith("sign_in", { provider: "github" });
+  expect(invoke).toHaveBeenCalledWith("sign_in", { account: "main", provider: "github" });
   expect(screen.getByText("Run any ADE on an InstaBox Sandbox.")).toBeTruthy();
   expect(screen.getByRole("img", { name: "InstaADE" })).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: "Sign in with Google" }));
-  expect(invoke).toHaveBeenCalledWith("sign_in", { provider: "google" });
+  expect(invoke).toHaveBeenCalledWith("sign_in", { account: "main", provider: "google" });
   expect(screen.queryByText(/T3 Code/)).toBeNull();
   expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
   expect(screen.queryByRole("button", { name: /Switch ADE/ })).toBeNull();
@@ -1378,7 +1385,7 @@ test("switching the ADE drops the error of the ADE it leaves, and keeps one abou
   expect((await screen.findByRole("alert")).textContent).toBe(offline.message);
   await userEvent.click(switcher());
   await userEvent.click(screen.getByRole("menuitemradio", { name: /T3 Code/ }));
-  expect(invoke).toHaveBeenCalledWith("ade_switched");
+  expect(invoke).toHaveBeenCalledWith("ade_switched", { account: "main" });
   expect(screen.getByRole("alert").textContent).toBe(offline.message);
 });
 

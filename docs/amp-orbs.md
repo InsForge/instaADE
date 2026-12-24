@@ -101,7 +101,7 @@ Prices are from [instabox pricing](https://instabox.sh/pricing): $0.004 per vCPU
 
 ## The instabox key
 
-The key renews itself in its last 30 days. InstaADE reads the provider's status when it lists the provider, twice a day while it runs, and on the Amp orbs page. A read in the last 30 days makes a new key, installs it, and revokes the old one. **Repair** also makes a new key.
+The key renews itself in its last 30 days. InstaADE reads the provider's status when it lists the provider, twice a day while it runs, also for an [account](ades.md#several-accounts) it does not show, and on the Amp orbs page. A read in the last 30 days makes a new key, installs it, and revokes the old one. **Repair** also makes a new key.
 
 InstaADE finds the old keys by their name, `Amp orbs`, in the workspace's key list, not on the provider. So it revokes them also when the provider cannot answer. A new key replaces them only once it is installed. When an old key stays valid, InstaADE says so, and **Repair** tries again.
 

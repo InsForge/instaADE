@@ -268,7 +268,8 @@ pre {
 
 .ade-picker > img,
 .row-controls img,
-.workspace-picker > img {
+.workspace-picker > img,
+.account-picker > img {
   display: block;
   flex-shrink: 0;
 }
@@ -384,7 +385,8 @@ pre {
   flex-shrink: 0;
 }
 
-.workspace-picker {
+.workspace-picker,
+.account-picker {
   position: relative;
   display: flex;
   align-items: center;
@@ -414,15 +416,13 @@ pre {
 }
 
 .workspace-picker,
+.account-picker,
 .ade-picker {
   cursor: pointer;
 }
 
-.workspace-picker:disabled {
-  cursor: default;
-}
-
-.workspace-picker:focus-visible {
+.workspace-picker:focus-visible,
+.account-picker:focus-visible {
   outline: 2px solid var(--muted);
   outline-offset: 3px;
   border-radius: 4px;
@@ -1375,13 +1375,17 @@ pre.banner-text {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
   gap: 40px;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   padding: 32px 28px;
 }
+/* In the middle, and from the top when it scrolls: justify-content would cut the logo off. */
+.setup > :first-child { margin-top: auto; }
+.setup > :last-child { margin-bottom: auto; }
+.setup.starting { animation: starting-late 0s 1s both; }
+@keyframes starting-late { from { visibility: hidden; } }
 .brand-block {
   display: flex;
   flex-direction: column;
@@ -1431,6 +1435,13 @@ pre.banner-text {
   font-size: 12px;
   color: var(--muted);
   text-align: center;
+}
+.sign-in-link {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
 }
 .code {
   color: var(--text);
@@ -1730,7 +1741,18 @@ ul.group {
 .account-identity { display: flex; flex-direction: column; flex: 1; gap: 3px; min-width: 0; }
 .account-name, .account-email { overflow-wrap: anywhere; }
 .account-email { color: var(--muted); font-size: 12px; }
-.account-sign-out { align-self: flex-start; flex-shrink: 0; margin-left: auto; }
+.account-avatar.small { width: 24px; height: 24px; font-size: 11px; }
+.account-avatar.plain { background: transparent; }
+.account-avatar.plain svg { width: 12px; height: 12px; }
+.account-profile .row-buttons { flex-shrink: 0; }
+.account-status { display: block; color: var(--muted); font-size: 11px; line-height: 14px; }
+/* The account on the screen, in the list's footer. */
+.account-picker { min-width: 24px; padding: 4px; margin: -4px; border-radius: var(--radius); }
+.account-picker:hover, .account-picker[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.account-mark { position: relative; display: flex; flex-shrink: 0; }
+.account-mark .badge { top: -1px; right: -1px; }
+/* Beside the workspace picker, only the name of the workspace gives way. */
+.account-picker:has(+ .workspace-picker) { flex-shrink: 0; margin-right: 0; }
 .settings-ade-label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .settings-ade-label .ade-logo { flex-shrink: 0; }
 

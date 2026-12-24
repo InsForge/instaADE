@@ -4,10 +4,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, LogicalPosition, Manager, Rect, WebviewWindow, Window};
 
+use crate::accounts::{AccountStatus, Accounts};
 use crate::ade::{Ade, Open};
 use crate::app::{AppState, Core};
 use crate::sandbox::view::{SandboxView, ViewState};
@@ -88,9 +89,51 @@ pub fn tray_rows(state: &AppState) -> Vec<TrayRow> {
         .collect()
 }
 
-/// What the menu shows now, so an unchanged menu is not rebuilt on every refresh.
+/// One account in the tray menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRow {
+    pub id: String,
+    pub label: String,
+    /// The account the popover and the sandboxes above are of.
+    pub shown: bool,
+}
+
+/// The accounts to switch between: none with one account, whose menu stays as it is.
+pub fn account_rows(state: &AppState) -> Vec<AccountRow> {
+    if state.accounts.len() < 2 {
+        return Vec::new();
+    }
+    state
+        .accounts
+        .iter()
+        .map(|a| {
+            let login = a.login.as_deref();
+            AccountRow {
+                id: a.id.clone(),
+                label: match a.status {
+                    AccountStatus::SignedOut => {
+                        format!("{} (signed out)", login.unwrap_or("Unknown account"))
+                    }
+                    _ => login.unwrap_or("Signed in").to_string(),
+                },
+                shown: a.id == state.account_id,
+            }
+        })
+        .collect()
+}
+
+/// What the menu shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TrayMenu {
+    rows: Vec<TrayRow>,
+    accounts: Vec<AccountRow>,
+}
+
+/// What the menu shows now, so an unchanged menu is not rebuilt on every refresh, and the
+/// number of the state it is from (`AppState::seq`), so an older state that comes late changes
+/// nothing.
 #[derive(Default)]
-pub struct TrayMemo(Mutex<Option<Vec<TrayRow>>>);
+pub struct TrayMemo(Mutex<(u64, Option<TrayMenu>)>);
 
 /// When the popover last hid because it lost focus.
 #[derive(Default)]
@@ -305,8 +348,8 @@ fn place_popover(app: &AppHandle, w: &WebviewWindow, icon: Option<Rect>) {
 
 /// The user hid the popover: a next step holds it no longer (`Core::release_popover`).
 pub fn release(app: &AppHandle) {
-    if let Some(core) = app.try_state::<Arc<Core>>() {
-        core.release_popover();
+    if let Some(accounts) = app.try_state::<Arc<Accounts>>() {
+        accounts.shown().release_popover();
     }
 }
 
@@ -352,8 +395,8 @@ pub fn hides_on_blur(label: &str, held: bool) -> bool {
 pub fn hide_on_blur(window: &Window) {
     let app = window.app_handle();
     let held = app
-        .try_state::<Arc<Core>>()
-        .is_some_and(|core| core.holds_popover());
+        .try_state::<Arc<Accounts>>()
+        .is_some_and(|accounts| accounts.shown().holds_popover());
     if !hides_on_blur(window.label(), held) {
         return;
     }
@@ -368,9 +411,9 @@ fn item(app: &AppHandle, id: String, text: &str) -> tauri::Result<MenuItem<tauri
     MenuItem::with_id(app, id, text, true, None::<&str>)
 }
 
-fn build_menu(app: &AppHandle, rows: &[TrayRow]) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_menu(app: &AppHandle, shows: &TrayMenu) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
-    for r in rows {
+    for r in &shows.rows {
         let sub = Submenu::with_id(app, format!("row:{}", r.id), &r.label, true)?;
         match r.action {
             Some(TrayAction::Pause) => {
@@ -388,7 +431,22 @@ fn build_menu(app: &AppHandle, rows: &[TrayRow]) -> tauri::Result<Menu<tauri::Wr
         )?)?;
         menu.append(&sub)?;
     }
-    if !rows.is_empty() {
+    if !shows.rows.is_empty() {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    if !shows.accounts.is_empty() {
+        let sub = Submenu::with_id(app, "accounts", "Account", true)?;
+        for a in &shows.accounts {
+            sub.append(&CheckMenuItem::with_id(
+                app,
+                format!("account:{}", a.id),
+                &a.label,
+                true,
+                a.shown,
+                None::<&str>,
+            )?)?;
+        }
+        menu.append(&sub)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
     menu.append(&item(app, "show".into(), "Open InstaADE")?)?;
@@ -417,8 +475,19 @@ pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, show: impl 
     }
 }
 
-pub fn build(app: &AppHandle, core: Arc<Core>) -> tauri::Result<()> {
-    let menu = build_menu(app, &[])?;
+/// Shows account `id`, picked in the tray menu, and the menu with its check mark there also
+/// when it showed already: a click on a check item turns its mark over by itself.
+async fn pick_account(app: &AppHandle, accounts: &Accounts, id: &str) {
+    if let Err(e) = accounts.switch(id).await {
+        let _ = accounts.shown().settle::<()>(Err(e));
+    }
+    let memo = app.state::<TrayMemo>();
+    memo.0.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
+    update(app, &accounts.state());
+}
+
+pub fn build(app: &AppHandle, accounts: Arc<Accounts>) -> tauri::Result<()> {
+    let menu = build_menu(app, &TrayMenu::default())?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -443,13 +512,21 @@ pub fn build(app: &AppHandle, core: Arc<Core>) -> tauri::Result<()> {
                     let Some((verb, sandbox)) = other.split_once(':') else {
                         return;
                     };
-                    let (verb, sandbox, core, app) = (
+                    let (verb, sandbox, accounts, app) = (
                         verb.to_string(),
                         sandbox.to_string(),
-                        core.clone(),
+                        accounts.clone(),
                         app.clone(),
                     );
                     tauri::async_runtime::spawn(async move {
+                        if verb == "account" {
+                            pick_account(&app, &accounts, &sandbox).await;
+                            return;
+                        }
+                        // The menu may be from before a switch, or of an account that is gone.
+                        let Ok(core) = accounts.of_sandbox(&sandbox) else {
+                            return;
+                        };
                         run_action(&core, &verb, &sandbox, || {
                             let shown = app.clone();
                             // Without the focus: the ADE that just opened keeps it.
@@ -476,22 +553,37 @@ pub fn build(app: &AppHandle, core: Arc<Core>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Rebuilds the menu when the sandbox rows changed.
+/// Rebuilds the menu when the sandbox rows or the accounts changed.
 pub fn update(app: &AppHandle, state: &AppState) {
-    let rows = tray_rows(state);
+    let mut shows = TrayMenu {
+        rows: tray_rows(state),
+        accounts: account_rows(state),
+    };
     {
         let memo = app.state::<TrayMemo>();
         let mut last = memo.0.lock().unwrap_or_else(|e| e.into_inner());
-        if last.as_ref() == Some(&rows) {
+        if state.seq < last.0 {
             return;
         }
-        *last = Some(rows.clone());
+        last.0 = state.seq;
+        if last.1.as_ref() == Some(&shows) {
+            return;
+        }
+        last.1 = Some(shows.clone());
     }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    if let Ok(menu) = build_menu(app, &rows) {
+    // Another thread may take a newer menu and set it before this one. So this one looks again
+    // after it, and the newest menu is always the last one set.
+    while let Ok(menu) = build_menu(app, &shows) {
         let _ = tray.set_menu(Some(menu));
+        let memo = app.state::<TrayMemo>();
+        let last = memo.0.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
+        match last {
+            Some(newest) if newest != shows => shows = newest,
+            _ => return,
+        }
     }
 }
 

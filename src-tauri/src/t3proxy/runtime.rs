@@ -93,7 +93,20 @@ pub fn power_of(state: &str, released: bool) -> Power {
 pub enum ControlError {
     /// It no longer exists (404).
     Gone,
+    /// No answer came (`api::Error::is_network`).
+    NoAnswer(crate::api::Error),
     Other(String),
+}
+
+impl ControlError {
+    /// What the app and T3 Code say of it.
+    pub fn text(self) -> String {
+        match self {
+            ControlError::Gone => "The sandbox no longer exists".into(),
+            ControlError::NoAnswer(_) => crate::errors::NO_CONNECTION.into(),
+            ControlError::Other(e) => e,
+        }
+    }
 }
 
 /// What the proxy needs from instabox. The app's is `hub::Instabox`; tests use a fake.
@@ -107,6 +120,12 @@ pub trait Control: Send + Sync {
     /// (`dpop::PAIRING_SCRIPT`). Never logged. An API failure stays in the error's chain, so
     /// the app can tell one that got no answer (`errors::is_network`).
     async fn pairing_credential(&self, id: &str) -> Result<String>;
+    /// The user whose account of this computer reaches sandbox `id`, once known.
+    fn owner(&self, _id: &str) -> Option<i64> {
+        None
+    }
+    /// From here on, `user`'s account reaches sandbox `id`.
+    fn set_owner(&self, _id: &str, _user: i64) {}
 }
 
 /// What InstaADE keeps of a sandbox paired through the proxy, in `record.json`. No secret:
@@ -129,6 +148,10 @@ pub struct Record {
     /// turned it off for this sandbox (`Hub::switch_guide`).
     #[serde(default)]
     pub switch_guide_done: bool,
+    /// The instabox user whose account reaches the sandbox (`Control::owner`). None in a record
+    /// of a release with one account, until an account of this computer reads the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<i64>,
 }
 
 pub fn record_path(dir: &Path) -> PathBuf {
@@ -596,6 +619,10 @@ impl Runtime {
     pub async fn refresh_power(&self) -> Result<Power> {
         match self.control.machine(&self.id).await {
             Ok(m) => {
+                let owner = self.control.owner(&self.id);
+                if owner.is_some() && owner != self.record().account {
+                    self.update_record(|r| r.account = owner);
+                }
                 self.note(&m);
                 let p = power_of(&m.state, self.released());
                 if p == Power::Running && self.waking.try_lock().is_err() {
@@ -609,7 +636,7 @@ impl Runtime {
                 self.set_power(Power::Missing);
                 Ok(Power::Missing)
             }
-            Err(ControlError::Other(e)) => Err(anyhow!(e)),
+            Err(e) => Err(anyhow!(e.text())),
         }
     }
 

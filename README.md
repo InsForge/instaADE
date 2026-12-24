@@ -45,7 +45,7 @@ You need macOS, Windows (x64), or Linux (x64 or arm64), an [instabox](https://in
      - Any distro (AppImage): `chmod +x InstaADE_amd64.AppImage && ./InstaADE_amd64.AppImage` (x86_64), or `InstaADE_aarch64.AppImage` (arm64)
    - Had Instabox, its old name? InstaADE replaces it and keeps your sign-in and data.
 3. Click the InstaADE icon in the menu bar or the system tray (on Windows, maybe under the **^** arrow; on Linux, click the tray icon and choose **Open InstaADE**). Can't find it? See [Troubleshooting](#troubleshooting).
-4. Sign in with GitHub or Google.
+4. Sign in with GitHub or Google. More than one instabox account? See [Several accounts](#several-accounts).
 5. Pick where you code: your ADE, or **No ADE** for sandboxes only. Change it anytime in the menu at the top.
 6. Click **New sandbox**, pick a size, then click **Create sandbox**.
 7. Confirm the sandbox in your ADE if it asks. Orca, Paseo and Rex need one more step the first time, below, and so does Paradev when its CLI is not signed in. InstaADE shows it on the sandbox while that ADE is picked, until you click **Done**. Paradev's goes by itself once its host runs.
@@ -55,12 +55,28 @@ You need macOS, Windows (x64), or Linux (x64 or arm64), an [instabox](https://in
 - Create a sandbox or connect one you already have
 - **Install** or **Open in** your ADE on each sandbox, and use several ADEs on one sandbox
 - Sandboxes sleep when idle, also with cmux, Orca, Paseo or Rex open, and stay awake while an agent works
+- Use several instabox accounts at once and switch between them
 - Pause, resume, resize and set auto sleep
 - Copy the SSH command or open it in a terminal
 - Sign in to Claude Code or Codex on the sandbox
 - Sign in to GitHub on the sandbox, so git can clone and push your private repos
 - Run each [Amp](https://ampcode.com) thread on its own sandbox as an Amp orb, set up in one click on a paid plan. See [docs/amp-orbs.md](docs/amp-orbs.md).
 - Starts at login, and updates itself from **Update** in Settings
+
+## Several accounts
+
+<p align="center">
+  <img src="docs/images/accounts.webp" alt="The account menu at the bottom switches to acme-work, where a next step waits. Add account signs in a third account, and the menu goes back to the first." width="300">
+  <img src="docs/images/accounts-settings.png" alt="Settings with both accounts, each with its own Sign out" width="300">
+</p>
+
+1. Click your account (the circle with your initial) at the bottom of the popover, then **Add account**. **Add account** is also in Settings.
+2. Sign in. Your browser may still be signed in as the first account: then click **Copy sign-in link** while the sign-in waits, and open the link in a private window.
+3. Click your account again to switch. With two accounts or more, the tray menu also has **Account**.
+
+All accounts stay signed in and keep running, whichever one shows. A switch changes only what the popover shows. Installs go on, SSH hosts and `ssh` logins keep working, and your ADEs stay connected to the sandboxes of every account, with no new setup. **Needs you** on an account means that an error or a next step waits there.
+
+**Sign out** in Settings ends one account and removes only its own SSH hosts and tokens. For how it works, see [Several accounts](docs/ades.md#several-accounts) in the ADE guide.
 
 ## Supported ADEs
 
@@ -141,6 +157,7 @@ bun install
 - For browser-only UI development, run `bun run dev` and open `http://localhost:1420`. It shows labeled sample data; refresh to reset. Use the menu bar app for real sandbox and desktop actions.
 - The default layout removes the hero and uses its colors as the app background, fading to black over the top 200px. Open `http://localhost:1420/?layout=hero` to compare the original hero layout.
 - `?firstRun=picker` shows the first-run picker, `?firstRun=empty` and `?firstRun=empty-no-ade` an empty list with the tip, and `?firstRun=tip` the sample list with the tip. They show again at each refresh.
+- `?accounts=2` starts with two sample accounts. **Add account** makes another one, a few seconds after you pick a sign-in.
 - `?sandboxes=35` fills the sample list up to 35 sandboxes. **Create sandbox** makes a sample sandbox, listed last as the API lists a new one.
 - The browser preview never calls the app or the instabox API. Actions that need them, such as Open or Install, show an error there.
 - Set `INSTABOX_API_URL` to point the app at another API.

@@ -12,7 +12,13 @@ const invoke = <T,>(command: string, args?: Record<string, unknown>): Promise<T>
       ? nativeInvoke<T>(command)
       : nativeInvoke<T>(command, args);
 
-/** Thin wrappers over the Tauri commands. Rejections are ErrorView objects. */
+/**
+ * Thin wrappers over the Tauri commands. Rejections are ErrorView objects.
+ *
+ * `account` is the account whose screen the command comes from (`state.accountId`). The back end
+ * may show another one by the time the command runs, and must not take it for that one. A command
+ * about a sandbox needs none: the sandbox says whose it is.
+ */
 export type Agent = "claude" | "codex";
 export type McpClient = "claudeCode" | "codex";
 
@@ -20,10 +26,17 @@ export const getState = () => invoke<AppState>("get_state");
 export const onState = (cb: (s: AppState) => void) =>
   isBrowserPreview ? preview().then((p) => p.onPreviewState(cb)) : listen<AppState>("state", (e) => cb(e.payload));
 
-export const signIn = (provider: "github" | "google") => invoke<void>("sign_in", { provider });
-export const signOut = () => invoke<void>("sign_out");
-export const switchOrg = (orgId: string) => invoke<void>("switch_org", { orgId });
-export const createSandbox = (a: {
+export const signIn = (account: string, provider: "github" | "google") => invoke<void>("sign_in", { account, provider });
+/** Signs one account of this computer out and takes it off the list; the others stay. */
+export const signOut = (account: string) => invoke<void>("sign_out", { account });
+/** Shows another account of this computer. The one that showed stays signed in and goes on. */
+export const switchAccount = (account: string) => invoke<void>("switch_account", { account });
+/** Shows the sign-in of one more account. */
+export const addAccount = () => invoke<void>("add_account");
+/** Cancel on that sign-in: back to the account that showed before. */
+export const cancelAddAccount = () => invoke<void>("cancel_add_account");
+export const switchOrg = (account: string, orgId: string) => invoke<void>("switch_org", { account, orgId });
+export const createSandbox = (account: string, a: {
   name: string;
   snapshotId?: string;
   vcpus: number;
@@ -31,13 +44,13 @@ export const createSandbox = (a: {
   autoSuspendAfterSeconds?: number;
   /** The ADE to set up; none: a plain sandbox. */
   ade?: AdeId;
-}) => invoke<void>("create_sandbox", a);
+}) => invoke<void>("create_sandbox", { account, ...a });
 /** Sets the ADE up on the sandbox, then opens it. What the user does next in the ADE, if anything, goes in state.nextSteps. */
 export const connectSandbox = (id: string, ade: AdeId) => invoke<void>("connect_sandbox", { id, ade });
-export const dismissProgress = () => invoke<void>("dismiss_progress");
+export const dismissProgress = (account: string) => invoke<void>("dismiss_progress", { account });
 /** The user switched the ADE the sandboxes open in: the back end drops the errors about the
  * ADE they left (an ADE action's error, a failed Install or Reconnect). Others stay. */
-export const adeSwitched = () => invoke<void>("ade_switched");
+export const adeSwitched = (account: string) => invoke<void>("ade_switched", { account });
 /** Looks for every ADE's desktop app on this computer again. */
 export const refreshAdes = () => invoke<void>("refresh_t3");
 /** Opens the sandbox in the ADE; a sandbox without it gets it first. */
@@ -51,18 +64,19 @@ export const dismissNextStep = (id: string, ade: AdeId) => invoke<void>("dismiss
 export const hidePopover = () => invoke<void>("hide_popover");
 /** Tells the back end which next steps the screen shows: all (the list), a sandbox's own (its details), or none, each only in the
  * ADE the switcher picks (`ade`; null: No ADE) or the one it came in. Only those hold the popover. */
-export const setScreen = (list: boolean, sandbox: string | null, ade: AdeId | null) => invoke<void>("set_screen", { list, sandbox, ade });
+export const setScreen = (account: string, list: boolean, sandbox: string | null, ade: AdeId | null) =>
+  invoke<void>("set_screen", { account, list, sandbox, ade });
 export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "t3" });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });
 export const deleteSandbox = (id: string) => invoke<void>("delete", { id });
 export const resize = (id: string, vcpus: number, memMiB: number) => invoke<void>("resize", { id, vcpus, memMiB });
 export const setAutoSleep = (id: string, seconds: number) => invoke<void>("set_auto_sleep", { id, seconds });
-export const orbsSetUp = () => invoke<void>("orbs_set_up");
-export const orbsRefresh = () => invoke<void>("orbs_refresh");
-export const orbsSignIn = () => invoke<void>("orbs_sign_in");
-export const orbsRebuildImage = () => invoke<void>("orbs_rebuild_image");
-export const orbsRemove = () => invoke<void>("orbs_remove");
+export const orbsSetUp = (account: string) => invoke<void>("orbs_set_up", { account });
+export const orbsRefresh = (account: string) => invoke<void>("orbs_refresh", { account });
+export const orbsSignIn = (account: string) => invoke<void>("orbs_sign_in", { account });
+export const orbsRebuildImage = (account: string) => invoke<void>("orbs_rebuild_image", { account });
+export const orbsRemove = (account: string) => invoke<void>("orbs_remove", { account });
 /** Sets T3 up again at this computer's version: Reinstall and Update. */
 export const reinstallT3 = (id: string) => invoke<void>("reinstall_t3", { id, ade: "t3" });
 export const agentSignIn = (id: string, agent: Agent) => invoke<void>("agent_sign_in", { id, agent });
@@ -90,7 +104,7 @@ export const cancelRepo = (id: string) => invoke<void>("cancel_repo", { id });
 export const openSession = (id: string) => invoke<void>("open_session", { id });
 export const sshCommand = (id: string) => invoke<string>("ssh_command", { id });
 export const openSsh = (id: string) => invoke<void>("open_ssh", { id });
-export const addMcp = (client: McpClient) => invoke<void>("add_mcp", { client });
+export const addMcp = (account: string, client: McpClient) => invoke<void>("add_mcp", { account, client });
 export const setStartAtLogin = (on: boolean) => invoke<void>("set_start_at_login", { on });
 /** Moves the old app (Instabox.app) to the Trash. */
 export const trashOldApp = () => invoke<void>("trash_old_app");

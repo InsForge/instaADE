@@ -1,4 +1,5 @@
-import { setStartAtLogin, signOut } from "./api";
+import { AccountsSection } from "./Accounts";
+import { setStartAtLogin } from "./api";
 import { isConnected, orbsProvider } from "./AmpOrbs";
 import { CheckAdesButton } from "./AdeCards";
 import { AdeBadge, COMING_SOON, terminalApp } from "./ades";
@@ -17,30 +18,10 @@ function orbsSummary(state: AppState): string {
 
 /** Settings. The organization is picked in the list's footer. */
 export default function Settings({ state, run, onOrbs }: { state: AppState; run: Run; onOrbs: () => void }) {
-  const name = state.login ?? "Signed in";
-  const initials = name.trim().charAt(0).toUpperCase();
-
   return (
     <div className="scroll settings-view">
       <div className="stack">
-        <section className="section">
-          <h2 className="section-label">Account</h2>
-          <div className="group">
-            <div className="group-row account-profile">
-              <span className="account-avatar" aria-hidden="true">
-                {initials}
-              </span>
-              <div className="account-identity">
-                <span className="account-name" title={name}>
-                  {name}
-                </span>
-              </div>
-              <button className="btn account-sign-out" onClick={() => run(() => signOut())}>
-                Sign out
-              </button>
-            </div>
-          </div>
-        </section>
+        <AccountsSection state={state} run={run} />
 
         <section className="section">
           <div className="section-head">

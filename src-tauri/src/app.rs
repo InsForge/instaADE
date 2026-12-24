@@ -12,17 +12,19 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use serde::Serialize;
 use tokio::sync::watch;
 use url::Url;
 
+use crate::accounts::AccountView;
 use crate::ade::{
     self, Ade, HostAdded, HostSeen, HostSession, MachineAdded, MachineLogin, MachineShown, Open,
     Project, ProjectAsk, SessionShown, SshLogin,
 };
 use crate::agents::{self, Agent};
 use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
-use crate::auth::{self, Provider, Session};
+use crate::auth::{self, Provider, Session, TokenStore};
 use crate::clipboard::SecretClipboard;
 use crate::connected::ConnectedStore;
 use crate::errors::{ErrorKind, ErrorView};
@@ -68,6 +70,10 @@ const PROBE_TIMEOUT_SECS: u32 = 60;
 
 /// Called with the whole state after every change.
 pub type Emitter = Arc<dyn Fn(&AppState) + Send + Sync>;
+/// Takes the session of a device sign-in that began under the given account count, puts it in
+/// the account it belongs to, and answers that account (`accounts::Accounts::place`).
+pub type Placer =
+    Arc<dyn Fn(Session, u64) -> BoxFuture<'static, Result<Arc<Core>, ErrorView>> + Send + Sync>;
 /// Opens a URL. With an app (the path of an app bundle), in that app only; without one, in the
 /// default handler (browser, or an ADE's app for its links, such as T3 Code for `t3code://`).
 pub type Opener = Arc<dyn Fn(&str, Option<&Path>) -> Result<(), String> + Send + Sync>;
@@ -525,6 +531,16 @@ impl Github {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
+    /// Moves on with every state the app sends, so the UI and the tray never take an older one
+    /// that comes late. With `account_id` and `accounts` it is `accounts::Accounts`'s: a `Core`
+    /// is one account and leaves them empty.
+    pub seq: u64,
+    /// The account of this computer the rest of the state is about, also while its sign-in
+    /// shows. Not a user id.
+    pub account_id: String,
+    /// The accounts of this computer, in the order they came. One that is not signed in yet
+    /// (`accounts::Accounts::add`) is not among them.
+    pub accounts: Vec<AccountView>,
     pub signed_in: bool,
     /// From launch until the app has read the saved sign-in: `signed_in` is not known yet, so
     /// the UI shows neither the sign-in nor the list. Any account change ends it too.
@@ -532,6 +548,9 @@ pub struct AppState {
     pub login: Option<String>,
     /// The code to match on the sign-in page, while a sign-in waits.
     pub sign_in_code: Option<String>,
+    /// The page the sign-in opened, while it waits: the user may need it in another browser
+    /// window, where they are not signed in as somebody else.
+    pub sign_in_url: Option<String>,
     pub orgs: Vec<OrgView>,
     pub org_id: Option<String>,
     pub tier: String,
@@ -1078,6 +1097,10 @@ struct Inner {
     /// clears `state.error` while it still holds exactly this. A user action's result (`settle`)
     /// takes the error line over and forgets it.
     refresh_error: Option<ErrorView>,
+    /// The keychain did not give the saved sign-in, so nobody knows whose it is.
+    refused: bool,
+    /// Set when the account ends, until `Core::take_hosts_left`.
+    hosts_left: Option<HostsLeft>,
     /// Which next steps the popover's screen shows (`Core::set_screen`). Only those hold it.
     steps_shown: StepsShown,
     /// The ADE the popover's switcher picks (`Core::set_picked`). None: No ADE. Of the steps
@@ -1272,8 +1295,9 @@ impl Inner {
 
     /// Shows a new sign-in code. The error of an earlier attempt, such as an expired code,
     /// no longer applies.
-    fn show_sign_in_code(&mut self, code: String) {
+    fn show_sign_in_code(&mut self, code: String, url: Option<String>) {
         self.state.sign_in_code = Some(code);
+        self.state.sign_in_url = url;
         self.state.error = None;
     }
 
@@ -1307,10 +1331,44 @@ pub struct CreateArgs {
     pub ade: Option<Ade>,
 }
 
+/// The ADEs on this computer (`Core::find_ades`), for every account.
+#[derive(Clone)]
+pub struct FoundAdes {
+    versions: Vec<(Ade, Option<String>)>,
+    apps: Vec<(Ade, Option<AppView>)>,
+}
+
+/// What the list of accounts needs of one (`Core::glance`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Glance {
+    /// The user id and login, once the server named them.
+    pub user: Option<(i64, String)>,
+    pub signed_in: bool,
+    /// The saved sign-in is not read yet.
+    pub starting: bool,
+    /// The same, or the keychain refused it.
+    pub unread: bool,
+    /// Something waits for the user there: an error, or a next step its screen shows.
+    pub attention: bool,
+}
+
+/// An account ended, and the SSH hosts of the user it was are still there: another account of
+/// this computer may be the same user (`accounts::Accounts::settle_hosts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostsLeft {
+    /// None when the server did not name them in this run.
+    pub user: Option<i64>,
+    /// Their sandboxes, for the hosts an older release wrote, which name no account.
+    pub sandboxes: Vec<String>,
+}
+
 /// What an account change puts in place of the current account.
 enum Next {
     /// No account: a sign-out, or a session the server ended.
     Nobody,
+    /// No account, since its user is here in another entry too (`accounts::Accounts::tidy`).
+    /// The user's SSH hosts stay, for that one.
+    Merged,
     /// The session the last run saved. It never replaces another session.
     Saved(Session),
     /// The session of a device sign-in; its tokens are saved as part of the change.
@@ -1385,7 +1443,7 @@ pub struct Core {
     /// place.
     clipboard: Arc<SecretClipboard>,
     emit: Emitter,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     inner: Mutex<Inner>,
     /// The account lock (see `gate` for the lock order). Every account change holds it from
     /// start to end; every gated side effect holds it while it checks the account and acts.
@@ -1406,6 +1464,14 @@ pub struct Core {
     /// The T3 local proxy, with the gate `INSTAADE_T3_PROXY` gave at startup. Set at startup
     /// unless that turns it off.
     t3_proxy: OnceLock<(Arc<t3proxy::Hub>, t3proxy::Gate)>,
+    /// Where a device sign-in saves its tokens, and whether `INSTABOX_API_KEY` counts for this
+    /// account. Set once, before `start`; a test that does not set it has no saved sign-in.
+    tokens: OnceLock<(Arc<dyn TokenStore>, bool)>,
+    /// Puts a device sign-in in the account of this computer it belongs to. Set once, before
+    /// `start`; without it, every sign-in becomes this account.
+    placer: OnceLock<Placer>,
+    /// Told of each account change, so a sign-in that waits for the browser stops at once.
+    changes: watch::Sender<()>,
     /// The T3 proxy's folder, set at startup also when `INSTAADE_T3_PROXY` turns it off: a
     /// direct pairing then clears what a failed proxy pairing left there.
     t3_proxy_dir: OnceLock<PathBuf>,
@@ -1489,7 +1555,7 @@ async fn detect_each(
     found
 }
 
-fn account_changed() -> ErrorView {
+pub(crate) fn account_changed() -> ErrorView {
     ErrorView::other("The account changed. Nothing was done.")
 }
 
@@ -1715,6 +1781,9 @@ impl Core {
             onboarded: Mutex::new(HashSet::new()),
             t3_proxy: OnceLock::new(),
             t3_proxy_dir: OnceLock::new(),
+            tokens: OnceLock::new(),
+            placer: OnceLock::new(),
+            changes: watch::channel(()).0,
             show_popover: OnceLock::new(),
             popover_shown: OnceLock::new(),
             settings: OnceLock::new(),
@@ -1733,6 +1802,8 @@ impl Core {
                 client: None,
                 account: 0,
                 refresh_error: None,
+                refused: false,
+                hosts_left: None,
                 steps_shown: StepsShown::default(),
                 picked: None,
             }),
@@ -1851,10 +1922,10 @@ impl Core {
         self
     }
 
-    /// Test only: copies secrets to `clipboard` instead of this computer's clipboard.
-    #[cfg(test)]
-    fn with_clipboard(mut self, clipboard: SecretClipboard) -> Core {
-        self.clipboard = Arc::new(clipboard);
+    /// Copies secrets through `clipboard`, which the accounts of this computer share: the
+    /// clipboard is one, so a copy of one account ends the wait of another's.
+    pub fn with_clipboard(mut self, clipboard: impl Into<Arc<SecretClipboard>>) -> Core {
+        self.clipboard = clipboard.into();
         self
     }
 
@@ -1900,8 +1971,115 @@ impl Core {
     }
 
     /// The current account count.
-    fn account(&self) -> u64 {
+    pub(crate) fn account(&self) -> u64 {
         self.lock().account
+    }
+
+    // ---- one of several accounts (`accounts`) ----
+
+    /// Sets where a device sign-in saves its tokens; `env_key`: `INSTABOX_API_KEY` counts for
+    /// this account. Once, before `start`.
+    pub fn set_token_store(&self, store: Arc<dyn TokenStore>, env_key: bool) {
+        let _ = self.tokens.set((store, env_key));
+    }
+
+    /// Sets what puts a device sign-in in the account it belongs to. Once, before `start`.
+    pub fn set_placer(&self, placer: Placer) {
+        let _ = self.placer.set(placer);
+    }
+
+    /// What the list of accounts says of this one, read in one step.
+    pub fn glance(&self) -> Glance {
+        let i = self.lock();
+        let s = &i.state;
+        // The pick and the workspace stay as the user left them, so these are the steps they see
+        // when they come back.
+        let step = (s.next_steps.iter()).any(|n| n.shows_in(i.picked) && i.in_view(&n.sandbox_id));
+        Glance {
+            user: i.data.me.as_ref().map(|m| (m.user_id, m.login.clone())),
+            signed_in: s.signed_in,
+            starting: s.starting,
+            unread: s.starting || i.refused,
+            attention: s.signed_in
+                && (s.error.is_some()
+                    || step
+                    || s.progress.as_ref().is_some_and(|p| p.error.is_some())),
+        }
+    }
+
+    /// Whose SSH hosts are left since this account ended, once (`transition`).
+    pub fn take_hosts_left(&self) -> Option<HostsLeft> {
+        self.lock().hosts_left.take()
+    }
+
+    /// Whether sandbox `id` is this account's, in any of its workspaces, was made here just now,
+    /// or has the T3 switch guide open, which stays when the sandbox is gone.
+    pub fn has_sandbox(&self, id: &str) -> bool {
+        let i = self.lock();
+        let s = &i.state;
+        i.data.machines.iter().any(|m| m.id == id)
+            || (s.progress.as_ref()).is_some_and(|p| p.machine_id.as_deref() == Some(id))
+            || s.t3_switch.as_ref().is_some_and(|g| g.id == id)
+    }
+
+    /// Takes over what `other`, the state of another account, says of this computer: the ADEs
+    /// found here, start at login, the update and the old app. For an account nobody is signed
+    /// in to: one that is finds the ADEs itself, and what it knew before tells it which of its
+    /// sandboxes to bring in step (`Inner::set_desktop_version`).
+    pub fn take_computer_facts(&self, other: &AppState) {
+        self.update(|i| {
+            i.state.t3 = other.t3.clone();
+            i.state.ades = other.ades.clone();
+            i.state.old_app = other.old_app.clone();
+            i.state.start_at_login = other.start_at_login;
+            i.state.update = other.update.clone();
+        });
+    }
+
+    /// An account that never had a session: there is no saved sign-in to wait for, so its
+    /// sign-in shows at once.
+    pub fn begin_blank(&self) {
+        self.update(|i| i.state.starting = false);
+    }
+
+    /// The keychain did not give the saved sign-in at launch.
+    pub fn keychain_refused(&self) {
+        self.lock().refused = true;
+    }
+
+    /// The ADE the popover's switcher picks (`set_picked`).
+    pub fn picked(&self) -> Option<Ade> {
+        self.lock().picked
+    }
+
+    /// Ends a sign-in that waits for the browser: an approval that comes later signs nobody in.
+    /// It touches nothing that is saved, and does nothing to an account that is signed in.
+    pub fn end_sign_in(&self) {
+        {
+            let _side = self
+                .side_effects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut i = self.lock();
+            if i.session.is_some() {
+                return;
+            }
+            i.account += 1;
+            i.state.sign_in_code = None;
+            i.state.sign_in_url = None;
+        }
+        self.changes.send_replace(());
+    }
+
+    /// Ends this account since its user is here in another entry too, which keeps the user's SSH
+    /// hosts. What this one saved goes, and its session ends on the server.
+    pub fn merge_away(&self) {
+        self.transition(None, Next::Merged);
+    }
+
+    /// Whether `INSTABOX_API_KEY` is the sign-in of this account.
+    pub fn uses_api_key(&self) -> bool {
+        self.lock().session.as_ref().is_some_and(|s| s.is_api_key())
     }
 
     /// What a flow captures when it starts, read in one step: the client, the account count
@@ -1997,6 +2175,11 @@ impl Core {
             })
             .flatten()
             .unwrap_or_else(|| id.to_string());
+        // This account reaches the sandbox: the proxy reads and wakes it as this account from
+        // here on, whichever account shows.
+        if let Some(user) = self.read_in(account, |i| i.data.user()).flatten() {
+            hub.owned_by(id, user).await;
+        }
         hub.pair_link(client, id, &name).await.map_err(|e| {
             if crate::errors::is_network(&e) {
                 ErrorView::no_connection()
@@ -2054,7 +2237,7 @@ impl Core {
     /// logout of the ended session once the locks are released.
     ///
     /// When it ends with no account (a sign-out, a session the server ended), the SSH hosts of
-    /// the account that ends go too (`ssh_config::remove_account`). The hosts of other
+    /// the account that ends go too, in a step of their own (`HostsLeft`). The hosts of other
     /// accounts stay, also at a sign-in that replaces this one: the file is shared with the
     /// other accounts of this computer, in InstaADE and InstaADE Preview.
     fn transition(&self, since: Option<u64>, next: Next) -> Option<Changed> {
@@ -2073,21 +2256,45 @@ impl Core {
             let ids: Vec<String> = i.data.machines.iter().map(|m| m.id.clone()).collect();
             (i.session.clone(), i.data.user(), ids)
         };
+        // Only the end of an account takes the hosts of the user it was. A sign-in that could not
+        // be saved, as with a locked keychain, ends nobody's.
+        let hosts_left = matches!(next, Next::Nobody).then_some(HostsLeft {
+            user: old_user,
+            sandboxes: old_ids,
+        });
         // Read before the session ends: an ended session has no token.
-        let token = old.as_ref().and_then(|s| s.current_access_token());
+        let mut token = old.as_ref().and_then(|s| s.current_access_token());
         let saved = matches!(next, Next::Saved(_));
         let mut errors: Vec<String> = Vec::new();
+        // A sign-in saved here that was not read yet, or could not be: it ends with the account,
+        // and when another one takes its place.
+        let unread = (self.tokens.get())
+            .filter(|_| old.is_none() && !saved)
+            .map(|(store, _)| (store, store.load().ok().flatten()));
+        if let Some((store, tokens)) = &unread
+            && matches!(next, Next::Nobody | Next::Merged)
+        {
+            token = tokens.as_ref().map(|t| t.access_token.clone());
+            errors.extend(store.clear().err());
+        }
         if let Some(s) = &old {
             match next {
-                Next::Nobody => errors.extend(s.sign_out().err().map(|e| e.to_string())),
+                Next::Nobody | Next::Merged => {
+                    errors.extend(s.sign_out().err().map(|e| e.to_string()));
+                }
                 _ => s.retire(),
             }
         }
         let session = match next {
-            Next::Nobody => None,
+            Next::Nobody | Next::Merged => None,
             Next::Saved(s) => Some(s),
             Next::SignedIn(s) => match s.save() {
-                Ok(()) => Some(s),
+                Ok(()) => {
+                    if let Some((_, Some(t))) = unread {
+                        token = Some(t.access_token);
+                    }
+                    Some(s)
+                }
                 Err(e) => {
                     errors.push(e.to_string());
                     // The ended session's tokens must not stay behind either.
@@ -2101,13 +2308,6 @@ impl Core {
         if !saved {
             errors.extend(self.keys.clear().err());
             errors.extend(self.ssh.clear_all().err());
-        }
-        if !saved
-            && session.is_none()
-            && let Some(user) = old_user
-        {
-            let removed = ssh_config::remove_account(&self.home, user, &old_ids);
-            errors.extend(removed.err().map(|e| format!("{e:#}")));
         }
         let error = errors.into_iter().next();
         let signed_in = session.is_some();
@@ -2124,9 +2324,13 @@ impl Core {
             i.state.signed_in = signed_in;
             i.state.error = error.clone().map(ErrorView::other);
             i.refresh_error = None;
+            // A change that failed may have left the saved sign-in where it is.
+            i.refused &= error.is_some();
+            i.hosts_left = hosts_left;
             (i.account, i.state.clone())
         };
         drop(account_lock);
+        self.changes.send_replace(());
         (self.emit)(&state);
         if let (Some(token), Ok(rt)) = (token, tokio::runtime::Handle::try_current()) {
             // Best effort, in the background: the local change never waits for the server.
@@ -2153,7 +2357,7 @@ impl Core {
 
     /// Puts a device sign-in's session in place and saves its tokens, unless the account
     /// changed since the sign-in began under `since`. Returns the new account count.
-    fn install_signed_in(self: &Arc<Self>, session: Session, since: u64) -> Res<u64> {
+    pub(crate) fn install_signed_in(self: &Arc<Self>, session: Session, since: u64) -> Res<u64> {
         let ended = session.ended();
         let c = self
             .transition(Some(since), Next::SignedIn(session))
@@ -2250,8 +2454,16 @@ impl Core {
 
     pub async fn start(self: &Arc<Self>) {
         let base = self.base.clone();
-        self.start_with(move || Session::load(&base), Ade::detect)
-            .await;
+        let tokens = self.tokens.get().cloned();
+        let me = self.clone();
+        let load = move || {
+            let (store, env_key) = tokens?;
+            Session::load(&base, store, env_key).unwrap_or_else(|_| {
+                me.keychain_refused();
+                None
+            })
+        };
+        self.start_with(load, Ade::detect).await;
     }
 
     /// `start` with `load`, the read of the saved session, and `detect`, which finds an ADE's
@@ -2442,16 +2654,20 @@ impl Core {
 
     /// Looks for the ADEs' desktop apps on this computer now (the "Check again" button),
     /// instead of waiting for the next full refresh.
-    pub async fn refresh_ades(self: &Arc<Self>) -> Res<()> {
-        let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
+    pub async fn find_ades(&self) -> FoundAdes {
+        let (versions, apps) = tokio::join!(detect_local(), self.detect_apps());
+        FoundAdes { versions, apps }
+    }
+
+    /// Records `found`, and syncs this account's sandboxes with a version that changed.
+    pub fn take_ades(self: &Arc<Self>, found: FoundAdes) {
         let jobs = self.update(|i| {
-            for (ade, v) in apps {
+            for (ade, v) in found.apps {
                 i.state.set_app(ade, v);
             }
-            i.set_desktop_versions(found)
+            i.set_desktop_versions(found.versions)
         });
         self.spawn_sync(jobs);
-        Ok(())
     }
 
     /// Each terminal ADE's own app on this computer (Herdr Desktop), found and checked off the
@@ -2788,34 +3004,46 @@ impl Core {
 
     /// A device sign-in. It is a flow of the account it began under (usually none): when
     /// another account change happens first, it shows nothing, opens nothing and installs
-    /// nothing.
+    /// nothing. The session goes to the account of this computer it belongs to, which may be
+    /// another than this one (`set_placer`).
     pub async fn sign_in(self: &Arc<Self>, provider: Provider) -> Res<()> {
         let since = self.account();
-        match self.sign_in_inner(provider, since).await {
-            Ok(_) => {
-                self.refresh_and_sync(true).await;
-                self.refresh_mcp().await;
+        let r = self.sign_in_inner(provider, since).await;
+        // An account that took the session starts anew and shows no code; else the wait ends.
+        self.update_in(since, |i| {
+            i.state.sign_in_code = None;
+            i.state.sign_in_url = None;
+        });
+        match r {
+            Ok(core) => {
+                core.refresh_and_sync(true).await;
+                core.refresh_mcp().await;
                 Ok(())
             }
-            Err(e) => {
-                self.update_in(since, |i| i.state.sign_in_code = None);
-                self.settle_in(since, Err(e))
-            }
+            // The user cancelled it, or signed in with a later one: nobody waits for an answer.
+            Err(e) if e == account_changed() => Ok(()),
+            Err(e) => self.settle_in(since, Err(e)),
         }
     }
 
-    async fn sign_in_inner(self: &Arc<Self>, provider: Provider, since: u64) -> Res<u64> {
+    async fn sign_in_inner(self: &Arc<Self>, provider: Provider, since: u64) -> Res<Arc<Core>> {
         let start = auth::start(&self.base, provider)
             .await
             .map_err(|e| ErrorView::from_auth(&e))?;
-        let code = start.user_code.clone();
-        self.update_in(since, |i| i.show_sign_in_code(code))
+        let (code, url) = (start.user_code.clone(), start.browser_url().to_string());
+        self.update_in(since, |i| i.show_sign_in_code(code, Some(url)))
             .ok_or_else(account_changed)?;
         self.open_for(since, start.browser_url())?;
-        let session = auth::poll(&self.base, &start)
-            .await
-            .map_err(|e| ErrorView::from_auth(&e))?;
-        self.install_signed_in(session, since)
+        let mut changes = self.changes.subscribe();
+        let session = tokio::select! {
+            s = auth::poll(&self.base, &start) => s.map_err(|e| ErrorView::from_auth(&e))?,
+            // Cancelled, or another sign-in came first: nobody waits for this one.
+            _ = changes.wait_for(|_| self.account() != since) => return Err(account_changed()),
+        };
+        match self.placer.get() {
+            Some(place) => place(session, since).await,
+            None => self.install_signed_in(session, since).map(|_| self.clone()),
+        }
     }
 
     /// An account boundary: forgets the sign-in tokens, the MCP key and every SSH token,
@@ -5067,8 +5295,8 @@ impl Core {
                     Some(link) => {
                         match self.t3_proxy_for(ade, &c.machine_id, Some(version)).await {
                             // T3 Code pairs with the sandbox's local proxy instead.
-                            Some(hub) => match self.current_client() {
-                                Some(client) => {
+                            Some(hub) => match self.read_in(account, |i| i.client.clone()) {
+                                Some(Some(client)) => {
                                     let paired_before = self
                                         .read_in(account, |i| {
                                             i.data.connected.contains(&c.machine_id)
@@ -5084,7 +5312,7 @@ impl Core {
                                     }
                                     link.and_then(|l| self.open_for(account, &l))
                                 }
-                                None => Err(not_signed_in()),
+                                _ => Err(not_signed_in()),
                             },
                             None => {
                                 self.t3_paired_directly(ade, &c.machine_id).await;
@@ -6269,6 +6497,20 @@ impl Core {
         self.settle_in(account, r.await)
     }
 
+    /// The key of the instabox MCP server in `which` on this computer, whichever account added it.
+    pub async fn mcp_key_in(&self, which: McpClient) -> Option<String> {
+        let home = self.home.clone();
+        let key = tokio::task::spawn_blocking(move || mcp::key_in(&home, which)).await;
+        key.ok().flatten()
+    }
+
+    /// The key this account gives to an MCP server.
+    pub async fn mcp_key(&self) -> Option<String> {
+        let keys = self.keys.clone();
+        let key = tokio::task::spawn_blocking(move || keys.load().ok().flatten()).await;
+        key.ok().flatten()
+    }
+
     pub async fn add_mcp(self: &Arc<Self>, which: McpClient) -> Res<()> {
         let (client, account) = self.signed_in()?;
         let r = mcp::add(
@@ -6277,6 +6519,7 @@ impl Core {
             &self.home,
             which,
             self.keys.clone(),
+            self.uses_api_key(),
             Arc::new(self.gate(account)),
         )
         .await
@@ -6452,6 +6695,13 @@ mod tests {
             .insert("instabox-ades".into(), "t3,cmux".into());
         let mut s = AppState::default();
         s.apply(&d, now());
+        s.account_id = crate::accounts::MAIN.into();
+        s.accounts = vec![AccountView {
+            id: crate::accounts::MAIN.into(),
+            login: Some("alex".into()),
+            status: crate::accounts::AccountStatus::SignedIn,
+            attention: false,
+        }];
         s.signed_in = true;
         s.sign_in_code = None;
         s.set_desktop(Ade::T3, Some("0.1.10".into()));
@@ -6559,10 +6809,14 @@ mod tests {
             .map(String::as_str)
             .collect();
         let want: std::collections::BTreeSet<&str> = [
+            "seq",
+            "accountId",
+            "accounts",
             "signedIn",
             "starting",
             "login",
             "signInCode",
+            "signInUrl",
             "orgs",
             "orgId",
             "tier",
@@ -8154,7 +8408,7 @@ mod tests {
         let expired = ErrorView::from_auth(&auth::Error::Expired);
         assert!(core.settle::<()>(Err(expired.clone())).is_err());
         assert_eq!(core.state().error, Some(expired));
-        core.update(|i| i.show_sign_in_code("WXYZ-1234".into()));
+        core.update(|i| i.show_sign_in_code("WXYZ-1234".into(), None));
         let s = core.state();
         assert_eq!(s.sign_in_code.as_deref(), Some("WXYZ-1234"));
         assert_eq!(s.error, None);
@@ -9575,7 +9829,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = t3proxy::Hub::new(
             dir.path().to_path_buf(),
-            Arc::new(t3proxy::hub::Instabox::new(Arc::new(|| None::<Client>))),
+            Arc::new(t3proxy::hub::Instabox::of_one(Arc::new(|| None::<Client>))),
             Arc::new(t3proxy::hub::MemoryTokenStore::default()),
             t3proxy::runtime::Tuning::default(),
             false,
@@ -9700,13 +9954,13 @@ mod tests {
         });
         core.refresh(false).await;
         if let Some(dir) = proxy {
-            let source: t3proxy::hub::ClientSource = {
+            let client = {
                 let core = Arc::downgrade(&core);
                 Arc::new(move || core.upgrade().and_then(|c| c.current_client()))
             };
             let hub = t3proxy::Hub::new(
                 dir.to_path_buf(),
-                Arc::new(t3proxy::hub::Instabox::new(source)),
+                Arc::new(t3proxy::hub::Instabox::of_one(client)),
                 Arc::new(t3proxy::hub::MemoryTokenStore::default()),
                 t3proxy::runtime::Tuning::default(),
                 false,
@@ -9733,7 +9987,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = t3proxy::Hub::new(
             dir.path().to_path_buf(),
-            Arc::new(t3proxy::hub::Instabox::new(Arc::new(move || {
+            Arc::new(t3proxy::hub::Instabox::of_one(Arc::new(move || {
                 Some(client.clone())
             }))),
             Arc::new(t3proxy::hub::MemoryTokenStore::default()),
@@ -9790,7 +10044,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = t3proxy::Hub::new(
             dir.path().to_path_buf(),
-            Arc::new(t3proxy::hub::Instabox::new(Arc::new(|| None::<Client>))),
+            Arc::new(t3proxy::hub::Instabox::of_one(Arc::new(|| None::<Client>))),
             Arc::new(DeniedTokenStore),
             t3proxy::runtime::Tuning::default(),
             false,
@@ -9904,7 +10158,11 @@ mod tests {
         let (core, opened, _, _server) = t3_switch_core(true, Some(dir.path())).await;
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(core.state().t3_switch.is_some());
+        // The sandbox is deleted elsewhere: the guide is still this account's, to close it.
+        core.update(|i| i.data.machines.retain(|m| m.id != "m1"));
+        assert!(core.has_sandbox("m1"));
         core.close_t3_switch("m1", true).await;
+        assert!(!core.has_sandbox("m1"));
         assert_eq!(core.state().t3_switch, None);
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(proxy_link(&take(&opened)));
@@ -10127,6 +10385,25 @@ mod tests {
     }
 
     // ---- Paradev ----
+
+    /// An account needs the user for what its own screen shows, and for nothing hidden there.
+    #[test]
+    fn a_next_step_hidden_by_the_pick_or_the_workspace_needs_nobody() {
+        let core = core_with(Arc::new(MemoryConnectedStore::default()));
+        core.update(|i| {
+            i.state.signed_in = true;
+            i.state.next_steps.push(paradev_step());
+        });
+        core.set_picked(Some(Ade::Paradev));
+        assert!(core.glance().attention);
+        core.set_picked(Some(Ade::T3));
+        assert!(!core.glance().attention);
+        core.set_picked(Some(Ade::Paradev));
+        // The list of the workspace that shows does not have the sandbox.
+        let m1 = machine("m1", "org-other", "agent-browser", "running", true);
+        core.update(|i| i.data.machines = vec![m1]);
+        assert!(!core.glance().attention);
+    }
 
     /// The next step sandbox `m1` has once the Paradev host setup opened.
     fn paradev_step() -> NextStepView {
@@ -16210,7 +16487,7 @@ mod tests {
         // Other commands and refreshes leave it: the sandbox is still listed.
         o.core.resume("m1").await.unwrap();
         o.core.refresh(true).await;
-        o.core.refresh_ades().await.unwrap();
+        o.core.take_ades(o.core.find_ades().await);
         assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
         // Done on another sandbox or ADE takes nothing.
         o.core.dismiss_next_step("m2", Ade::Orca);
@@ -17880,6 +18157,8 @@ mod tests {
         ssh_config::write_host(home, "m4", "older", &t, None).unwrap();
         let (m2, m4) = (block_of(home, "m2").unwrap(), block_of(home, "m4").unwrap());
         assert_eq!(o.core.sign_out().await, Ok(()));
+        let gone = o.core.take_hosts_left().unwrap();
+        ssh_config::remove_account(home, gone.user.unwrap(), &gone.sandboxes).unwrap();
         let left: Vec<String> = ssh_config::hosts(home)
             .unwrap()
             .into_iter()

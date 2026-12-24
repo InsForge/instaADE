@@ -75,18 +75,27 @@ pub trait TokenStore: Send + Sync {
     fn clear(&self) -> std::result::Result<(), String>;
 }
 
-/// The OS keychain.
-pub struct KeyringStore;
+/// The OS keychain: one entry per instabox account (`accounts::entry_name`).
+pub struct KeyringStore {
+    entry: String,
+}
 
 impl KeyringStore {
-    fn entry() -> std::result::Result<keyring::Entry, String> {
-        keyring::Entry::new(crate::keychain_service(), KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())
+    /// The entry of the instabox account `id` of this computer.
+    pub fn of(id: &str) -> KeyringStore {
+        KeyringStore {
+            entry: crate::accounts::entry_name(KEYCHAIN_ACCOUNT, id),
+        }
+    }
+
+    fn entry(&self) -> std::result::Result<keyring::Entry, String> {
+        keyring::Entry::new(crate::keychain_service(), &self.entry).map_err(|e| e.to_string())
     }
 }
 
 impl TokenStore for KeyringStore {
     fn load(&self) -> std::result::Result<Option<Tokens>, String> {
-        match Self::entry()?.get_password() {
+        match self.entry()?.get_password() {
             Ok(json) => Ok(serde_json::from_str(&json).ok()),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
@@ -95,20 +104,18 @@ impl TokenStore for KeyringStore {
 
     fn save(&self, tokens: &Tokens) -> std::result::Result<(), String> {
         let json = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
-        Self::entry()?
-            .set_password(&json)
-            .map_err(|e| e.to_string())
+        self.entry()?.set_password(&json).map_err(|e| e.to_string())
     }
 
     fn clear(&self) -> std::result::Result<(), String> {
-        match Self::entry()?.delete_credential() {
+        match self.entry()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
     }
 }
 
-/// In-memory store, for tests.
+/// In-memory store: a device sign-in until it becomes an account, and tests.
 #[derive(Default)]
 pub struct MemoryStore(StdMutex<Option<Tokens>>);
 
@@ -256,10 +263,13 @@ pub async fn start(base: &Url, provider: Provider) -> Result<DeviceStart> {
     Ok(post(&http_client(), url, body).await?)
 }
 
-/// Polls until the user approves. The session's tokens are not saved yet: the app saves them
-/// with `Session::save` when the session becomes the account (see `gate`).
+/// Polls until the user approves. The session's tokens are not saved yet, and until
+/// `Session::stored_in` names the account's store nothing of it reaches the keychain: the app
+/// first learns whose it is (`accounts::Accounts::place`), then saves the tokens with
+/// `Session::save` when the session becomes the account (see `gate`).
 pub async fn poll(base: &Url, start: &DeviceStart) -> Result<Session> {
-    poll_with(base, start, Arc::new(KeyringStore), tokio::time::sleep).await
+    let store = Arc::new(MemoryStore::default());
+    poll_with(base, start, store, tokio::time::sleep).await
 }
 
 /// `poll` with an injected store and sleep function. `store` is where the session saves.
@@ -321,10 +331,24 @@ impl Session {
         }
     }
 
-    /// The saved session, or one backed by `INSTABOX_API_KEY`. `None` when signed out.
-    pub fn load(base: &Url) -> Option<Session> {
-        let key = std::env::var("INSTABOX_API_KEY").ok();
-        Self::load_from(base, key, Arc::new(KeyringStore))
+    /// The session saved in `store`, or, with `env_key`, one backed by `INSTABOX_API_KEY`.
+    /// `None` when signed out, an error when the keychain does not say. The key is one
+    /// account's, so only the first account takes it.
+    pub fn load(
+        base: &Url,
+        store: Arc<dyn TokenStore>,
+        env_key: bool,
+    ) -> std::result::Result<Option<Session>, String> {
+        let key = std::env::var("INSTABOX_API_KEY").ok().filter(|_| env_key);
+        Self::read_from(base, key, store)
+    }
+
+    /// This session, saved in `store` from here on. Saves nothing itself.
+    pub fn stored_in(mut self, store: Arc<dyn TokenStore>) -> Session {
+        if let Kind::Tokens(s) = &mut self.kind {
+            s.store = store;
+        }
+        self
     }
 
     pub fn load_from(
@@ -332,18 +356,26 @@ impl Session {
         api_key: Option<String>,
         store: Arc<dyn TokenStore>,
     ) -> Option<Session> {
+        Self::read_from(base, api_key, store).ok().flatten()
+    }
+
+    fn read_from(
+        base: &Url,
+        api_key: Option<String>,
+        store: Arc<dyn TokenStore>,
+    ) -> std::result::Result<Option<Session>, String> {
         if let Some(key) = api_key.filter(|k| !k.is_empty()) {
-            return Some(Session {
+            return Ok(Some(Session {
                 kind: Kind::ApiKey(key),
-            });
+            }));
         }
-        let tokens = store.load().ok().flatten()?;
-        Some(Session::from_tokens(
-            base.clone(),
-            http_client(),
-            store,
-            tokens,
-        ))
+        let tokens = store.load()?;
+        Ok(tokens.map(|t| Session::from_tokens(base.clone(), http_client(), store, t)))
+    }
+
+    /// Whether `INSTABOX_API_KEY` is the sign-in.
+    pub fn is_api_key(&self) -> bool {
+        matches!(self.kind, Kind::ApiKey(_))
     }
 
     /// True once the server ended the session. Every call then fails with

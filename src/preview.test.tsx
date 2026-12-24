@@ -15,6 +15,8 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import App from "./App";
 import {
+  addAccount,
+  cancelAddAccount,
   connectSandbox,
   createSandbox,
   deleteSandbox,
@@ -28,8 +30,10 @@ import {
   openInAde,
   openSession,
   pause,
+  setStartAtLogin,
   signIn,
   signOut,
+  switchAccount,
 } from "./api";
 
 // Each test starts from the preview's own sample data: the next import of the preview module
@@ -172,7 +176,7 @@ test("preview: ?sandboxes= fills the list, and a fake create lists the new sandb
   vi.useFakeTimers();
   try {
     expect((await getState()).sandboxes).toHaveLength(12);
-    const made = createSandbox({ name: "dev-1", vcpus: 4, memMiB: 8192, ade: "orca" });
+    const made = createSandbox("main", { name: "dev-1", vcpus: 4, memMiB: 8192, ade: "orca" });
     expect((await getState()).progress).toEqual({ kind: "create", step: "creating", machineId: null, ade: "orca", error: null });
     await vi.advanceTimersByTimeAsync(1500);
     let state = await getState();
@@ -200,9 +204,13 @@ test("preview: signing out drops the next steps, as the app does", async () => {
   expect((await getState()).sandboxes.some((s) => s.name === "api-server")).toBe(true);
   await connectSandbox(sandbox.id, "orca");
   expect((await getState()).nextSteps).toHaveLength(1);
-  await signOut();
-  await signIn("github");
-  expect((await getState()).nextSteps).toEqual([]);
+  await signOut("main");
+  await signIn("main", "github");
+  const state = await getState();
+  expect(state.nextSteps).toEqual([]);
+  // The account is back with its sandboxes.
+  expect(state.accounts.map((x) => x.login)).toEqual([state.login]);
+  expect(state.sandboxes.some((s) => s.id === sandbox.id)).toBe(true);
 });
 
 test("preview: ?step=paradev-repo shows Paradev's one block on a new sandbox, whose session waits for the GitHub sign-in", async () => {
@@ -267,6 +275,87 @@ test("preview: ?firstRun= shows each first-run screen, again at each load", asyn
     await screen.findByText("dev-workspace");
     expect(tip()).toBeTruthy();
   } finally {
+    window.history.replaceState(null, "", "/");
+  }
+});
+
+test("preview: ?accounts=2 switches between sample accounts", async () => {
+  window.history.replaceState(null, "", "/?accounts=2");
+  try {
+    render(<App />);
+    await screen.findByText("dev-workspace");
+    const pick = async (name: string) => {
+      await userEvent.click(screen.getByRole("combobox", { name: /^Account/ }));
+      await userEvent.click(screen.getByRole("option", { name }));
+    };
+    await pick("acme-work, needs you");
+    // A new user of this computer is asked once where they code.
+    await userEvent.click((await screen.findAllByRole("radio")).find((r) => r.dataset.mode === "orca")!);
+    await userEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+    expect(await screen.findByText("billing-service")).toBeTruthy();
+    expect(screen.queryByText("dev-workspace")).toBeNull();
+    await pick("preview");
+    expect(await screen.findByText("dev-workspace")).toBeTruthy();
+    // Its next step still waits there.
+    await userEvent.click(screen.getByRole("combobox", { name: /^Account/ }));
+    expect(screen.getByRole("option", { name: "acme-work, needs you" })).toBeTruthy();
+    await userEvent.keyboard("{Escape}");
+    await pick("Add account");
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText("dev-workspace")).toBeTruthy();
+  } finally {
+    window.history.replaceState(null, "", "/");
+  }
+});
+
+test("preview: a new sample account shows a code and a link, and Cancel goes back to the one before", async () => {
+  window.history.replaceState(null, "", "/?accounts=2");
+  vi.useFakeTimers();
+  try {
+    await getState();
+    await switchAccount("acme-work");
+    await addAccount();
+    let signing = signIn((await getState()).accountId, "github");
+    expect(await getState()).toMatchObject({ signedIn: false, signInCode: "4F2A-91BC", signInUrl: "https://example.invalid/device" });
+    await cancelAddAccount();
+    expect((await getState()).accountId).toBe("acme-work");
+    await vi.advanceTimersByTimeAsync(8000);
+    await signing;
+    expect((await getState()).accounts).toHaveLength(2);
+    await addAccount();
+    signing = signIn((await getState()).accountId, "github");
+    await vi.advanceTimersByTimeAsync(8000);
+    await signing;
+    const { accounts, login, signInCode } = await getState();
+    expect([accounts.length, login, signInCode]).toEqual([3, "preview-3", null]);
+    await signOut(accounts[2].id);
+    expect((await getState()).login).toBe("preview");
+  } finally {
+    vi.useRealTimers();
+    window.history.replaceState(null, "", "/");
+  }
+});
+
+test("preview: what takes a while goes on once its account shows again, and what is of the computer is in both", async () => {
+  window.history.replaceState(null, "", "/?accounts=2");
+  vi.useFakeTimers();
+  try {
+    const { id } = (await getState()).sandboxes[0];
+    const running = [createSandbox("main", { name: "dev-1", vcpus: 4, memMiB: 8192, ade: "orca" }), githubSignIn(id), setStartAtLogin(true)];
+    await switchAccount("acme-work");
+    await vi.advanceTimersByTimeAsync(9000);
+    const work = await getState();
+    expect(work.sandboxes.map((s) => s.name)).toEqual(["billing-service", "data-pipeline"]);
+    expect([work.progress, work.github, work.startAtLogin]).toEqual([null, [], true]);
+    await switchAccount("main");
+    await vi.advanceTimersByTimeAsync(20_000);
+    await Promise.all(running);
+    const main = await getState();
+    expect(main.progress).toBeNull();
+    expect(main.sandboxes.at(-1)).toMatchObject({ name: "dev-1", state: "running", ades: ["orca"] });
+    expect(main.github.find((g) => g.sandboxId === id)?.status).toBe("signedIn");
+  } finally {
+    vi.useRealTimers();
     window.history.replaceState(null, "", "/");
   }
 });
