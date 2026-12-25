@@ -364,15 +364,16 @@ test("preview: what takes a while ends when its account signs out", async () => 
     const again = await getState();
     expect([again.login, again.progress]).toEqual(["preview", null]);
     expect(again.sandboxes).toEqual(shown.sandboxes);
-    // The first account comes back, whichever one was the last.
+    // The sample data comes back in the last account, whichever one that was: its id stays.
     await addAccount();
-    const added = signIn((await getState()).accountId, "github");
+    const { accountId } = await getState();
+    const added = signIn(accountId, "github");
     await vi.advanceTimersByTimeAsync(8000);
     await added;
     await signOut("main");
-    await signOut((await getState()).accountId);
-    await signIn((await getState()).accountId, "github");
-    expect((await getState()).sandboxes).toEqual(shown.sandboxes);
+    await signOut(accountId);
+    await signIn(accountId, "github");
+    expect(await getState()).toMatchObject({ accountId, accounts: [{ id: accountId }], sandboxes: shown.sandboxes });
   } finally {
     vi.useRealTimers();
     window.history.replaceState(null, "", "/");
