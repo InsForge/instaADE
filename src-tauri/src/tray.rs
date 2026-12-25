@@ -98,9 +98,9 @@ pub struct AccountRow {
     pub shown: bool,
 }
 
-/// The accounts to switch between: none with one account, whose menu stays as it is.
+/// The accounts to switch between: none without another one than the one that shows.
 pub fn account_rows(state: &AppState) -> Vec<AccountRow> {
-    if state.accounts.len() < 2 {
+    if state.accounts.iter().all(|a| a.id == state.account_id) {
         return Vec::new();
     }
     state
@@ -127,6 +127,15 @@ pub fn account_rows(state: &AppState) -> Vec<AccountRow> {
 struct TrayMenu {
     rows: Vec<TrayRow>,
     accounts: Vec<AccountRow>,
+}
+
+impl TrayMenu {
+    fn of(state: &AppState) -> Self {
+        TrayMenu {
+            rows: tray_rows(state),
+            accounts: account_rows(state),
+        }
+    }
 }
 
 /// What the menu shows now, so an unchanged menu is not rebuilt on every refresh, and the
@@ -487,7 +496,7 @@ async fn pick_account(app: &AppHandle, accounts: &Accounts, id: &str) {
 }
 
 pub fn build(app: &AppHandle, accounts: Arc<Accounts>) -> tauri::Result<()> {
-    let menu = build_menu(app, &TrayMenu::default())?;
+    let menu = build_menu(app, &TrayMenu::of(&accounts.state()))?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -555,10 +564,11 @@ pub fn build(app: &AppHandle, accounts: Arc<Accounts>) -> tauri::Result<()> {
 
 /// Rebuilds the menu when the sandbox rows or the accounts changed.
 pub fn update(app: &AppHandle, state: &AppState) {
-    let mut shows = TrayMenu {
-        rows: tray_rows(state),
-        accounts: account_rows(state),
+    // Before the memo: what no menu shows yet must not count as shown.
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
     };
+    let mut shows = TrayMenu::of(state);
     {
         let memo = app.state::<TrayMemo>();
         let mut last = memo.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -571,9 +581,6 @@ pub fn update(app: &AppHandle, state: &AppState) {
         }
         last.1 = Some(shows.clone());
     }
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        return;
-    };
     // Another thread may take a newer menu and set it before this one. So this one looks again
     // after it, and the newest menu is always the last one set.
     while let Ok(menu) = build_menu(app, &shows) {
@@ -673,6 +680,33 @@ mod tests {
         };
         let ids: Vec<String> = tray_rows(&state).into_iter().map(|r| r.id).collect();
         assert_eq!(ids, ["a"]);
+    }
+
+    #[test]
+    fn the_account_menu_shows_while_there_is_another_account_to_show() {
+        let view = |id: &str| crate::accounts::AccountView {
+            id: id.into(),
+            login: Some(id.into()),
+            status: AccountStatus::SignedIn,
+            attention: false,
+        };
+        let rows = |accounts: &[&str], shown: &str| -> Vec<(String, bool)> {
+            let state = AppState {
+                account_id: shown.into(),
+                accounts: accounts.iter().map(|id| view(id)).collect(),
+                ..AppState::default()
+            };
+            let rows = account_rows(&state).into_iter();
+            rows.map(|r| (r.label, r.shown)).collect()
+        };
+        assert_eq!(rows(&["alex"], "alex"), []);
+        assert_eq!(
+            rows(&["alex", "bo"], "bo"),
+            [("alex".into(), false), ("bo".into(), true)]
+        );
+        // The sign-in of a new account shows, which is not in the list yet.
+        assert_eq!(rows(&["alex"], "new"), [("alex".into(), false)]);
+        assert_eq!(rows(&[], "new"), []);
     }
 
     #[test]

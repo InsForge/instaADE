@@ -167,8 +167,8 @@ impl Instabox {
     /// The owner reads it first, and its failure is final. When the owner is signed out, or out
     /// of the workspace the sandbox is in (404), another account that can read it takes it over:
     /// two accounts of one team both reach the team's sandboxes. A 404 means "not yours" as much
-    /// as "deleted", so the sandbox is gone only when the owner itself was told so, or, while no
-    /// owner is known, every account of this computer.
+    /// as "deleted", so the sandbox is gone only when every account of this computer was told so,
+    /// the owner too: the pairing goes then, and one that is signed out may still reach it.
     async fn read(&self, id: &str) -> Result<(Client, Machine), ControlError> {
         let owner = self.owner(id);
         let mut accounts = (self.accounts)();
@@ -178,18 +178,22 @@ impl Instabox {
             .filter(|a| a.client.is_some())
             .map(|a| a.user)
             .collect();
-        let owner_login = accounts
-            .iter()
-            .find(|a| owner.is_some() && a.user == owner)
-            .and_then(|a| a.login.clone());
         let owner_out = owner.is_some() && !signed_in.contains(&owner);
+        // Whose sign-in may help: the owner's, else that of the first who is signed out.
+        let away = accounts
+            .iter()
+            .find(|a| {
+                if owner_out {
+                    a.user == owner
+                } else {
+                    a.client.is_none()
+                }
+            })
+            .and_then(|a| a.login.clone());
         if owner_out && self.nobody_reaches(id, &signed_in) {
-            return Err(ControlError::Other(owner_signed_out(
-                owner_login.as_deref(),
-            )));
+            return Err(ControlError::Other(owner_signed_out(away.as_deref())));
         }
         let mut all_answered = !accounts.is_empty();
-        let mut owner_answered = false;
         let mut failure = None;
         for a in accounts {
             let Some(client) = a.client else {
@@ -204,7 +208,7 @@ impl Instabox {
                     }
                     return Ok((client, m));
                 }
-                Err(ControlError::Gone) => owner_answered |= owns,
+                Err(ControlError::Gone) => {}
                 Err(e) if owns => return Err(e),
                 Err(e) => {
                     all_answered = false;
@@ -220,25 +224,12 @@ impl Instabox {
             self.unreached().insert(id.to_string(), asked);
         }
         Err(failure.unwrap_or_else(|| {
-            if owner_answered || (all_answered && owner.is_none()) {
+            if all_answered && !owner_out {
                 ControlError::Gone
             } else {
-                ControlError::Other(owner_signed_out(owner_login.as_deref()))
+                ControlError::Other(owner_signed_out(away.as_deref()))
             }
         }))
-    }
-
-    /// The client of the account that reaches sandbox `id`.
-    async fn client(&self, id: &str) -> Result<Client, ControlError> {
-        let owner = self.owner(id);
-        let owned = (self.accounts)()
-            .into_iter()
-            .find(|a| owner.is_some() && a.user == owner)
-            .and_then(|a| a.client);
-        match owned {
-            Some(c) => Ok(c),
-            None => self.read(id).await.map(|(c, _)| c),
-        }
     }
 }
 
@@ -257,7 +248,7 @@ impl Control for Instabox {
     }
 
     async fn wake(&self, id: &str) -> Result<(), String> {
-        let client = self.client(id).await.map_err(|e| e.text())?;
+        let (client, _) = self.read(id).await.map_err(|e| e.text())?;
         crate::sandbox::ensure_running(&client, id)
             .await
             .map(|_| ())
@@ -265,7 +256,7 @@ impl Control for Instabox {
     }
 
     async fn pairing_credential(&self, id: &str) -> Result<String> {
-        let client = self.client(id).await.map_err(|e| match e {
+        let (client, _) = self.read(id).await.map_err(|e| match e {
             ControlError::NoAnswer(e) => api_failure(e),
             e => anyhow!(e.text()),
         })?;
@@ -1156,7 +1147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sandbox_is_gone_only_when_its_own_account_says_so() {
+    async fn a_sandbox_is_gone_only_when_every_account_says_so() {
         let (_server, people, control, out) = two_people().await;
         control.set_owner("m_alex", ALEX);
         // Alex is signed out, and bo's 404 says only that it is not bo's.
@@ -1171,10 +1162,17 @@ mod tests {
         // With no owner known, while somebody is signed out nobody can tell.
         let e = control.machine("m_old").await.unwrap_err();
         assert!(matches!(e, ControlError::Other(_)), "{e:?}");
-        // Alex is back and the sandbox is deleted.
-        out.lock().unwrap().clear();
+        // Alex is back and does not have it any more, but bo, who may, is signed out.
+        *out.lock().unwrap() = vec!["bo"];
         assert!(control.machine("m_alex").await.is_ok());
         people.machines.lock().unwrap().remove("alex");
+        let e = control.machine("m_alex").await.unwrap_err();
+        assert!(
+            matches!(&e, ControlError::Other(m) if m.contains("signed in as bo")),
+            "{e:?}"
+        );
+        // Bo is back and does not have it either.
+        out.lock().unwrap().clear();
         let e = control.machine("m_alex").await.unwrap_err();
         assert!(matches!(e, ControlError::Gone), "{e:?}");
         let e = control.machine("m_old").await.unwrap_err();
@@ -1204,6 +1202,13 @@ mod tests {
         control.wake("m_team").await.unwrap();
         assert_eq!(control.owner("m_team"), Some(BO));
         assert!(people.starts.lock().unwrap()[0].starts_with("bo "));
+        // Bo leaves the team, so the next wake is alex's again.
+        out.lock().unwrap().clear();
+        *people.broken.lock().unwrap() = None;
+        people.machines.lock().unwrap().remove("bo");
+        control.wake("m_team").await.unwrap();
+        assert_eq!(control.owner("m_team"), Some(ALEX));
+        assert!(people.starts.lock().unwrap()[1].starts_with("alex "));
     }
 
     /// The proxy of a sandbox reads it every 30 seconds, also while its account is signed out.

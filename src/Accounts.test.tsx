@@ -49,6 +49,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   invoke.mockReset();
   localStorage.clear();
 });
@@ -263,7 +264,6 @@ test("the keyboard goes on from the account button after a switch", async () => 
   expect(calls("switch_account")).toEqual([{ account: BO.id }]);
   emit(bo);
   expect(document.activeElement).toBe(switcher());
-  vi.restoreAllMocks();
 });
 
 test("an account that needs the user is marked in the footer", async () => {

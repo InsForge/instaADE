@@ -336,6 +336,27 @@ test("preview: a new sample account shows a code and a link, and Cancel goes bac
   }
 });
 
+test("preview: what takes a while ends when its account signs out", async () => {
+  window.history.replaceState(null, "", "/?accounts=2");
+  vi.useFakeTimers();
+  try {
+    await getState();
+    await switchAccount("acme-work");
+    const { id } = (await getState()).sandboxes[0];
+    const running = Promise.allSettled([createSandbox("acme-work", { name: "dev-1", vcpus: 4, memMiB: 8192 }), githubSignIn(id)]);
+    await vi.advanceTimersByTimeAsync(1000);
+    await signOut("acme-work");
+    const shown = await getState();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect((await running).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(await getState()).toEqual(shown);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    window.history.replaceState(null, "", "/");
+  }
+});
+
 test("preview: what takes a while goes on once its account shows again, and what is of the computer is in both", async () => {
   window.history.replaceState(null, "", "/?accounts=2");
   vi.useFakeTimers();
