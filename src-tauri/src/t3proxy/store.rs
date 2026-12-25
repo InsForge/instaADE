@@ -33,6 +33,12 @@ fn write(path: &Path, bytes: &[u8], synced: bool) -> Result<()> {
     }
     drop(file);
     std::fs::rename(&tmp, path)?;
+    // The new name is on the disk once its folder is. Not every file system can do that, and the
+    // file is in its place either way. Windows has no such call.
+    #[cfg(unix)]
+    if synced && let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
     Ok(())
 }
 

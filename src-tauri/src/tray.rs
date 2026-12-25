@@ -537,13 +537,15 @@ pub fn build(app: &AppHandle, accounts: Arc<Accounts>) -> tauri::Result<()> {
                             return;
                         };
                         run_action(&core, &verb, &sandbox, || {
-                            // The step waits on its sandbox when another account shows by now.
-                            if !Arc::ptr_eq(&accounts.shown(), &core) {
-                                return;
-                            }
-                            let shown = app.clone();
-                            // Without the focus: the ADE that just opened keeps it.
-                            let _ = app.run_on_main_thread(move || reveal_popover(&shown));
+                            let (to, accounts, core) =
+                                (app.clone(), accounts.clone(), core.clone());
+                            let _ = app.run_on_main_thread(move || {
+                                // The step waits on its sandbox when another account shows by now.
+                                if Arc::ptr_eq(&accounts.shown(), &core) {
+                                    // Without the focus: the ADE that just opened keeps it.
+                                    reveal_popover(&to);
+                                }
+                            });
                         })
                         .await;
                     });

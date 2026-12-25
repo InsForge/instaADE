@@ -74,7 +74,7 @@ You need macOS, Windows (x64), or Linux (x64 or arm64), an [instabox](https://in
 2. Sign in. Your browser may still be signed in as the first account: then click **Copy sign-in link** while the sign-in waits, and open the link in a private window.
 3. Click your account again to switch. With two accounts or more, the tray menu also has **Account**.
 
-All accounts stay signed in and keep running, whichever one shows. A switch changes only what the popover and the tray menu show. Installs go on, SSH hosts and `ssh` logins keep working, and your ADEs stay connected to the sandboxes of every account, with no new setup. **Needs you** on an account means that an error or a next step waits there.
+All accounts stay signed in and keep running, whichever one shows. A switch changes only what the popover and the tray menu show, and cancels an **Add account** that is not finished. Installs go on, SSH hosts and `ssh` logins keep working, and your ADEs stay connected to the sandboxes of every account, with no new setup. **Needs you** on an account means that an error or a next step waits there.
 
 Several accounts are for work that must stay separate, such as a personal and a company account. Each keeps its own plan and limits. The [instabox terms](https://instabox.sh/terms) (section 2b) do not allow more accounts to get more out of the free plan.
 

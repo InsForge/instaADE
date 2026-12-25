@@ -381,19 +381,17 @@ impl TokenStore for KeyringTokenStore {
     }
 }
 
-/// Test only: a free port that no listener on port 0 gets, for a record whose proxy starts later.
-/// The systems give those from 32768 up.
+/// Test only: a free port for a record whose proxy binds it later. No listener on port 0 gets it:
+/// the systems give those from 32768 up. Test runs at the same time look in different places.
 #[cfg(test)]
 pub fn quiet_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let from = 20_000 + (std::process::id() % 100) as u16 * 100;
-    loop {
-        let port = from + NEXT.fetch_add(1, Relaxed) % 2000;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    (0..100)
+        .map(|_| from + NEXT.fetch_add(1, Relaxed) % 100)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .unwrap_or_else(|| panic!("no free port in the 100 from {from}"))
 }
 
 /// In-memory store, for tests.
