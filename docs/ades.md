@@ -31,6 +31,8 @@ Several instabox accounts can be signed in at the same time, and all of them wor
 - When instabox ends an account's session, its SSH hosts go as after a sign-out, and the account stays in the list as **Signed out**. **Sign in** there brings it back. Another user who signs in there is added as a new account, and the signed-out one stays. **Remove** takes it off the list.
 - With two accounts or more, **Sign out** and **Remove** in Settings ask once more, in the same button. While the keychain is locked, InstaADE says so and the account stays in the list. **Remove** works again once it is unlocked.
 - InstaADE keeps the list in `accounts.json` in its config folder. When InstaADE cannot read it, it says so and shows the first account alone. It leaves the file as it is and takes no new account, until you quit, and repair or delete the file.
+- When the keychain does not give the sign-ins at launch, for example because it is locked or you closed its dialog, InstaADE removes nothing. An account that needs the keychain says so on its screen, and in the list as **Needs the keychain**. Unlock the keychain, show one of these accounts and click **Try again**. That reads all of them.
+- An InstaADE from before several accounts shows the first account alone. The others are back after the update. It may drop the [T3 proxy](#local-proxy) of their sandboxes: then click **Open in T3 Code** there once more.
 - **Add account** shows the sign-in, which goes on in your browser. A browser that is still signed in to instabox signs in as that user, and InstaADE then says that the account is here already. While the sign-in waits, **Copy sign-in link** gives you the link for a private window or another browser.
 
 ## Next steps

@@ -545,6 +545,10 @@ pub struct AppState {
     /// From launch until the app has read the saved sign-in: `signed_in` is not known yet, so
     /// the UI shows neither the sign-in nor the list. Any account change ends it too.
     pub starting: bool,
+    /// The keychain did not give the saved sign-in: it is locked, its dialog was closed, or none
+    /// runs. The sign-in is still saved, so the UI says so and offers to read it again
+    /// (`accounts::Accounts::read_again`), and nobody signs in again for nothing.
+    pub keychain_refused: bool,
     pub login: Option<String>,
     /// The code to match on the sign-in page, while a sign-in waits.
     pub sign_in_code: Option<String>,
@@ -1097,10 +1101,11 @@ struct Inner {
     /// clears `state.error` while it still holds exactly this. A user action's result (`settle`)
     /// takes the error line over and forgets it.
     refresh_error: Option<ErrorView>,
-    /// The keychain did not give the saved sign-in, so nobody knows whose it is.
-    refused: bool,
     /// Set when the account ends, until `Core::take_hosts_left`.
     hosts_left: Option<HostsLeft>,
+    /// The keychain still has the sign-in of the account that ended, or that a new one could not
+    /// replace.
+    kept: bool,
     /// Which next steps the popover's screen shows (`Core::set_screen`). Only those hold it.
     steps_shown: StepsShown,
     /// The ADE the popover's switcher picks (`Core::set_picked`). None: No ADE. Of the steps
@@ -1346,8 +1351,10 @@ pub struct Glance {
     pub signed_in: bool,
     /// The saved sign-in is not read yet.
     pub starting: bool,
-    /// The same, or the keychain refused it.
+    /// The same, or the keychain did not give it (`AppState::keychain_refused`).
     pub unread: bool,
+    /// The keychain has a sign-in of this account, or may have one.
+    pub saved: bool,
     /// Something waits for the user there: an error, or a next step its screen shows.
     pub attention: bool,
 }
@@ -1802,8 +1809,8 @@ impl Core {
                 client: None,
                 account: 0,
                 refresh_error: None,
-                refused: false,
                 hosts_left: None,
+                kept: false,
                 steps_shown: StepsShown::default(),
                 picked: None,
             }),
@@ -1999,8 +2006,10 @@ impl Core {
             user: i.data.me.as_ref().map(|m| (m.user_id, m.login.clone())),
             signed_in: s.signed_in,
             starting: s.starting,
-            unread: s.starting || i.refused,
+            unread: s.starting || s.keychain_refused,
+            saved: s.signed_in || s.starting || s.keychain_refused || i.kept,
             attention: s.error.is_some()
+                || s.keychain_refused
                 || step
                 || s.progress.as_ref().is_some_and(|p| p.error.is_some()),
         }
@@ -2041,9 +2050,20 @@ impl Core {
         self.update(|i| i.state.starting = false);
     }
 
-    /// The keychain did not give the saved sign-in at launch.
-    pub fn keychain_refused(&self) {
-        self.lock().refused = true;
+    /// The keychain did not give the sign-in saved for the account of `since`.
+    pub fn keychain_refused(&self, since: u64) {
+        self.update_in(since, |i| i.state.keychain_refused = i.session.is_none());
+    }
+
+    /// Whether `start` has a sign-in to ask the keychain for again. It is `starting` from here,
+    /// so a second click asks nothing.
+    pub fn read_again(&self) -> bool {
+        self.update(|i| {
+            let again = std::mem::take(&mut i.state.keychain_refused);
+            i.state.starting |= again;
+            i.kept &= !again;
+            again
+        })
     }
 
     /// The ADE the popover's switcher picks (`set_picked`).
@@ -2063,7 +2083,10 @@ impl Core {
             if i.session.is_some() {
                 return;
             }
-            i.account += 1;
+            // The read of the saved sign-in is still of this account.
+            if !i.state.starting {
+                i.account += 1;
+            }
             i.state.sign_in_code = None;
             i.state.sign_in_url = None;
         }
@@ -2113,6 +2136,13 @@ impl Core {
     /// again and Install pair T3 Code with it from here on.
     pub fn set_t3_proxy(&self, hub: Arc<t3proxy::Hub>, gate: t3proxy::Gate) {
         let _ = self.t3_proxy.set((hub, gate));
+    }
+
+    /// Starts the T3 proxies whose tokens the keychain did not give at launch.
+    pub async fn start_t3_proxies(&self) {
+        if let Some((hub, _)) = self.t3_proxy.get() {
+            hub.start_saved().await;
+        }
     }
 
     /// The T3 proxy when it pairs `ade` on sandbox `id` with T3 Code at `desktop`: only T3, only
@@ -2291,6 +2321,7 @@ impl Core {
                 _ => s.retire(),
             }
         }
+        let mut kept = !errors.is_empty();
         let session = match next {
             Next::Nobody | Next::Merged => None,
             Next::Saved(s) => Some(s),
@@ -2303,6 +2334,7 @@ impl Core {
                 }
                 Err(e) => {
                     errors.push(e.to_string());
+                    kept = self.glance().saved;
                     // The ended session's tokens must not stay behind either.
                     if let Some(o) = &old {
                         errors.extend(o.sign_out().err().map(|e| e.to_string()));
@@ -2320,7 +2352,11 @@ impl Core {
         let (account, state) = {
             let mut i = self.lock();
             i.account += 1;
+            // The saved sign-in, which was not read, is still where it is.
+            let refused = kept && (i.state.starting || i.state.keychain_refused);
             i.state = i.state.signed_out();
+            i.state.keychain_refused = refused;
+            i.kept = kept;
             i.data = Data::default();
             i.session = session.map(Arc::new);
             i.client = i.session.clone().map(|s| {
@@ -2330,8 +2366,6 @@ impl Core {
             i.state.signed_in = signed_in;
             i.state.error = error.clone().map(ErrorView::other);
             i.refresh_error = None;
-            // A change that failed may have left the saved sign-in where it is.
-            i.refused &= error.is_some();
             i.hosts_left = hosts_left;
             (i.account, i.state.clone())
         };
@@ -2461,11 +2495,12 @@ impl Core {
     pub async fn start(self: &Arc<Self>) {
         let base = self.base.clone();
         let tokens = self.tokens.get().cloned();
-        let me = self.clone();
+        let (me, since) = (self.clone(), self.account());
         let load = move || {
             let (store, env_key) = tokens?;
-            Session::load(&base, store, env_key).unwrap_or_else(|_| {
-                me.keychain_refused();
+            Session::load(&base, store, env_key).unwrap_or_else(|e| {
+                me.log(format!("the saved sign-in: could not read it: {e:#}"));
+                me.keychain_refused(since);
                 None
             })
         };
@@ -2500,8 +2535,9 @@ impl Core {
                 // change that came first.
                 Some(s) => self.install_session(s, since),
                 None => {
-                    // Nothing saved, or the keychain did not read: the sign-in shows now.
-                    self.update(|i| i.state.starting = false);
+                    // Nothing saved, or the keychain did not read: the sign-in shows now, unless
+                    // the account changed meanwhile and is read again.
+                    self.update_in(since, |i| i.state.starting = false);
                     false
                 }
             }
@@ -3024,6 +3060,7 @@ impl Core {
             Ok(core) => {
                 core.refresh_and_sync(true).await;
                 core.refresh_mcp().await;
+                core.start_t3_proxies().await;
                 Ok(())
             }
             // The user cancelled it, or signed in with a later one: nobody waits for an answer.
@@ -6817,6 +6854,7 @@ mod tests {
             "accounts",
             "signedIn",
             "starting",
+            "keychainRefused",
             "login",
             "signInCode",
             "signInUrl",
@@ -7354,6 +7392,22 @@ mod tests {
                 "the apps were still found"
             );
         }
+    }
+
+    /// **Remove** failed while the keychain asked, and **Try again** reads the sign-in anew.
+    #[tokio::test]
+    async fn a_read_that_ends_late_does_not_end_the_next_one() {
+        let (_server, base) = listing_server().await;
+        let core = launching_core(&base, &Arc::default());
+        let c = core.clone();
+        let load = move || {
+            c.merge_away().unwrap();
+            c.keychain_refused(c.account());
+            assert!(c.read_again());
+            None
+        };
+        core.start_with(load, |_| None).await;
+        assert!(core.state().starting);
     }
 
     #[tokio::test]

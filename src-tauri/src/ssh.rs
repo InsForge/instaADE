@@ -114,27 +114,33 @@ impl KeyringSshStore {
 
 impl SshTokenStore for KeyringSshStore {
     fn load(&self, id: &str, kind: Kind) -> std::result::Result<Option<SshToken>, String> {
-        let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(self.read(kind)?.remove(id))
+        crate::in_keychain(|| {
+            let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(self.read(kind)?.remove(id))
+        })
     }
 
     fn save(&self, id: &str, kind: Kind, token: &SshToken) -> std::result::Result<(), String> {
-        let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = self.read(kind)?;
-        all.insert(id.to_string(), token.clone());
-        let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
-        self.entry(kind)?
-            .set_password(&json)
-            .map_err(|e| e.to_string())
+        crate::in_keychain(|| {
+            let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = self.read(kind)?;
+            all.insert(id.to_string(), token.clone());
+            let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+            self.entry(kind)?
+                .set_password(&json)
+                .map_err(|e| e.to_string())
+        })
     }
 
     /// Removes both entries, the second also when the first fails, and answers the first
     /// failure.
     fn clear_all(&self) -> std::result::Result<(), String> {
-        let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let ordinary = self.delete(Kind::Ordinary);
-        let background = self.delete(Kind::Background);
-        ordinary.and(background)
+        crate::in_keychain(|| {
+            let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let ordinary = self.delete(Kind::Ordinary);
+            let background = self.delete(Kind::Background);
+            ordinary.and(background)
+        })
     }
 }
 

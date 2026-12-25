@@ -294,6 +294,7 @@ pub fn run() {
             commands::switch_account,
             commands::add_account,
             commands::cancel_add_account,
+            commands::read_sign_ins,
             commands::switch_org,
             commands::create_sandbox,
             commands::connect_sandbox,
@@ -374,9 +375,68 @@ fn autostart<R: tauri::Runtime>(identifier: &str) -> tauri::plugin::TauriPlugin<
     builder.build()
 }
 
+/// Runs `f`, a call to the OS keychain. On Linux the keyring may ask for its password first, and
+/// the call lasts until the user answers. Each account of this computer can wait there at the
+/// same time, and they could be as many as the threads of the async runtime: this gives it
+/// another thread meanwhile, so the rest of the app goes on.
+///
+/// There, one call at a time: GNOME's keyring asks once, and when the user cancels that, a call
+/// that waited behind it never ends. On macOS each entry has a question of its own, and an
+/// account does not wait for the one of another.
+pub(crate) fn in_keychain<R>(f: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    let f = || {
+        #[cfg(target_os = "linux")]
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        #[cfg(target_os = "linux")]
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    };
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_KEYCHAIN_SERVICE, service_or_default};
+    use super::{DEFAULT_KEYCHAIN_SERVICE, in_keychain, service_or_default};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn the_app_goes_on_while_every_account_waits_for_the_keychain() {
+        const SOON: Duration = Duration::from_secs(10);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        // As many accounts as threads, and nobody types the password.
+        let (asks, asked) = channel();
+        let answers: Vec<_> = (0..2)
+            .map(|_| {
+                let (answer, answered) = channel::<()>();
+                let asks = asks.clone();
+                rt.spawn(async move {
+                    asks.send(()).unwrap();
+                    in_keychain(|| {
+                        let _ = answered.recv();
+                    });
+                });
+                answer
+            })
+            .collect();
+        for _ in 0..2 {
+            asked.recv_timeout(SOON).unwrap();
+        }
+        let (done, goes_on) = channel();
+        rt.spawn(async move { done.send(()).unwrap() });
+        let goes_on = goes_on.recv_timeout(SOON);
+        drop(answers);
+        assert_eq!(goes_on, Ok(()));
+        // Outside the runtime it is a plain call.
+        assert_eq!(in_keychain(|| 7), 7);
+    }
 
     fn identifier(conf: &str) -> String {
         let v: serde_json::Value = serde_json::from_str(conf).unwrap();

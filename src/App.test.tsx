@@ -26,6 +26,7 @@ const sample: AppState = {
   accounts: [{ id: "main", login: "alex", status: "signedIn", attention: false }],
   signedIn: true,
   starting: false,
+  keychainRefused: false,
   login: "alex",
   signInCode: null,
   signInUrl: null,

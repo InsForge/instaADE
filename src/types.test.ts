@@ -13,6 +13,7 @@ describe("AppState fixture", () => {
         "accounts",
         "signedIn",
         "starting",
+        "keychainRefused",
         "login",
         "signInCode",
         "signInUrl",

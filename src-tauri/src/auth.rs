@@ -95,7 +95,8 @@ impl KeyringStore {
 
 impl TokenStore for KeyringStore {
     fn load(&self) -> std::result::Result<Option<Tokens>, String> {
-        match self.entry()?.get_password() {
+        let entry = self.entry()?;
+        match crate::in_keychain(|| entry.get_password()) {
             Ok(json) => Ok(serde_json::from_str(&json).ok()),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
@@ -104,11 +105,13 @@ impl TokenStore for KeyringStore {
 
     fn save(&self, tokens: &Tokens) -> std::result::Result<(), String> {
         let json = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
-        self.entry()?.set_password(&json).map_err(|e| e.to_string())
+        let entry = self.entry()?;
+        crate::in_keychain(|| entry.set_password(&json)).map_err(|e| e.to_string())
     }
 
     fn clear(&self) -> std::result::Result<(), String> {
-        match self.entry()?.delete_credential() {
+        let entry = self.entry()?;
+        match crate::in_keychain(|| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }

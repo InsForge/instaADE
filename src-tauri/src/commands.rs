@@ -63,6 +63,13 @@ pub async fn cancel_add_account(accounts: Shared<'_>) -> Res<()> {
     accounts.cancel_add().await
 }
 
+/// Try again on the sign-in, after the keychain did not give the saved one.
+#[tauri::command]
+pub async fn read_sign_ins(accounts: Shared<'_>) -> Res<()> {
+    accounts.read_again().await;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn switch_org(accounts: Shared<'_>, account: String, org_id: String) -> Res<()> {
     accounts.named(&account)?.switch_org(&org_id)

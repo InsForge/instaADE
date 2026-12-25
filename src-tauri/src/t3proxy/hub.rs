@@ -338,29 +338,35 @@ impl KeyringTokenStore {
 
 impl TokenStore for KeyringTokenStore {
     fn load(&self, id: &str) -> Result<Option<String>, String> {
-        let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match Self::entry(&token_account(id))?.get_password() {
-            Ok(t) => Ok(Some(t)),
-            Err(keyring::Error::NoEntry) => Ok(Self::legacy()?.remove(id)),
-            Err(e) => Err(e.to_string()),
-        }
+        crate::in_keychain(|| {
+            let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            match Self::entry(&token_account(id))?.get_password() {
+                Ok(t) => Ok(Some(t)),
+                Err(keyring::Error::NoEntry) => Ok(Self::legacy()?.remove(id)),
+                Err(e) => Err(e.to_string()),
+            }
+        })
     }
 
     fn save(&self, id: &str, token: &str) -> Result<(), String> {
-        let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Self::entry(&token_account(id))?
-            .set_password(token)
-            .map_err(|e| e.to_string())?;
-        Self::drop_legacy(id)
+        crate::in_keychain(|| {
+            let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Self::entry(&token_account(id))?
+                .set_password(token)
+                .map_err(|e| e.to_string())?;
+            Self::drop_legacy(id)
+        })
     }
 
     fn remove(&self, id: &str) -> Result<(), String> {
-        let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match Self::entry(&token_account(id))?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(e) => return Err(e.to_string()),
-        }
-        Self::drop_legacy(id)
+        crate::in_keychain(|| {
+            let _g = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            match Self::entry(&token_account(id))?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            Self::drop_legacy(id)
+        })
     }
 }
 
@@ -486,6 +492,9 @@ impl Hub {
         }
         for record in records {
             let id = record.id.clone();
+            if self.runtime(&id).await.is_some() {
+                continue;
+            }
             let credential = match self.tokens.load(&id) {
                 Ok(Some(t)) => Credential::parse(&t),
                 Ok(None) => {

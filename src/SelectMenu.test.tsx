@@ -32,6 +32,15 @@ test('keyboard selection, Escape, and Tab keep expected focus', async () => {
   expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Settings' }));
 });
 
+test('an open menu has no tooltip over it, and closes when the window loses the focus', async () => {
+  const { trigger } = setup();
+  expect(trigger.title).toBe('Personal');
+  await userEvent.click(trigger);
+  expect(trigger.title).toBe('');
+  fireEvent.blur(window);
+  expect(screen.queryByRole('listbox')).toBeNull();
+});
+
 test('outside clicks dismiss without selecting', async () => {
   const { trigger, change } = setup();
   await userEvent.click(trigger);

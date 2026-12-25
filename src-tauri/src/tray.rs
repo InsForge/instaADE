@@ -108,12 +108,12 @@ pub fn account_rows(state: &AppState) -> Vec<AccountRow> {
         .iter()
         .map(|a| {
             let login = a.login.as_deref();
+            let known = login.unwrap_or("Unknown account");
             AccountRow {
                 id: a.id.clone(),
                 label: match a.status {
-                    AccountStatus::SignedOut => {
-                        format!("{} (signed out)", login.unwrap_or("Unknown account"))
-                    }
+                    AccountStatus::SignedOut => format!("{known} (signed out)"),
+                    AccountStatus::Unread => format!("{known} (needs the keychain)"),
                     _ => login.unwrap_or("Signed in").to_string(),
                 },
                 shown: a.id == state.account_id,
