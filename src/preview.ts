@@ -206,8 +206,9 @@ async function previewSignIn() {
 
 function previewSignOut(id: string) {
   const accounts = state.accounts.filter((a) => a.id !== id);
-  // The next steps belong to the account, as in the app.
-  if (!accounts.length) state = { ...state, signedIn: false, login: null, nextSteps: [], github: [] };
+  // The sample data again, so nothing half done is left. The next steps belong to the account,
+  // as in the app.
+  if (!accounts.length) state = { ...sample, startAtLogin: state.startAtLogin, oldApp: state.oldApp, signedIn: false, login: null, nextSteps: [], github: [] };
   else if (id === state.accountId) showAccount(accounts[0].id);
   state = { ...state, accounts };
 }
@@ -379,6 +380,8 @@ async function previewOrbsRemove() {
 
 // After the constants above: the sample state needs them.
 state = seededOrbs(state);
+/** The state the preview starts with. */
+const sample = state;
 
 // ---- a fake create: as the API lists them, the new sandbox comes last ----
 

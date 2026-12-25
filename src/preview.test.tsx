@@ -352,13 +352,27 @@ test("preview: what takes a while ends when its account signs out", async () => 
     expect(await getState()).toEqual(shown);
     // So does the sign-out of the only account, whose id stays.
     const last = Promise.allSettled([createSandbox("main", { name: "dev-2", vcpus: 4, memMiB: 8192 }), githubSignIn(shown.sandboxes[0].id)]);
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(2000);
     await signOut("main");
     const out = await getState();
     await vi.advanceTimersByTimeAsync(20_000);
     expect((await last).map((r) => r.status)).toEqual(["rejected", "rejected"]);
     expect(await getState()).toEqual(out);
     expect(vi.getTimerCount()).toBe(0);
+    // Nothing half done is left for the next sign-in.
+    await signIn("main", "github");
+    const again = await getState();
+    expect([again.login, again.progress]).toEqual(["preview", null]);
+    expect(again.sandboxes).toEqual(shown.sandboxes);
+    // The first account comes back, whichever one was the last.
+    await addAccount();
+    const added = signIn((await getState()).accountId, "github");
+    await vi.advanceTimersByTimeAsync(8000);
+    await added;
+    await signOut("main");
+    await signOut((await getState()).accountId);
+    await signIn((await getState()).accountId, "github");
+    expect((await getState()).sandboxes).toEqual(shown.sandboxes);
   } finally {
     vi.useRealTimers();
     window.history.replaceState(null, "", "/");

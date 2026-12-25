@@ -98,7 +98,7 @@ pub struct AccountRow {
     pub shown: bool,
 }
 
-/// The accounts to switch between: none without another one than the one that shows.
+/// The rows of the account menu: none unless there is an account other than the shown one.
 pub fn account_rows(state: &AppState) -> Vec<AccountRow> {
     if state.accounts.iter().all(|a| a.id == state.account_id) {
         return Vec::new();
