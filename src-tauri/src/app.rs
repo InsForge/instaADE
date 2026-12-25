@@ -1094,8 +1094,9 @@ struct Inner {
     session: Option<Arc<Session>>,
     client: Option<Client>,
     /// Counts account changes (sign-out, a new session, a session the server ended). Only
-    /// `Core::transition` moves it, under the account lock. A flow that started under an
-    /// older count must not act or write.
+    /// `Core::transition`, `end_sign_in` and `end_flows` move it, under the account lock. A flow
+    /// that started under an older count must not act or write. Each core counts from a number of
+    /// its own (`FIRST_ACCOUNT`).
     account: u64,
     /// The error a failed full refresh put in `state.error`. The next successful full refresh
     /// clears `state.error` while it still holds exactly this. A user action's result (`settle`)
@@ -1103,8 +1104,8 @@ struct Inner {
     refresh_error: Option<ErrorView>,
     /// Set when the account ends, until `Core::take_hosts_left`.
     hosts_left: Option<HostsLeft>,
-    /// The keychain still has the sign-in of the account that ended, or that a new one could not
-    /// replace.
+    /// The keychain still has a secret of the account that ended (its sign-in, its MCP key or an
+    /// SSH token), or the sign-in that a new one could not replace.
     kept: bool,
     /// Which next steps the popover's screen shows (`Core::set_screen`). Only those hold it.
     steps_shown: StepsShown,
@@ -1343,6 +1344,10 @@ pub struct FoundAdes {
     apps: Vec<(Ade, Option<AppView>)>,
 }
 
+/// Where the next core begins to count its accounts. An id of `accounts::Accounts` can be used
+/// again, by another core: what began in the one before must not act in it.
+static FIRST_ACCOUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What the list of accounts needs of one (`Core::glance`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Glance {
@@ -1353,9 +1358,10 @@ pub struct Glance {
     pub starting: bool,
     /// The same, or the keychain did not give it (`AppState::keychain_refused`).
     pub unread: bool,
-    /// The keychain has a sign-in of this account, or may have one.
+    /// The keychain has a secret of this account, or may have one.
     pub saved: bool,
-    /// Something waits for the user there: an error, or a next step its screen shows.
+    /// Something waits for the user there: an error, a next step its screen shows, or a sign-in
+    /// the keychain did not give. Not a lost connection, which comes back by itself.
     pub attention: bool,
 }
 
@@ -1485,7 +1491,8 @@ pub struct Core {
     /// Shows the popover when it is hidden, without taking the focus. Set once, at startup;
     /// a test that does not set it shows nothing.
     show_popover: OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    /// Whether the popover shows now, so a watch asks only while someone can see its ticks.
+    /// Whether the popover shows this account now, so a watch asks only while someone can see its
+    /// ticks.
     /// Set once, at startup; without it, it never shows, as in a test that does not set it.
     popover_shown: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// The app's saved settings, which keep Later on the GitHub sign-in and Done on an SSH host
@@ -1807,7 +1814,7 @@ impl Core {
                 data: Data::default(),
                 session: None,
                 client: None,
-                account: 0,
+                account: FIRST_ACCOUNT.fetch_add(1 << 32, std::sync::atomic::Ordering::Relaxed),
                 refresh_error: None,
                 hosts_left: None,
                 kept: false,
@@ -2008,7 +2015,7 @@ impl Core {
             starting: s.starting,
             unread: s.starting || s.keychain_refused,
             saved: s.signed_in || s.starting || s.keychain_refused || i.kept,
-            attention: s.error.is_some()
+            attention: s.error.as_ref().is_some_and(|e| !e.is_no_connection())
                 || s.keychain_refused
                 || step
                 || s.progress.as_ref().is_some_and(|p| p.error.is_some()),
@@ -2089,6 +2096,18 @@ impl Core {
             }
             i.state.sign_in_code = None;
             i.state.sign_in_url = None;
+        }
+        self.changes.send_replace(());
+    }
+
+    /// Ends every flow of this account, which leaves the list. Nothing it saved goes.
+    pub fn end_flows(&self) {
+        {
+            let _side = self
+                .side_effects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.lock().account += 1;
         }
         self.changes.send_replace(());
     }
@@ -2301,6 +2320,7 @@ impl Core {
         // Read before the session ends: an ended session has no token.
         let mut token = old.as_ref().and_then(|s| s.current_access_token());
         let saved = matches!(next, Next::Saved(_));
+        let ends = matches!(next, Next::Nobody | Next::Merged);
         let mut errors: Vec<String> = Vec::new();
         // A sign-in saved here that was not read yet, or could not be: it ends with the account,
         // and when another one takes its place.
@@ -2334,18 +2354,25 @@ impl Core {
                 }
                 Err(e) => {
                     errors.push(e.to_string());
-                    kept = self.glance().saved;
                     // The ended session's tokens must not stay behind either.
-                    if let Some(o) = &old {
-                        errors.extend(o.sign_out().err().map(|e| e.to_string()));
-                    }
+                    kept = match old.as_ref().map(|o| o.sign_out()) {
+                        Some(r) => {
+                            let stays = r.is_err();
+                            errors.extend(r.err().map(|e| e.to_string()));
+                            stays
+                        }
+                        None => self.glance().saved,
+                    };
                     None
                 }
             },
         };
+        let sign_in_kept = kept;
         if !saved {
+            let before = errors.len();
             errors.extend(self.keys.clear().err());
             errors.extend(self.ssh.clear_all().err());
+            kept |= ends && errors.len() > before;
         }
         let error = errors.into_iter().next();
         let signed_in = session.is_some();
@@ -2353,7 +2380,7 @@ impl Core {
             let mut i = self.lock();
             i.account += 1;
             // The saved sign-in, which was not read, is still where it is.
-            let refused = kept && (i.state.starting || i.state.keychain_refused);
+            let refused = sign_in_kept && (i.state.starting || i.state.keychain_refused);
             i.state = i.state.signed_out();
             i.state.keychain_refused = refused;
             i.kept = kept;
@@ -2484,7 +2511,7 @@ impl Core {
     /// `settle` for a flow that began under `account`: when the account changed since, the
     /// result or error belongs to nobody on screen and is only returned. The check is part
     /// of the state change.
-    fn settle_in<T>(&self, account: u64, r: Res<T>) -> Res<T> {
+    pub(crate) fn settle_in<T>(&self, account: u64, r: Res<T>) -> Res<T> {
         self.step("settle");
         self.update_in(account, |i| i.settle(&r));
         r
@@ -2497,6 +2524,10 @@ impl Core {
         let tokens = self.tokens.get().cloned();
         let (me, since) = (self.clone(), self.account());
         let load = move || {
+            // `Accounts::find_main` read it already.
+            if me.glance().signed_in {
+                return None;
+            }
             let (store, env_key) = tokens?;
             Session::load(&base, store, env_key).unwrap_or_else(|e| {
                 me.log(format!("the saved sign-in: could not read it: {e:#}"));
@@ -2536,9 +2567,12 @@ impl Core {
                 Some(s) => self.install_session(s, since),
                 None => {
                     // Nothing saved, or the keychain did not read: the sign-in shows now, unless
-                    // the account changed meanwhile and is read again.
-                    self.update_in(since, |i| i.state.starting = false);
-                    false
+                    // the account changed meanwhile and is read again, or was signed in before.
+                    let signed_in = self.update_in(since, |i| {
+                        i.state.starting = false;
+                        i.state.signed_in
+                    });
+                    signed_in == Some(true)
                 }
             }
         };
@@ -2725,6 +2759,13 @@ impl Core {
         found
     }
 
+    /// A full refresh and its pass over the SSH hosts, to the end.
+    #[cfg(test)]
+    pub(crate) async fn full_pass(self: &Arc<Self>) {
+        let gone = self.refresh_and_find_gone(true).await;
+        self.renew_ssh_hosts(gone).await;
+    }
+
     /// `refresh`, then syncs the sandboxes after a desktop version change in the background. A
     /// full one (at startup, at sign-in and every few minutes) also renews the tokens of the
     /// SSH hosts in the background.
@@ -2850,7 +2891,7 @@ impl Core {
     /// older release wrote it) becomes its own first when the whole machine list has its
     /// sandbox (`ssh_config::claim_host`). Else it stays as it is: it may be another account's,
     /// so it is never removed for not being listed. A host of another account stays byte for
-    /// byte, until that account signs in again. Without the account's user id, nothing changes.
+    /// byte: that account's own pass renews it. Without the account's user id, nothing changes.
     async fn renew_ssh_hosts(self: &Arc<Self>, gone: Option<Gone>) -> Vec<String> {
         use std::sync::atomic::Ordering::SeqCst;
         let mut logged = Vec::new();
@@ -2921,7 +2962,8 @@ impl Core {
             self.step("renew");
             if gone.contains(&id) {
                 let home = self.home.clone();
-                if let Some(Err(e)) = guarded(&gate, || ssh_config::remove_host(&home, &id)) {
+                let gone = guarded(&gate, || ssh_config::remove_own_host(&home, &id, user));
+                if let Some(Err(e)) = gone {
                     log(format!(
                         "SSH host of sandbox {id}: could not remove it: {e:#}"
                     ));
@@ -2955,8 +2997,8 @@ impl Core {
                 Err(e) if matches!(e.status, 404 | 410) => match client.machine(&id).await {
                     Err(e) if matches!(e.status, 404 | 410) => {
                         let home = self.home.clone();
-                        if let Some(Err(e)) = guarded(&gate, || ssh_config::remove_host(&home, &id))
-                        {
+                        let gone = guarded(&gate, || ssh_config::remove_own_host(&home, &id, user));
+                        if let Some(Err(e)) = gone {
                             log(format!(
                                 "SSH host of sandbox {id}: could not remove it: {e:#}"
                             ));
@@ -3024,7 +3066,8 @@ impl Core {
         self.update(|i| i.state.mcp = status);
     }
 
-    /// Refreshes machines on a timer until the process ends.
+    /// Refreshes this account's machines on a timer, until the account leaves the list
+    /// (`accounts::Accounts::run_timer`) or the process ends.
     pub async fn run_loop(self: Arc<Self>, window_visible: impl Fn() -> bool) {
         let mut last = Instant::now();
         let mut last_full = Instant::now();
@@ -3360,6 +3403,12 @@ impl Core {
             i.data.open_holds.insert(number);
         });
         number
+    }
+
+    /// Holds the popover as an Open does.
+    #[cfg(test)]
+    pub(crate) fn hold_popover(&self) {
+        self.hold_for_open(self.account());
     }
 
     /// Ends the hold of the Open `number` of `account` only: it failed and opened nothing.
@@ -5532,6 +5581,9 @@ impl Core {
                 i.rebuild();
             });
             self.forget(id, account).await;
+            if let Some((hub, _)) = self.t3_proxy.get() {
+                hub.deleted(id).await;
+            }
             // Its SSH host (Orca, Paseo) goes too. The delete itself succeeded, so a failure
             // here is only logged; the next full refresh removes a host whose sandbox is not listed.
             let (home, gone) = (self.home.clone(), id.to_string());
@@ -6545,14 +6597,20 @@ impl Core {
     }
 
     /// The key this account gives to an MCP server.
-    pub async fn mcp_key(&self) -> Option<String> {
+    pub async fn mcp_key(&self) -> Res<Option<String>> {
         let keys = self.keys.clone();
-        let key = tokio::task::spawn_blocking(move || keys.load().ok().flatten()).await;
-        key.ok().flatten()
+        let key = tokio::task::spawn_blocking(move || keys.load()).await;
+        key.unwrap_or_else(|e| Err(e.to_string()))
+            .map_err(|e| ErrorView::other(format!("keychain: {e}")))
     }
 
-    pub async fn add_mcp(self: &Arc<Self>, which: McpClient) -> Res<()> {
+    /// Adds the instabox MCP server to `which`, with a key of the account that was signed in at
+    /// count `since`.
+    pub async fn add_mcp(self: &Arc<Self>, which: McpClient, since: u64) -> Res<()> {
         let (client, account) = self.signed_in()?;
+        if account != since {
+            return Err(account_changed());
+        }
         let r = mcp::add(
             &client,
             &mcp::mcp_url(&self.base),
@@ -10460,6 +10518,11 @@ mod tests {
         let m1 = machine("m1", "org-other", "agent-browser", "running", true);
         core.update(|i| i.data.machines = vec![m1]);
         assert!(!core.glance().attention);
+        // A lost connection comes back by itself. Any other error waits for the user.
+        let _ = core.settle::<()>(Err(ErrorView::no_connection()));
+        assert!(!core.glance().attention);
+        let _ = core.settle::<()>(Err(ErrorView::other("the install failed")));
+        assert!(core.glance().attention);
     }
 
     /// The next step sandbox `m1` has once the Paradev host setup opened.
@@ -13976,7 +14039,7 @@ mod tests {
         );
         sign_in_as(&core, &base, 7);
         let c = core.clone();
-        let call = tokio::spawn(async move { c.add_mcp(McpClient::Codex).await });
+        let call = tokio::spawn(async move { c.add_mcp(McpClient::Codex, c.account()).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
         core.sign_out().await.unwrap();
         let _ = call.await.unwrap();
@@ -14415,6 +14478,39 @@ mod tests {
         assert!(!core.install_session(old, since));
         assert_eq!(current().as_deref(), Some("iba_a"));
         assert_eq!(store.load().unwrap().unwrap().access_token, "iba_a");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_session_counts_as_saved_only_while_the_keychain_keeps_it() {
+        struct Full(MemoryStore, bool);
+        impl TokenStore for Full {
+            fn load(&self) -> std::result::Result<Option<Tokens>, String> {
+                self.0.load()
+            }
+            fn save(&self, _: &Tokens) -> std::result::Result<(), String> {
+                Err("the keychain is full".into())
+            }
+            fn clear(&self) -> std::result::Result<(), String> {
+                if self.1 {
+                    return Err("the keychain keeps it".into());
+                }
+                self.0.clear()
+            }
+        }
+        let base = Url::parse("http://127.0.0.1:9").unwrap();
+        for keeps in [false, true] {
+            let saved = MemoryStore::with(tokens_of("iba_a", 3600));
+            let store = Arc::new(Full(saved, keeps));
+            let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+            let a = Session::load_from(&base, None, store.clone()).unwrap();
+            assert!(core.install_session(a, core.account()));
+            let b = device_session(Arc::default(), "iba_b").await;
+            let e = core.install_signed_in(b.stored_in(store.clone()), core.account());
+            assert!(e.unwrap_err().message.contains("the keychain is full"));
+            assert_eq!(store.load().unwrap().is_some(), keeps);
+            assert_eq!(core.glance().saved, keeps);
+            assert!(!core.state().signed_in && !core.state().keychain_refused);
+        }
     }
 
     /// Waits for the sign-in screen, then checks that the account ended in full: a new
@@ -18190,6 +18286,34 @@ mod tests {
             !r.iter().any(|x| x.contains("/m2") || x.contains("/m3")),
             "{r:?}"
         );
+    }
+
+    /// Account 7 is out of the workspace of a sandbox, and account 8 of this computer opens it in
+    /// an ADE while a pass of 7 runs: the host is 8's then.
+    #[tokio::test]
+    async fn a_host_another_account_writes_during_a_pass_stays() {
+        for listed in [true, false] {
+            let (server, base) = cmux_server(serde_json::json!({})).await;
+            let ids: &[&str] = if listed { &["m9"] } else { &[] };
+            let answer = wiremock::ResponseTemplate::new(200).set_body_json(listing(ids));
+            list_answers(&server, answer).await;
+            let o = orca_core(&base, OrcaHere::Real);
+            let soon = token_left("ibssh_7", chrono::Duration::days(1));
+            host_with(&o, "m9", &soon);
+            let gone = o.core.refresh_and_find_gone(true).await;
+            assert_eq!(
+                gone.as_ref().map(|g| g.ids.len()),
+                Some(usize::from(!listed))
+            );
+            let home = o.home.path().to_path_buf();
+            at_step(&o.core, "renew", move |_| {
+                let theirs = token_left("ibssh_8", chrono::Duration::days(20));
+                ssh_config::write_host(&home, "m9", "dev 1", &theirs, Some(8)).unwrap();
+            });
+            o.core.renew_ssh_hosts(gone).await;
+            let hosts = hosts_of(o.home.path());
+            assert!(hosts.contains("  User ibssh_8\n"), "{listed}: {hosts}");
+        }
     }
 
     /// A sign-in of another account leaves the hosts file as it is. A sign-out removes the hosts

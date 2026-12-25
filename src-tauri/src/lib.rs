@@ -381,8 +381,8 @@ fn autostart<R: tauri::Runtime>(identifier: &str) -> tauri::plugin::TauriPlugin<
 /// another thread meanwhile, so the rest of the app goes on.
 ///
 /// There, one call at a time: GNOME's keyring asks once, and when the user cancels that, a call
-/// that waited behind it never ends. On macOS each entry has a question of its own, and an
-/// account does not wait for the one of another.
+/// that waited behind it never ends. On macOS each entry has a question of its own, and the
+/// sign-in or the SSH tokens of an account do not wait for the question of another account.
 pub(crate) fn in_keychain<R>(f: impl FnOnce() -> R) -> R {
     use tokio::runtime::{Handle, RuntimeFlavor};
     let f = || {

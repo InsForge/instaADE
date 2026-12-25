@@ -336,13 +336,16 @@ impl Session {
 
     /// The session saved in `store`, or, with `env_key`, one backed by `INSTABOX_API_KEY`.
     /// `None` when signed out, an error when the keychain does not say. The key is one
-    /// account's, so only the first account takes it.
+    /// account's, so only the first account takes it. A test does not take the key of whoever runs
+    /// it.
     pub fn load(
         base: &Url,
         store: Arc<dyn TokenStore>,
         env_key: bool,
     ) -> std::result::Result<Option<Session>, String> {
-        let key = std::env::var("INSTABOX_API_KEY").ok().filter(|_| env_key);
+        let key = std::env::var("INSTABOX_API_KEY")
+            .ok()
+            .filter(|_| env_key && !cfg!(test));
         Self::read_from(base, key, store)
     }
 

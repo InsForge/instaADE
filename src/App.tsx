@@ -5,7 +5,7 @@ import { adeSwitched, connectSandbox, createSandbox, deleteSandbox, getState, hi
 import AdePicker from "./AdePicker";
 import AmpOrbs, { OrbSandboxDetails, orbsProvider } from "./AmpOrbs";
 import type { Mode } from "./ades";
-import { agentKey } from "./common";
+import { agentKey, focusLost } from "./common";
 import type { AgentCache, OnAgentStatus } from "./common";
 import Details from "./Details";
 import ErrorNotice from "./ErrorNotice";
@@ -47,7 +47,7 @@ export const t3Leftover = (name: string) => `T3 Code still lists ${name}. In T3 
 
 /**
  * The state from the back end, on the screen of its account. Each account has a screen of its own
- * (`key`): another account starts on its list, and an answer that comes for a screen that is gone,
+ * (`key`): a switch starts the other account on its list, and an answer for a screen that is gone,
  * such as a failed Resume of the account before, changes nothing on this one. What must outlast a
  * switch there and back is kept here, by account, login or sandbox.
  *
@@ -77,14 +77,15 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   }, []);
 
   const account = state?.accountId ?? "";
-  // The account button the user switched with went with its screen: the keyboard goes on from the
-  // one of the new screen.
+  // The control the user switched with went with its screen. The keyboard goes on from the account
+  // button of the new screen, from the first button of a sign-in, or from the picked ADE where
+  // that is asked for.
   const last = useRef(account);
   useEffect(() => {
     const switched = last.current !== "" && last.current !== account;
     last.current = account;
-    if (switched && document.hasFocus() && document.activeElement === document.body) {
-      document.querySelector<HTMLElement>(".account-picker")?.focus();
+    if (switched && focusLost()) {
+      document.querySelector<HTMLElement>(".account-picker, .setup .sign-in button, .pick-ade-list [aria-checked='true']")?.focus();
     }
   }, [account]);
 
@@ -143,7 +144,7 @@ function Popover({ state, pending, onPending, agents, setAgents, picker, tip, st
   };
   useEffect(() => {
     clicked.current = false;
-  }, [state?.starting, state?.signedIn]);
+  }, [state?.starting, state?.signedIn, state?.accounts.length]);
 
   // Escape hides the popover, as a click elsewhere does, also while a new next step holds it
   // open. An open menu or dialog takes Escape first; on the sign-in screen, none shows.
@@ -219,7 +220,7 @@ function Popover({ state, pending, onPending, agents, setAgents, picker, tip, st
     if (!state) return;
     const keys = state.nextSteps.map(stepKey);
     const all = stepsSeen.current;
-    // Only on the first screen of all are the steps from before.
+    // On the first screen after the launch, the steps were there already, so they count as seen.
     all[accountId] ??= new Set(Object.keys(all).length ? [] : keys);
     const seen = all[accountId];
     // A step that went and comes back is new again.

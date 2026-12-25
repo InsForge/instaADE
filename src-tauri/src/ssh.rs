@@ -67,12 +67,13 @@ impl<S: SshTokenStore + ?Sized> SshTokenStore for &S {
 /// takes the tokens of that account only.
 pub struct KeyringSshStore {
     account: String,
+    /// Serializes read-change-write of the entries. One for each account: on macOS, no account
+    /// waits while the keychain asks the user for the entry of another.
+    lock: StdMutex<()>,
 }
 
 const SSH_ACCOUNT: &str = "ssh-tokens";
 const BACKGROUND_ACCOUNT: &str = "ssh-tokens-background";
-/// Serializes read-change-write of the entries.
-static SSH_LOCK: StdMutex<()> = StdMutex::new(());
 
 type TokenMap = HashMap<String, SshToken>;
 
@@ -81,6 +82,7 @@ impl KeyringSshStore {
     pub fn of(id: &str) -> KeyringSshStore {
         KeyringSshStore {
             account: id.to_string(),
+            lock: StdMutex::new(()),
         }
     }
 
@@ -115,14 +117,14 @@ impl KeyringSshStore {
 impl SshTokenStore for KeyringSshStore {
     fn load(&self, id: &str, kind: Kind) -> std::result::Result<Option<SshToken>, String> {
         crate::in_keychain(|| {
-            let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             Ok(self.read(kind)?.remove(id))
         })
     }
 
     fn save(&self, id: &str, kind: Kind, token: &SshToken) -> std::result::Result<(), String> {
         crate::in_keychain(|| {
-            let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut all = self.read(kind)?;
             all.insert(id.to_string(), token.clone());
             let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
@@ -136,7 +138,7 @@ impl SshTokenStore for KeyringSshStore {
     /// failure.
     fn clear_all(&self) -> std::result::Result<(), String> {
         crate::in_keychain(|| {
-            let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let ordinary = self.delete(Kind::Ordinary);
             let background = self.delete(Kind::Background);
             ordinary.and(background)

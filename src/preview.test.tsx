@@ -29,6 +29,8 @@ import {
   githubStatus,
   openInAde,
   openSession,
+  orbsRebuildImage,
+  orbsSignIn,
   pause,
   setStartAtLogin,
   signIn,
@@ -38,7 +40,7 @@ import {
 
 // Each test starts from the preview's own sample data: the next import of the preview module
 // builds it again.
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetModules(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetModules(); localStorage.clear(); });
 
 test("browser preview renders, navigates and updates sample data without native APIs", async () => {
   render(<StrictMode><App /></StrictMode>);
@@ -314,7 +316,11 @@ test("preview: a new sample account shows a code and a link, and Cancel goes bac
   try {
     await getState();
     await switchAccount("acme-work");
+    // Its plan is a paid one in all that shows it.
+    const work = await getState();
+    expect([work.tier, work.orbs.allowed, work.sleepChoices.map((c) => c.seconds)]).toEqual(["pro", true, [1800, 0]]);
     await addAccount();
+    expect((await getState()).sleepChoices).toEqual(work.sleepChoices);
     let signing = signIn((await getState()).accountId, "github");
     expect(await getState()).toMatchObject({ signedIn: false, signInCode: "4F2A-91BC", signInUrl: "https://example.invalid/device" });
     await cancelAddAccount();
@@ -364,6 +370,13 @@ test("preview: what takes a while ends when its account signs out", async () => 
     const again = await getState();
     expect([again.login, again.progress]).toEqual(["preview", null]);
     expect(again.sandboxes).toEqual(shown.sandboxes);
+    // Also when that sign-in comes before the command goes on.
+    const quick = Promise.allSettled([createSandbox("main", { name: "dev-3", vcpus: 4, memMiB: 8192 })]);
+    await signOut("main");
+    await signIn("main", "github");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect((await quick)[0].status).toBe("rejected");
+    expect(await getState()).toEqual(again);
     // The sample data comes back in the last account, whichever one that was: its id stays.
     await addAccount();
     const { accountId } = await getState();
@@ -374,6 +387,30 @@ test("preview: what takes a while ends when its account signs out", async () => 
     await signOut(accountId);
     await signIn(accountId, "github");
     expect(await getState()).toMatchObject({ accountId, accounts: [{ id: accountId }], sandboxes: shown.sandboxes });
+  } finally {
+    vi.useRealTimers();
+    window.history.replaceState(null, "", "/");
+  }
+});
+
+test("preview: the Amp orbs of an account stay with it, and what it waits for ends with it", async () => {
+  window.history.replaceState(null, "", "/?orbs=signin&error=t3-pair");
+  vi.useFakeTimers();
+  try {
+    const { orbs, error } = await getState();
+    expect([orbs.providerId, error !== null]).toEqual(["preview-amp-orb-provider", true]);
+    await addAccount();
+    const added = await getState();
+    expect(added.orbs).toEqual({ ...orbs, providerId: null, status: null });
+    expect(added.accounts).toMatchObject([{ id: "main", attention: true }]);
+    await cancelAddAccount();
+    await Promise.all([orbsSignIn("main"), orbsRebuildImage("main")]);
+    await signOut("main");
+    const out = await getState();
+    expect(out).toMatchObject({ signedIn: false, error: null });
+    // Vitest fails when a rejection has no handler.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await getState()).toEqual(out);
   } finally {
     vi.useRealTimers();
     window.history.replaceState(null, "", "/");

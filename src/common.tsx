@@ -50,6 +50,9 @@ export type AgentCache = Record<string, boolean>;
 export const agentKey = (id: string, agent: Agent) => `${id}:${agent}`;
 export type OnAgentStatus = (id: string, agent: Agent, signedIn: boolean | null) => void;
 
+/** The control that had the keyboard is gone, and nothing has it now. */
+export const focusLost = () => document.hasFocus() && document.activeElement === document.body;
+
 export function openExternal(url: string) {
   void openUrl(url).catch(() => {});
 }

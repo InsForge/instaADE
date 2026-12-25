@@ -180,7 +180,7 @@ test("a row shows state, connected ADEs and compact power controls", async () =>
     .map((b) => b.getAttribute("aria-label") ?? b.textContent);
   expect(labels).toEqual(["Pause dev-1", "More actions for dev-1"]);
   expect(screen.getByRole("heading", { name: "Sandboxes 3" })).toBeTruthy();
-  expect(screen.getByRole("combobox", { name: "Account" }).textContent).toContain("org-me");
+  expect(screen.getByRole("combobox", { name: /^Account.*, org-me$/ }).textContent).toContain("org-me");
 });
 
 test("row power controls call the correct APIs without opening details", async () => {

@@ -2,7 +2,7 @@ import fixture from "./fixtures/state.json";
 import { stepShows } from "./ades";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
+import type { AccountView, AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -159,10 +159,10 @@ let addedFrom = "main";
 /** How long the fake sign-in of a new account waits for its approval. */
 const APPROVE_MS = 8000;
 
-/** Another account, whose id is its login. */
+/** Another account, on a paid plan, whose id is its login. */
 function sampleAccount(name: string, sandboxes: SandboxView[]): AppState {
   const org = { id: `org-${name}`, name, tier: "pro", personal: true };
-  return { ...state, accountId: name, login: name, orgs: [org], orgId: org.id, tier: org.tier, sandboxes, nextSteps: [], github: [],
+  return { ...paidPlan(state), accountId: name, login: name, orgs: [org], orgId: org.id, sandboxes, nextSteps: [], github: [],
     progress: null, t3Switch: null, error: null };
 }
 
@@ -174,16 +174,21 @@ if (query?.get("accounts") === "2") {
   state = { ...state, accounts: [...state.accounts, { id: work.accountId, login: work.login, status: "signedIn", attention: true }] };
 }
 
-/** Shows account `id`; the one that showed keeps its state. */
+/** The account that shows goes off the screen and keeps its state. As in the app, an error or a
+ * next step waits there, which the list it returns says. */
+function park(): AccountView[] {
+  const attention = !!state.error || state.nextSteps.some((n) => stepShows(n, picked ?? "instabox"));
+  parked.set(state.accountId, state);
+  return state.accounts.map((a) => (a.id === state.accountId ? { ...a, attention } : a));
+}
+
+/** Shows account `id`. */
 function showAccount(id: string) {
   const next = parked.get(id);
   if (!next || id === state.accountId) return;
   // What is of this computer is the same in every account.
-  const { accountId, startAtLogin, oldApp } = state;
-  // As in the app: an error or a next step waits in the account that goes off the screen.
-  const attention = !!state.error || state.nextSteps.some((n) => stepShows(n, picked ?? "instabox"));
-  const accounts = state.accounts.map((a) => (a.id === accountId ? { ...a, attention } : a));
-  parked.set(accountId, state);
+  const { startAtLogin, oldApp } = state;
+  const accounts = park();
   state = { ...next, startAtLogin, oldApp, accounts };
 }
 
@@ -196,7 +201,7 @@ async function previewSignIn() {
     state = { ...state, signInCode: SAMPLE_CODE, signInUrl: "https://example.invalid/device" };
     emitPreview();
     await new Promise((r) => setTimeout(r, APPROVE_MS));
-    // Cancelled, or a second click came in first.
+    // Cancelled, or an earlier click signed it in already.
     if (state.accountId !== accountId || state.signedIn) return;
   }
   const name = first ? login : accountId;
@@ -204,29 +209,34 @@ async function previewSignIn() {
     accounts: [...state.accounts, { id: accountId, login: name, status: "signedIn", attention: false }] };
 }
 
+/** How often each account signed out. The id of the last one stays, for who signs in next. */
+const signOuts = new Map<string, number>();
+
 function previewSignOut(id: string) {
+  signOuts.set(id, (signOuts.get(id) ?? 0) + 1);
   const accounts = state.accounts.filter((a) => a.id !== id);
   const { accountId, startAtLogin, oldApp } = state;
   // The sample data again, so nothing half done is left. The next steps belong to the account,
   // as in the app.
-  if (!accounts.length) state = { ...sample, accountId, startAtLogin, oldApp, signedIn: false, login: null, nextSteps: [], github: [] };
+  if (!accounts.length) state = { ...sample, accountId, startAtLogin, oldApp, signedIn: false, login: null, nextSteps: [], github: [], error: null };
   else if (id === accountId) showAccount(accounts[0].id);
   state = { ...state, accounts };
 }
 
 function previewAddAccount() {
   addedFrom = state.accountId;
-  parked.set(addedFrom, state);
-  state = { ...sampleAccount(`preview-${++accountsMade}`, []), login: null, signedIn: false };
+  const accounts = park();
+  state = { ...sampleAccount(`preview-${++accountsMade}`, []), accounts, login: null, signedIn: false };
 }
 
 /** Waits `ms`, and until the account it began in shows again: `state` is of the one that shows.
  * Once that account signed out, the command ends, as in the app. */
 async function later(ms: number) {
   const { accountId } = state;
+  const before = signOuts.get(accountId);
   do {
     await new Promise((r) => setTimeout(r, ms));
-    if (!state.accounts.some((a) => a.id === accountId)) throw { kind: "other", message: "The account changed. Nothing was done." };
+    if (signOuts.get(accountId) !== before) throw { kind: "other", message: "The account changed. Nothing was done." };
   } while (state.accountId !== accountId);
 }
 
@@ -313,15 +323,20 @@ function orbSandbox(id: string, name: string, sandboxState: SandboxView["state"]
     autoSleep: { seconds: 0, label: "Never" } };
 }
 
-function seededOrbs(s: AppState): AppState {
-  const asked = query?.get("orbs");
-  if (!asked || asked === "free") return s;
-  const paid: AppState = {
+/** The state with what a paid plan has, and no Amp orbs set up yet. */
+function paidPlan(s: AppState): AppState {
+  return {
     ...s, tier: "pro",
-    sleepChoices: [...s.sleepChoices, { seconds: 0, label: "Never" }],
+    sleepChoices: [...s.sleepChoices.filter((c) => c.seconds !== 0), { seconds: 0, label: "Never" }],
     sizes: [{ vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" }, { vcpus: 4, memMiB: 8192, label: "4 vCPU / 8 GB" }, { vcpus: 8, memMiB: 16384, label: "8 vCPU / 16 GB" }],
     orbs: { allowed: true, step: null, providerId: null, status: null },
   };
+}
+
+function seededOrbs(s: AppState): AppState {
+  const asked = query?.get("orbs");
+  if (!asked || asked === "free") return s;
+  const paid = paidPlan(s);
   if (asked === "setup") return paid;
   const provider = orbSandbox(ORBS_PROVIDER, "amp-orb-provider", "running", "ampOrbProvider", "2 vCPU / 4 GB");
   const orbs = asked === "connected"
@@ -524,8 +539,9 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "close_t3_switch": state = { ...state, t3Switch: null }; break;
     case "orbs_set_up": return previewOrbsSetUp();
     case "orbs_refresh": return undefined;
-    case "orbs_sign_in": void previewOrbsSignIn(); return undefined;
-    case "orbs_rebuild_image": void previewOrbsRebuild(); return undefined;
+    // These two answer at once, and nobody waits for an account that signed out meanwhile.
+    case "orbs_sign_in": previewOrbsSignIn().catch(() => {}); return undefined;
+    case "orbs_rebuild_image": previewOrbsRebuild().catch(() => {}); return undefined;
     case "orbs_remove": return previewOrbsRemove();
     default:
       throw { kind: "other", message: "This is a browser preview. Use the InstaADE menu bar app for this action." };

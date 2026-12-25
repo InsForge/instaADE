@@ -14,7 +14,7 @@ use crate::api::{self, Client, ExecRequest, Machine};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -91,8 +91,10 @@ pub struct Instabox {
     /// The user whose account reaches each sandbox: named at the pairing or by the saved
     /// record, else learned from the first account that can read it.
     owners: Mutex<HashMap<String, i64>>,
-    /// The sandboxes whose account is signed out and that no other account reaches.
+    /// The sandboxes that no account signed in here reaches, while another may.
     unreached: Mutex<HashMap<String, Asked>>,
+    /// The sandboxes that InstaADE deleted.
+    deleted: Mutex<HashSet<String>>,
 }
 
 /// The users who were asked for a sandbox, and when.
@@ -101,15 +103,18 @@ struct Asked {
     at: Instant,
 }
 
-/// How long an answer that no other account reaches a sandbox counts. Its proxy reads it every
-/// 30 seconds, for as long as its own account is signed out.
+/// How long an answer that no account signed in here reaches a sandbox counts, but for the
+/// sandbox's own account. Its proxy asks again and again for as long as an account that may reach
+/// it is signed out: every 30 seconds, or every few when it did not read the sandbox since the
+/// launch.
 const ASK_OTHERS_AGAIN: Duration = Duration::from_secs(600);
 
-/// Why no account reaches the sandbox now, for T3 Code to show.
-fn owner_signed_out(login: Option<&str>) -> String {
-    match login {
+/// Why no account reaches the sandbox now, for T3 Code to show. `owner`: the login of its account,
+/// when that one is signed out.
+fn nobody_reaches_it(owner: Option<&str>) -> String {
+    match owner {
         Some(l) => format!("You are not signed in as {l}. Sign in to that account in InstaADE."),
-        None => "You are not signed in to this sandbox's account in InstaADE.".into(),
+        None => "No account signed in to InstaADE reaches this sandbox. If another account of yours has it, sign in to that one in InstaADE.".into(),
     }
 }
 
@@ -130,6 +135,7 @@ impl Instabox {
             accounts,
             owners: Mutex::new(HashMap::new()),
             unreached: Mutex::default(),
+            deleted: Mutex::default(),
         }
     }
 
@@ -155,6 +161,10 @@ impl Instabox {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn deletes(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.deleted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Whether the same accounts said a short time ago that they do not reach sandbox `id`.
     fn nobody_reaches(&self, id: &str, signed_in: &[Option<i64>]) -> bool {
         self.unreached()
@@ -168,8 +178,12 @@ impl Instabox {
     /// of the workspace the sandbox is in (404), another account that can read it takes it over:
     /// two accounts of one team both reach the team's sandboxes. A 404 means "not yours" as much
     /// as "deleted", so the sandbox is gone only when every account of this computer was told so,
-    /// the owner too: the pairing goes then, and one that is signed out may still reach it.
+    /// the owner too, or when InstaADE deleted it: the pairing goes then. One that is signed out
+    /// may still reach it.
     async fn read(&self, id: &str) -> Result<(Client, Machine), ControlError> {
+        if self.deletes().contains(id) {
+            return Err(ControlError::Gone);
+        }
         let owner = self.owner(id);
         let mut accounts = (self.accounts)();
         accounts.sort_by_key(|a| owner.is_none() || a.user != owner);
@@ -179,28 +193,20 @@ impl Instabox {
             .map(|a| a.user)
             .collect();
         let owner_out = owner.is_some() && !signed_in.contains(&owner);
-        // Whose sign-in may help: the owner's, else that of the first who is signed out.
         let away = accounts
             .iter()
-            .find(|a| {
-                if owner_out {
-                    a.user == owner
-                } else {
-                    a.client.is_none()
-                }
-            })
+            .find(|a| owner_out && a.user == owner)
             .and_then(|a| a.login.clone());
-        if owner_out && self.nobody_reaches(id, &signed_in) {
-            return Err(ControlError::Other(owner_signed_out(away.as_deref())));
-        }
+        // The owner is asked each time: it may reach the sandbox again.
+        let asked = self.nobody_reaches(id, &signed_in);
         let mut all_answered = !accounts.is_empty();
         let mut failure = None;
         for a in accounts {
-            let Some(client) = a.client else {
+            let owns = owner.is_some() && a.user == owner;
+            let Some(client) = a.client.filter(|_| owns || !asked) else {
                 all_answered = false;
                 continue;
             };
-            let owns = owner.is_some() && a.user == owner;
             match client.machine(id).await.map_err(read_failure) {
                 Ok(m) => {
                     if let Some(user) = a.user {
@@ -216,20 +222,20 @@ impl Instabox {
                 }
             }
         }
-        if owner_out && failure.is_none() {
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if all_answered && !owner_out {
+            return Err(ControlError::Gone);
+        }
+        if !asked {
             let asked = Asked {
                 users: signed_in,
                 at: Instant::now(),
             };
             self.unreached().insert(id.to_string(), asked);
         }
-        Err(failure.unwrap_or_else(|| {
-            if all_answered && !owner_out {
-                ControlError::Gone
-            } else {
-                ControlError::Other(owner_signed_out(away.as_deref()))
-            }
-        }))
+        Err(ControlError::Other(nobody_reaches_it(away.as_deref())))
     }
 }
 
@@ -245,6 +251,11 @@ impl Control for Instabox {
 
     fn set_owner(&self, id: &str, user: i64) {
         self.owners().insert(id.to_string(), user);
+        self.unreached().remove(id);
+    }
+
+    fn deleted(&self, id: &str) {
+        self.deletes().insert(id.to_string());
     }
 
     async fn wake(&self, id: &str) -> Result<(), String> {
@@ -370,6 +381,21 @@ impl TokenStore for KeyringTokenStore {
     }
 }
 
+/// Test only: a free port that no listener on port 0 gets, for a record whose proxy starts later.
+/// The systems give those from 32768 up.
+#[cfg(test)]
+pub fn quiet_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let from = 20_000 + (std::process::id() % 100) as u16 * 100;
+    loop {
+        let port = from + NEXT.fetch_add(1, Relaxed) % 2000;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 /// In-memory store, for tests.
 #[derive(Default)]
 pub struct MemoryTokenStore(Mutex<HashMap<String, String>>);
@@ -440,6 +466,8 @@ pub struct Hub {
     running: tokio::sync::Mutex<HashMap<String, Running>>,
     /// Held from the check for a running proxy to its start, so a sandbox gets one proxy.
     starting: tokio::sync::Mutex<()>,
+    /// One `start_saved` at a time, so the keychain does not ask twice for a token it gives.
+    starting_saved: tokio::sync::Mutex<()>,
     /// Held while `keep_ports` rewrites the list, so two writers keep both ports.
     keeping: Mutex<()>,
     /// Test only: a pause after that check, so two pairings meet there.
@@ -464,6 +492,7 @@ impl Hub {
             http: reqwest::Client::new(),
             running: tokio::sync::Mutex::new(HashMap::new()),
             starting: tokio::sync::Mutex::new(()),
+            starting_saved: tokio::sync::Mutex::new(()),
             keeping: Mutex::new(()),
             #[cfg(test)]
             pause_after_check: std::sync::Mutex::new(None),
@@ -485,6 +514,7 @@ impl Hub {
     /// after InstaADE restarts. One whose token or port is gone, or whose bearer session this
     /// start does not allow, is skipped and logged.
     pub async fn start_saved(self: &Arc<Self>) {
+        let _one = self.starting_saved.lock().await;
         let records = self.records();
         // Records saved before the list held every given port.
         if let Err(e) = self.keep_ports(records.iter().map(|r| r.port)) {
@@ -533,6 +563,19 @@ impl Hub {
                 log_warn!("{id}: {e:#}");
             }
         }
+    }
+
+    /// InstaADE deleted sandbox `id`: its proxy ends, and what it kept goes now (`forget`).
+    /// After a quit nobody here would know of the delete.
+    pub async fn deleted(&self, id: &str) {
+        self.control.deleted(id);
+        if let Some(rt) = self.runtime(id).await {
+            // It reads that the sandbox is gone, so it does nothing more for it.
+            let _ = rt.refresh_power().await;
+        } else if !valid_id(id) || !self.dir.join(id).exists() {
+            return;
+        }
+        self.forget(id).await;
     }
 
     /// The runtime of sandbox `id`, if its proxy runs.
@@ -589,7 +632,8 @@ impl Hub {
     }
 
     /// Stops the proxy of a deleted sandbox and removes what it kept: its record, cache, chats,
-    /// images and upstream token.
+    /// images and upstream token. A token that the keychain does not let go stays there: no
+    /// record names it any more, and its sandbox is gone.
     /// Its port stays on the list of given ports, never given to another sandbox: T3 Code keeps
     /// the deleted sandbox's environment under that address and refuses a new sandbox's pairing
     /// there.
@@ -1107,7 +1151,7 @@ mod tests {
         }
     }
 
-    /// Alex and bo on one computer, each with a sandbox. `out` holds who is signed out.
+    /// Alex and bo on one computer, each with a sandbox. The last value holds who is signed out.
     async fn two_people() -> (
         wiremock::MockServer,
         People,
@@ -1176,8 +1220,9 @@ mod tests {
         assert!(control.machine("m_alex").await.is_ok());
         people.machines.lock().unwrap().remove("alex");
         let e = control.machine("m_alex").await.unwrap_err();
+        // Nobody knows that bo has it, so bo is not named.
         assert!(
-            matches!(&e, ControlError::Other(m) if m.contains("signed in as bo")),
+            matches!(&e, ControlError::Other(m) if m.starts_with("No account signed in")),
             "{e:?}"
         );
         // Bo is back and does not have it either.
@@ -1220,7 +1265,7 @@ mod tests {
         assert!(people.starts.lock().unwrap()[1].starts_with("alex "));
     }
 
-    /// The proxy of a sandbox reads it every 30 seconds, also while its account is signed out.
+    /// The proxy of a sandbox reads it on a timer, also while its account is signed out.
     #[tokio::test]
     async fn the_other_accounts_are_not_asked_each_time_for_a_sandbox_they_do_not_reach() {
         let (server, people, control, out) = two_people().await;
@@ -1245,6 +1290,78 @@ mod tests {
         // Its own account is back.
         out.lock().unwrap().clear();
         assert!(control.machine("m_alex").await.is_ok());
+    }
+
+    /// The launch starts the saved proxies, and so do the accounts once they are read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_starts_of_the_saved_proxies_ask_the_keychain_once() {
+        struct Counts(MemoryTokenStore, Mutex<u32>);
+        impl TokenStore for Counts {
+            fn load(&self, id: &str) -> Result<Option<String>, String> {
+                *self.1.lock().unwrap() += 1;
+                // The user takes a moment to answer.
+                std::thread::sleep(Duration::from_millis(200));
+                self.0.load(id)
+            }
+            fn save(&self, id: &str, token: &str) -> Result<(), String> {
+                self.0.save(id, token)
+            }
+            fn remove(&self, id: &str) -> Result<(), String> {
+                self.0.remove(id)
+            }
+        }
+        let (_server, _people, control, _) = two_people().await;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = Arc::new(Counts(MemoryTokenStore::default(), Mutex::new(0)));
+        let r = Record {
+            id: "m_alex".into(),
+            port: quiet_port(),
+            upstream_url: "http://127.0.0.1:9".into(),
+            account: Some(ALEX),
+            ..Record::default()
+        };
+        let d = dir.path().join("m_alex");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(runtime::record_path(&d), serde_json::to_vec(&r).unwrap()).unwrap();
+        let token = r#"{"kind":"bearer","token":"tttttttttttttttttt"}"#;
+        tokens.save("m_alex", token).unwrap();
+        let hub = Hub::new(
+            dir.path().into(),
+            control,
+            tokens.clone(),
+            Tuning::default(),
+            true,
+        );
+        let other = hub.clone();
+        let other = tokio::spawn(async move { other.start_saved().await });
+        hub.start_saved().await;
+        other.await.unwrap();
+        assert!(hub.runtime("m_alex").await.is_some());
+        assert_eq!(*tokens.1.lock().unwrap(), 1);
+    }
+
+    /// Nobody knows whose it is, or its account was told that it does not reach it.
+    #[tokio::test]
+    async fn a_sandbox_nobody_reaches_is_not_asked_for_each_time_while_somebody_is_signed_out() {
+        let (server, people, control, out) = two_people().await;
+        out.lock().unwrap().push("alex");
+        let asked = async || server.received_requests().await.unwrap().len();
+        let nobody = async || {
+            for _ in 0..3 {
+                let e = control.machine("m_team").await.unwrap_err();
+                assert!(e.text().starts_with("No account signed in"));
+            }
+        };
+        nobody().await;
+        assert_eq!(asked().await, 1);
+        // Its own account is asked each time, and reaches it as soon as it is back in the team.
+        control.set_owner("m_team", BO);
+        nobody().await;
+        assert_eq!(asked().await, 4);
+        let bos =
+            |m: &mut HashMap<String, Vec<String>>| m.get_mut("bo").unwrap().push("m_team".into());
+        bos(&mut people.machines.lock().unwrap());
+        assert!(control.machine("m_team").await.is_ok());
     }
 
     #[tokio::test]
@@ -1298,6 +1415,9 @@ mod tests {
         out.lock().unwrap().clear();
         rt.refresh_power().await.unwrap();
         assert_eq!(rt.power(), runtime::Power::Stopped);
+        hub.control.wake("m_alex").await.unwrap();
+        let starts = people.starts.lock().unwrap().clone();
+        assert!(matches!(&starts[..], [s] if s.starts_with("alex ") && s.ends_with(" m_alex")));
         // Deleted by its owner: only now it goes.
         people.machines.lock().unwrap().remove("alex");
         until("alex's goes", || record("m_alex").is_none()).await;

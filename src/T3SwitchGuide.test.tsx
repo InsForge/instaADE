@@ -19,6 +19,7 @@ import App from "./App";
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   invoke.mockReset();
 });
 

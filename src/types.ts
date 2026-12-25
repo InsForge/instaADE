@@ -284,7 +284,8 @@ export interface AccountView {
   /** signedOut: its session ended, until the user signs in again or removes it. unread: the
    * keychain did not give its saved sign-in, which is still there. */
   status: "signedIn" | "signedOut" | "starting" | "unread";
-  /** Something waits for the user there: an error, or a next step in an ADE. */
+  /** Something waits for the user there: an error, a next step in an ADE, or a sign-in the
+   * keychain did not give. */
   attention: boolean;
 }
 

@@ -16,8 +16,10 @@ const invoke = <T,>(command: string, args?: Record<string, unknown>): Promise<T>
  * Thin wrappers over the Tauri commands. Rejections are ErrorView objects.
  *
  * `account` is the account whose screen the command comes from (`state.accountId`). The back end
- * may show another one by the time the command runs, and must not take it for that one. A command
- * about a sandbox needs none: the sandbox says whose it is.
+ * may show another one by the time the command runs, and must not take it for that one. For
+ * `signOut` and `switchAccount` it is the account to sign out or to show. A command about a
+ * sandbox needs none: the sandbox says whose it is. When two accounts share it, that is the one
+ * that shows.
  */
 export type Agent = "claude" | "codex";
 export type McpClient = "claudeCode" | "codex";

@@ -126,6 +126,8 @@ pub trait Control: Send + Sync {
     }
     /// From here on, `user`'s account reaches sandbox `id`.
     fn set_owner(&self, _id: &str, _user: i64) {}
+    /// Sandbox `id` was deleted on this computer, so no account is asked for it any more.
+    fn deleted(&self, _id: &str) {}
 }
 
 /// What InstaADE keeps of a sandbox paired through the proxy, in `record.json`. No secret:
