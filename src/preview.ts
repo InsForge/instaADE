@@ -187,8 +187,8 @@ function showAccount(id: string) {
   state = { ...next, startAtLogin, oldApp, accounts };
 }
 
-/** The sample sign-in. The first account comes back with the sample data. Another one shows a
- * sample code and link, then comes in with an empty list. */
+/** The sample sign-in. After the last sign-out it brings the sample data back. Another account
+ * shows a sample code and link, then comes in with an empty list. */
 async function previewSignIn() {
   const { accountId } = state;
   const first = !state.accounts.length;
@@ -206,10 +206,11 @@ async function previewSignIn() {
 
 function previewSignOut(id: string) {
   const accounts = state.accounts.filter((a) => a.id !== id);
+  const { accountId, startAtLogin, oldApp } = state;
   // The sample data again, so nothing half done is left. The next steps belong to the account,
   // as in the app.
-  if (!accounts.length) state = { ...sample, startAtLogin: state.startAtLogin, oldApp: state.oldApp, signedIn: false, login: null, nextSteps: [], github: [] };
-  else if (id === state.accountId) showAccount(accounts[0].id);
+  if (!accounts.length) state = { ...sample, accountId, startAtLogin, oldApp, signedIn: false, login: null, nextSteps: [], github: [] };
+  else if (id === accountId) showAccount(accounts[0].id);
   state = { ...state, accounts };
 }
 
