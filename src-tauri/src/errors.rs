@@ -76,8 +76,9 @@ impl ErrorView {
         }
     }
 
+    /// Not an answer of the server, whatever code that has.
     pub fn is_no_connection(&self) -> bool {
-        self.code.as_deref() == Some("network")
+        *self == Self::no_connection()
     }
 
     /// An error of `anyhow` for the screen: `no_connection` when it got no answer
@@ -225,6 +226,8 @@ mod tests {
                 (ErrorKind::Api, Some("network"))
             );
         }
+        assert!(ErrorView::from(no_answer()).is_no_connection());
+        assert!(!ErrorView::from(api_err(503, "network")).is_no_connection());
         // An answer from the server keeps its own message.
         assert_eq!(ErrorView::from(api_err(503, "http_503")).message, "msg");
     }

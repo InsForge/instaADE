@@ -674,14 +674,14 @@ impl Accounts {
     }
 
     /// Reads the saved sign-ins and refreshes every account from here on. Returns once each was
-    /// read and refreshed once, and the Amp orbs provider of the hidden ones was read.
+    /// read and refreshed once.
     pub async fn start(&self) {
         let _ = self.started.set(());
         let ids: Vec<String> = self.lock().slots.iter().map(|s| s.id.clone()).collect();
         for id in &ids {
             self.run_timer(id);
         }
-        // Runs while the keychain asks about an account too: the others work already.
+        // `start_one` makes the first check of each account.
         let me = self.me.clone();
         tokio::spawn(async move {
             loop {
@@ -699,7 +699,6 @@ impl Accounts {
             }
         };
         tokio::join!(self.read(self.cores()), main);
-        self.check_hidden_orbs().await;
     }
 
     /// Asks the keychain again for every sign-in it did not give, once it is unlocked.
@@ -711,12 +710,20 @@ impl Accounts {
         self.read(cores).await;
     }
 
+    /// `Core::start`. The Amp orbs provider of an account that is hidden is read next, and nobody
+    /// waits for that, nor does it wait for the other accounts.
+    async fn start_one(me: Weak<Accounts>, core: Arc<Core>) {
+        core.start().await;
+        tokio::spawn(async move {
+            if let Some(accounts) = me.upgrade() {
+                accounts.check_orbs_if_hidden(&core).await;
+            }
+        });
+    }
+
     /// Reads the saved sign-ins of `cores`.
     async fn read(&self, cores: Vec<Arc<Core>>) {
-        let start = |c: &Arc<Core>| {
-            let c = c.clone();
-            tokio::spawn(async move { c.start().await })
-        };
+        let start = |c: &Arc<Core>| tokio::spawn(Self::start_one(self.me.clone(), c.clone()));
         for s in cores.iter().map(start).collect::<Vec<_>>() {
             let _ = s.await;
         }
@@ -738,7 +745,7 @@ impl Accounts {
         };
         self.run_timer(MAIN);
         if !main.state().keychain_refused {
-            main.start().await;
+            Self::start_one(self.me.clone(), main.clone()).await;
         }
         if main.glance().signed_in {
             main.start_t3_proxies().await;
@@ -803,11 +810,14 @@ impl Accounts {
     /// that account is in, which renews its instabox key in time. The UI reads the one of the
     /// account it shows. A provider that does not run is not asked, so nothing wakes.
     async fn check_hidden_orbs(&self) {
-        let shown = self.shown();
         for core in self.cores() {
-            if !Arc::ptr_eq(&core, &shown) && core.glance().signed_in {
-                let _ = core.orbs_refresh().await;
-            }
+            self.check_orbs_if_hidden(&core).await;
+        }
+    }
+
+    async fn check_orbs_if_hidden(&self, core: &Arc<Core>) {
+        if !Arc::ptr_eq(core, &self.shown()) && core.glance().signed_in {
+            let _ = core.orbs_refresh().await;
         }
     }
 
@@ -1340,7 +1350,8 @@ impl Accounts {
     }
 
     /// `Core::install_signed_in` in entry `id`, which `accounts.json` names first: nothing would
-    /// know what the keychain has there if the app quits meanwhile.
+    /// know what the keychain has there if the app quits meanwhile. So a sign-in that the file
+    /// cannot name is an error. Every launch looks in `main`, whatever the file says.
     fn install(&self, id: &str, core: &Arc<Core>, session: Session, since: u64) -> Res<()> {
         let arriving = |g: &mut Inner, on| {
             if let Some(s) = g.slot_mut(id) {
@@ -1350,9 +1361,16 @@ impl Accounts {
         {
             let mut g = self.lock();
             arriving(&mut g, true);
-            if self.save(&mut g).is_some() {
-                // The next state says what is wrong.
+            // The user is told now, also when they were told before.
+            g.unsaved = None;
+            if let Some(e) = self.save(&mut g) {
                 g.unsaved = None;
+                let named = |s: &Saved| s.accounts.iter().any(|a| a.id == id);
+                if id != MAIN && !g.saved.as_ref().is_some_and(named) {
+                    arriving(&mut g, false);
+                    return Err(ErrorView::other(e));
+                }
+                // Else the next state says what is wrong.
             }
         }
         let session = session.stored_in((self.parts.tokens)(id));
@@ -2368,14 +2386,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_list_that_could_not_be_written_is_tried_again_with_the_next_state() {
         let c = Computer::new().await;
-        let a = c.launch_signed_in().await;
-        c.sign_in(&a, ALEX).await.unwrap();
-        a.add().await.unwrap();
+        let a = c.two().await;
         // A folder stands where the new file goes first.
         let blocked = c.file().with_extension("tmp");
         std::fs::create_dir(&blocked).unwrap();
-        approve(&c, &a, BO).await.unwrap();
-        assert_eq!(c.saved_ids(), [MAIN]);
+        a.switch(MAIN).await.unwrap();
+        assert_ne!(c.saved().shown.as_deref(), Some(MAIN));
         let says = || {
             let e = a.state().error.map(|e| e.message).unwrap_or_default();
             e.contains("Could not save the list of accounts")
@@ -2389,7 +2405,37 @@ pub(crate) mod tests {
         a.shown().settle(Ok(())).unwrap();
         a.shown().refresh(true).await;
         a.send(Some(MAIN));
-        assert_eq!(c.saved_ids().len(), 2);
+        assert_eq!(c.saved().shown.as_deref(), Some(MAIN));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_the_list_cannot_name_leaves_nothing_in_the_keychain() {
+        let c = Computer::new().await;
+        let blocked = c.file().with_extension("tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        // Every launch finds the one in `main`.
+        let a = c.launch_signed_in().await;
+        approve(&c, &a, ALEX).await.unwrap();
+        a.add().await.unwrap();
+        let id = a.state().account_id;
+        for _ in 0..2 {
+            let e = approve(&c, &a, BO).await.unwrap_err();
+            assert!(e.message.contains("Could not save the list of accounts"));
+            assert_eq!(list(&a), ["alex SignedIn"]);
+            assert_eq!(c.tokens_of(&id).load(), Ok(None));
+            until("bo's session ends", || c.sessions_of(BO) == 0).await;
+        }
+        std::fs::remove_dir(&blocked).unwrap();
+        approve(&c, &a, BO).await.unwrap();
+        assert_eq!(c.saved_ids(), [MAIN, id.as_str()]);
+        // One that the file names already can sign in again while it cannot be written.
+        std::fs::create_dir(&blocked).unwrap();
+        c.end(BO);
+        a.shown().refresh(true).await;
+        until("bo is signed out", || !a.state().signed_in).await;
+        a.lock().saved.as_mut().unwrap().shown = None;
+        approve(&c, &a, BO).await.unwrap();
+        assert_eq!(list(&a), ["alex SignedIn", "*bo SignedIn"]);
     }
 
     #[tokio::test]
@@ -3764,6 +3810,31 @@ pub(crate) mod tests {
             assert_eq!(tokens.load("m-alex").unwrap().is_none(), removes);
             alex.refresh(true).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_orbs_provider_of_a_hidden_account_is_read_before_the_launch_ends() {
+        let c = Computer::new().await;
+        c.world.0.lock().unwrap().providers = true;
+        drop(c.two().await);
+        let a = c.launch();
+        // What asks who is in `main` waits, as while the keychain shows its dialog.
+        let _asks = a.main.lock().await;
+        let starts = tokio::spawn({
+            let a = a.clone();
+            async move { a.start().await }
+        });
+        let alex = a.named(MAIN).unwrap();
+        // It looks for the ADEs on this computer first, which can take a while.
+        let read = async {
+            while alex.state().orbs.provider_id.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+        read.expect("alex's orbs provider is read");
+        assert!(!starts.is_finished());
+        starts.abort();
     }
 
     /// The real `start`, with its search for the ADEs and its timers.
