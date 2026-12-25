@@ -10,15 +10,21 @@ import unfold from "./assets/main-view/unfold.svg";
 type Accounts = Pick<AppState, "accounts" | "accountId">;
 
 /** The login, or what stands for it until the server named the user. */
-const nameOf = (a: AccountView) => a.login ?? (a.status === "signedOut" ? "Unknown account" : "Signed in");
+const nameOf = (a: AccountView) => a.login ?? (a.status === "signedOut" || a.status === "unread" ? "Unknown account" : "Signed in");
 /** None while a new account signs in. */
 const shownIn = (s: Accounts) => s.accounts.find((a) => a.id === s.accountId);
+/** Whom the keychain signs in there, after "to". */
+const signThemIn = (s: Accounts) => {
+  const login = shownIn(s)?.login;
+  return login ? `sign in ${login}` : "sign you in";
+};
 const ADD = "add";
 
 /** What the list says of an account beside its name; null: nothing to say. */
 function statusOf(a: AccountView, shown: boolean): string | null {
   if (a.status === "signedOut") return "Signed out";
   if (a.status === "starting") return "Starting";
+  if (a.status === "unread") return "Needs the keychain";
   // An error or a next step in the account on the screen shows by itself.
   return a.attention && !shown ? "Needs you" : null;
 }
@@ -147,8 +153,9 @@ export function AccountsSection({ state, run }: { state: Accounts; run: Run }) {
 }
 
 /** What the sign-in is for, when it is not the first one on this computer. */
-export function signInPurpose(state: Accounts): string | null {
+export function signInPurpose(state: Accounts & Pick<AppState, "keychainRefused">): string | null {
   const own = shownIn(state);
+  if (state.keychainRefused) return `InstaADE needs the keychain to ${signThemIn(state)}. Unlock it, then try again.`;
   if (own) return own.login ? `You are signed out of ${own.login}.` : null;
   return state.accounts.length ? "Add another account. The others stay signed in." : null;
 }
@@ -161,19 +168,18 @@ function Switches({ accounts, run }: { accounts: AccountView[]; run: Run }) {
   ));
 }
 
-/** While the saved sign-in of the account on the screen is not read yet: the way to those that
- * are ready. It shows after a second (styles.css), so a start does not flash it. */
+/** While the saved sign-in of the account on the screen is not read yet: why, and the way to
+ * those that wait for nothing. It shows after a second (styles.css), so a start does not flash
+ * it. */
 export function StartingExits({ state, run }: { state: Accounts; run: Run }) {
-  const own = shownIn(state);
-  const ready = state.accounts.filter((a) => a.id !== state.accountId && a.status !== "starting");
-  if (!ready.length) return null;
+  const others = state.accounts.filter((a) => a.id !== state.accountId && a.status !== "starting");
   return (
     <div className="setup starting" data-tauri-drag-region>
       <div className="sign-in">
         <p className="sign-in-code" role="status">
-          InstaADE waits for the keychain to give it the sign-in{own?.login ? ` of ${own.login}` : ""}.
+          InstaADE waits for the keychain to {signThemIn(state)}.
         </p>
-        <Switches accounts={ready} run={run} />
+        <Switches accounts={others} run={run} />
       </div>
     </div>
   );
@@ -194,9 +200,11 @@ export function SignInExits({ state, run }: { state: Accounts; run: Run }) {
   return (
     <>
       <Switches accounts={others} run={run} />
-      <button className="btn" title={nameOf(own)} onClick={() => run(() => signOut(own.id))}>
-        <span className="selection-label">Remove {nameOf(own)}</span>
-      </button>
+      {own.status === "signedOut" && (
+        <button className="btn" title={nameOf(own)} onClick={() => run(() => signOut(own.id))}>
+          <span className="selection-label">Remove {nameOf(own)}</span>
+        </button>
+      )}
     </>
   );
 }

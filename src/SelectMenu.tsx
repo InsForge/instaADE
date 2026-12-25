@@ -52,11 +52,15 @@ export default function SelectMenu({ label, value, options, onChange, children, 
       if (!trigger.current?.contains(node) && !menu.current?.contains(node)) setOpen(false);
     };
     const resize = () => setLayoutVersion((version) => version + 1);
+    // The popover hides with it, and comes back without the menu.
+    const blur = () => setOpen(false);
     document.addEventListener('pointerdown', outside);
     window.addEventListener('resize', resize);
+    window.addEventListener('blur', blur);
     return () => {
       document.removeEventListener('pointerdown', outside);
       window.removeEventListener('resize', resize);
+      window.removeEventListener('blur', blur);
     };
   }, [open]);
 
@@ -92,7 +96,7 @@ export default function SelectMenu({ label, value, options, onChange, children, 
     <button ref={trigger} type="button" role="combobox" className={className}
       aria-label={label} aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? id : undefined}
       aria-activedescendant={open ? `${id}-${active}` : undefined}
-      title={options[selected]?.label} onKeyDown={keyDown} onBlur={(event) => {
+      title={open ? undefined : options[selected]?.label} onKeyDown={keyDown} onBlur={(event) => {
         if (event.relatedTarget && !menu.current?.contains(event.relatedTarget)) setOpen(false);
       }}
       onClick={() => open ? setOpen(false) : show()}>

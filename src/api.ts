@@ -35,6 +35,8 @@ export const switchAccount = (account: string) => invoke<void>("switch_account",
 export const addAccount = () => invoke<void>("add_account");
 /** Cancel on that sign-in: back to the account that showed before. */
 export const cancelAddAccount = () => invoke<void>("cancel_add_account");
+/** Asks the keychain again for the sign-ins it did not give. */
+export const readSignIns = () => invoke<void>("read_sign_ins");
 export const switchOrg = (account: string, orgId: string) => invoke<void>("switch_org", { account, orgId });
 export const createSandbox = (account: string, a: {
   name: string;

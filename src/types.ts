@@ -281,8 +281,9 @@ export interface AccountView {
   /** Its id on this computer, not a user id. */
   id: string;
   login: string | null;
-  /** signedOut: its session ended, until the user signs in again or removes it. */
-  status: "signedIn" | "signedOut" | "starting";
+  /** signedOut: its session ended, until the user signs in again or removes it. unread: the
+   * keychain did not give its saved sign-in, which is still there. */
+  status: "signedIn" | "signedOut" | "starting" | "unread";
   /** Something waits for the user there: an error, or a next step in an ADE. */
   attention: boolean;
 }
@@ -298,6 +299,9 @@ export interface AppState {
   /** From launch until the back end has read the saved sign-in: signedIn is not known yet, so
    * neither the sign-in nor the list shows. */
   starting: boolean;
+  /** The keychain did not give the saved sign-in, which is still there: it is locked, or its
+   * dialog was closed. */
+  keychainRefused: boolean;
   login: string | null;
   signInCode: string | null;
   /** The page the sign-in opened, while it waits. */

@@ -141,6 +141,9 @@ function Popover({ state, pending, onPending, agents, setAgents, picker, tip, st
       e.stopPropagation();
     } else clicked.current = true;
   };
+  useEffect(() => {
+    clicked.current = false;
+  }, [state?.starting, state?.signedIn]);
 
   // Escape hides the popover, as a click elsewhere does, also while a new next step holds it
   // open. An open menu or dialog takes Escape first; on the sign-in screen, none shows.
@@ -279,7 +282,8 @@ function Popover({ state, pending, onPending, agents, setAgents, picker, tip, st
 
   // Until the back end has read the saved sign-in, such as at the restart after an update, the
   // popover stays empty: signedIn is not known yet, so the sign-in would flash. An account whose
-  // sign-in takes long, such as while the keychain asks the user, leaves a way to the others.
+  // sign-in takes long, such as while the keychain asks the user, says so and leaves a way to the
+  // others.
   if (!state || state.starting) {
     return (
       <main className="popover" ref={root} onClickCapture={onClickCapture}>

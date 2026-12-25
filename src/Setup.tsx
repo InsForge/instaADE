@@ -1,4 +1,4 @@
-import { signIn } from "./api";
+import { readSignIns, signIn } from "./api";
 import { SignInExits, SignInLink, signInPurpose } from "./Accounts";
 import type { Run } from "./common";
 import type { AppState } from "./types";
@@ -8,7 +8,9 @@ import github from "./assets/sign-in/github.svg";
 import google from "./assets/sign-in/google.svg";
 
 /** Sign-in. An ADE is never asked for here: AdePicker asks once, after sign-in. */
-export default function Setup({ state, run }: { state: Pick<AppState, "signInCode" | "signInUrl" | "accounts" | "accountId" | "update">; run: Run }) {
+export default function Setup({ state, run }: { state: Pick<AppState, "signInCode" | "signInUrl" | "accounts" | "accountId" | "keychainRefused" | "update">; run: Run }) {
+  // A saved sign-in that can still be read goes before a new one.
+  const provider = `btn sign-in-provider${state.keychainRefused ? "" : " primary"}`;
   // Sign-in has no bar: its empty space drags the window. Its text and buttons do not.
   return (
     <div className="setup" data-tauri-drag-region>
@@ -20,13 +22,18 @@ export default function Setup({ state, run }: { state: Pick<AppState, "signInCod
         <p className="muted">{signInPurpose(state) ?? "Run any ADE on an InstaBox Sandbox."}</p>
       </div>
       <div className="sign-in">
-        <button className="btn primary sign-in-provider" onClick={() => run(() => signIn(state.accountId, "github"))}>
+        {state.keychainRefused && (
+          <button className="btn primary lg" onClick={() => run(() => readSignIns())}>
+            Try again
+          </button>
+        )}
+        <button className={provider} onClick={() => run(() => signIn(state.accountId, "github"))}>
           <span className="sign-in-provider-label">
-            <img src={github} alt="" />
+            <img className="sign-in-github" src={github} alt="" />
             Sign in with GitHub
           </span>
         </button>
-        <button className="btn primary sign-in-provider" onClick={() => run(() => signIn(state.accountId, "google"))}>
+        <button className={provider} onClick={() => run(() => signIn(state.accountId, "google"))}>
           <span className="sign-in-provider-label">
             <img src={google} alt="" />
             Sign in with Google

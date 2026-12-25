@@ -11,6 +11,7 @@
   ],
   "signedIn": true,
   "starting": false,
+  "keychainRefused": false,
   "login": "alex",
   "signInCode": null,
   "signInUrl": null,

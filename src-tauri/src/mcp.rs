@@ -74,7 +74,8 @@ impl KeyringKeyStore {
 
 impl KeyStore for KeyringKeyStore {
     fn load(&self) -> std::result::Result<Option<String>, String> {
-        match self.entry()?.get_password() {
+        let entry = self.entry()?;
+        match crate::in_keychain(|| entry.get_password()) {
             Ok(k) => Ok(Some(k)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
@@ -82,11 +83,13 @@ impl KeyStore for KeyringKeyStore {
     }
 
     fn save(&self, key: &str) -> std::result::Result<(), String> {
-        self.entry()?.set_password(key).map_err(|e| e.to_string())
+        let entry = self.entry()?;
+        crate::in_keychain(|| entry.set_password(key)).map_err(|e| e.to_string())
     }
 
     fn clear(&self) -> std::result::Result<(), String> {
-        match self.entry()?.delete_credential() {
+        let entry = self.entry()?;
+        match crate::in_keychain(|| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
