@@ -76,6 +76,8 @@ You need macOS, Windows (x64), or Linux (x64 or arm64), an [instabox](https://in
 
 All accounts stay signed in and keep running, whichever one shows. A switch changes only what the popover shows. Installs go on, SSH hosts and `ssh` logins keep working, and your ADEs stay connected to the sandboxes of every account, with no new setup. **Needs you** on an account means that an error or a next step waits there.
 
+Several accounts are for work that must stay separate, such as a personal and a company account. Each keeps its own plan and limits. The [instabox terms](https://instabox.sh/terms) (section 2b) do not allow more accounts to get more out of the free plan.
+
 **Sign out** in Settings ends one account and removes only its own SSH hosts and tokens. For how it works, see [Several accounts](docs/ades.md#several-accounts) in the ADE guide.
 
 ## Supported ADEs
