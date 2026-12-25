@@ -2000,10 +2000,9 @@ impl Core {
             signed_in: s.signed_in,
             starting: s.starting,
             unread: s.starting || i.refused,
-            attention: s.signed_in
-                && (s.error.is_some()
-                    || step
-                    || s.progress.as_ref().is_some_and(|p| p.error.is_some())),
+            attention: s.error.is_some()
+                || step
+                || s.progress.as_ref().is_some_and(|p| p.error.is_some()),
         }
     }
 
@@ -2073,8 +2072,15 @@ impl Core {
 
     /// Ends this account since its user is here in another entry too, which keeps the user's SSH
     /// hosts. What this one saved goes, and its session ends on the server.
-    pub fn merge_away(&self) {
-        self.transition(None, Next::Merged);
+    pub fn merge_away(&self) -> Res<()> {
+        self.end(Next::Merged)
+    }
+
+    fn end(&self, next: Next) -> Res<()> {
+        match self.transition(None, next) {
+            Some(Changed { error: Some(e), .. }) => Err(ErrorView::other(e)),
+            _ => Ok(()),
+        }
     }
 
     /// Whether `INSTABOX_API_KEY` is the sign-in of this account.
@@ -3052,10 +3058,7 @@ impl Core {
     /// token it had, and never refreshes for that. The state clears even when a store
     /// fails; the first failure is returned and shown.
     pub async fn sign_out(&self) -> Res<()> {
-        match self.transition(None, Next::Nobody) {
-            Some(Changed { error: Some(e), .. }) => Err(ErrorView::other(e)),
-            _ => Ok(()),
-        }
+        self.end(Next::Nobody)
     }
 
     pub fn switch_org(&self, org_id: &str) -> Res<()> {

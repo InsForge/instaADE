@@ -426,6 +426,8 @@ pub struct Accounts {
     /// Held through a whole change of the list, before `inner`. Never held while the server is
     /// asked, so a switch does not wait for the network.
     changes: tokio::sync::Mutex<()>,
+    /// One `add_mcp` at a time: the accounts share the clients' configs.
+    mcp: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
     /// `start` ran: a new account gets its timer at once.
     started: OnceLock<()>,
@@ -468,6 +470,7 @@ impl Accounts {
             parts,
             me: me.clone(),
             changes: tokio::sync::Mutex::new(()),
+            mcp: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner {
                 slots: Vec::new(),
                 shown,
@@ -679,6 +682,7 @@ impl Accounts {
     /// of the account that added it, so another account is told whose it is.
     pub async fn add_mcp(&self, id: &str, client: McpClient) -> Res<()> {
         let core = self.named(id)?;
+        let _one = self.mcp.lock().await;
         let used = core.mcp_key_in(client).await;
         if used.is_some() && core.mcp_key().await != used {
             for other in self.cores() {
@@ -771,12 +775,15 @@ impl Accounts {
             if shows && self.show(&keep).is_err() {
                 return;
             }
-            let Some(slot) = self.lock().take(&go) else {
+            let Some(mut slot) = self.lock().take(&go) else {
                 return;
             };
-            // What `main` saved is not of the user the key signed in.
-            if !slot.core.uses_api_key() {
-                slot.core.merge_away();
+            // What `main` saved is not of the user the key signed in. An entry that the keychain
+            // does not let go stays in the list, so the next launch ends it.
+            if !slot.core.uses_api_key() && slot.core.merge_away().is_err() {
+                slot.unended = true;
+                self.lock().slots.push(slot);
+                self.run_timer(&go);
             }
             self.send(None);
         }
@@ -1350,6 +1357,7 @@ pub(crate) mod tests {
     struct Lockable {
         store: Arc<MemoryStore>,
         locked: Arc<AtomicBool>,
+        keeps: Arc<AtomicBool>,
         asks: Arc<AtomicBool>,
     }
 
@@ -1373,6 +1381,9 @@ pub(crate) mod tests {
             self.open()?.save(tokens)
         }
         fn clear(&self) -> Result<(), String> {
+            if self.keeps.load(SeqCst) {
+                return Err("the keychain keeps it".into());
+            }
             self.open()?.clear()
         }
     }
@@ -1388,6 +1399,8 @@ pub(crate) mod tests {
         connected: Arc<MemoryConnectedStore>,
         /// The keychain does not open.
         locked: Arc<AtomicBool>,
+        /// The keychain deletes nothing.
+        keeps: Arc<AtomicBool>,
         /// The keychain asks the user, who has not answered.
         asks: Arc<AtomicBool>,
         /// `INSTABOX_API_KEY` is set.
@@ -1416,6 +1429,7 @@ pub(crate) mod tests {
                 ssh: Arc::default(),
                 connected: Arc::default(),
                 locked: Arc::default(),
+                keeps: Arc::default(),
                 asks: Arc::default(),
                 api_key: AtomicBool::default(),
                 with_host: Mutex::default(),
@@ -1453,7 +1467,7 @@ pub(crate) mod tests {
             let popped = self.popped.clone();
             let got = self.got.clone();
             let (tokens, locked) = (self.tokens.clone(), self.locked.clone());
-            let asks = self.asks.clone();
+            let (keeps, asks) = (self.keeps.clone(), self.asks.clone());
             Accounts::new(Parts {
                 base: self.base.clone(),
                 file: self.file(),
@@ -1483,6 +1497,7 @@ pub(crate) mod tests {
                     Arc::new(Lockable {
                         store: tokens.lock().unwrap().entry(id.into()).or_default().clone(),
                         locked: locked.clone(),
+                        keeps: keeps.clone(),
                         asks: asks.clone(),
                     })
                 }),
@@ -2005,6 +2020,13 @@ pub(crate) mod tests {
         assert_eq!((s.login.as_deref(), s.error.as_ref()), (Some("bo"), None));
         let marks: Vec<bool> = s.accounts.iter().map(|v| v.attention).collect();
         assert_eq!(marks, [true, false]);
+        // So does one of an account that is signed out, as of a sign-in that failed there.
+        c.end(ALEX);
+        alex.refresh(true).await;
+        until("alex is signed out", || !alex.glance().signed_in).await;
+        assert!(a.state().accounts.iter().all(|v| !v.attention));
+        let _ = alex.settle::<()>(Err(ErrorView::other("the sign-in failed")));
+        assert!(a.state().accounts[0].attention);
         // Every state the UI got has a higher number than the one before.
         let seqs: Vec<u64> = c.got.lock().unwrap().iter().map(|s| s.seq).collect();
         assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
@@ -2239,6 +2261,33 @@ pub(crate) mod tests {
         until("one session is left", || c.sessions_of(BO) == 1).await;
     }
 
+    /// How many accounts refresh on their timer.
+    fn timers(a: &Accounts) -> usize {
+        let runs = |s: &&Slot| s.timer.as_ref().is_some_and(|t| !t.is_finished());
+        a.lock().slots.iter().filter(runs).count()
+    }
+
+    #[tokio::test]
+    async fn a_second_entry_the_keychain_does_not_let_go_stays_until_it_can_be_ended() {
+        let c = Computer::new().await;
+        let a = c.two().await;
+        let bo = id_of(&a, "bo");
+        drop(a);
+        c.sign_in_main(BO);
+        c.keeps.store(true, SeqCst);
+        let a = c.launch();
+        a.start().await;
+        until("the second one is out", || {
+            list(&a) == ["*bo SignedIn", "bo SignedOut"]
+        })
+        .await;
+        assert_eq!(timers(&a), 2, "it can be signed in to again");
+        c.keeps.store(false, SeqCst);
+        let a = c.launch_signed_in().await;
+        until("bo is there once", || list(&a) == ["*bo SignedIn"]).await;
+        assert!(c.tokens_of(&bo).load().unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn an_account_found_at_launch_knows_what_is_known_of_this_computer() {
         let c = Computer::new().await;
@@ -2277,7 +2326,7 @@ pub(crate) mod tests {
         // `INSTABOX_API_KEY` of bo, in `main`, whose saved sign-in is alex's.
         let key = c.world.0.lock().unwrap().give(BO).access_token;
         let main = a.of_sandbox("m-alex").unwrap();
-        main.merge_away();
+        main.merge_away().unwrap();
         let session = Session::load_from(&c.base, Some(key), c.tokens_of(MAIN)).unwrap();
         main.install_session(session, main.account());
         let alex = c.world.0.lock().unwrap().give(ALEX);
@@ -2394,6 +2443,13 @@ pub(crate) mod tests {
         a.add_mcp(&bo, McpClient::Codex).await.unwrap();
         std::fs::write(&config, alexs).unwrap();
         refused().await;
+        // Both at once: one adds it, and the other is told.
+        std::fs::remove_file(&config).unwrap();
+        let (alex, bo) = tokio::join!(
+            a.add_mcp(MAIN, McpClient::Codex),
+            a.add_mcp(&bo, McpClient::Codex)
+        );
+        assert!(alex.is_ok() != bo.is_ok(), "{alex:?} {bo:?}");
     }
 
     #[tokio::test]
@@ -2840,12 +2896,7 @@ pub(crate) mod tests {
         let a = c.launch();
         a.start().await;
         assert_eq!(list(&a), ["alex SignedIn", "*bo SignedIn"]);
-        let timers = || {
-            let g = a.lock();
-            let runs = |s: &&Slot| s.timer.as_ref().is_some_and(|t| !t.is_finished());
-            g.slots.iter().filter(runs).count()
-        };
-        assert_eq!(timers(), 2);
+        assert_eq!(timers(&a), 2);
         let alex = a.named(MAIN).unwrap();
         until("alex's orbs provider is read", || {
             alex.state().orbs.provider_id.is_some()
@@ -2853,7 +2904,7 @@ pub(crate) mod tests {
         .await;
         a.sign_out(MAIN).await.unwrap();
         a.add().await.unwrap();
-        assert_eq!(timers(), 2);
+        assert_eq!(timers(&a), 2);
         // The next launch has a locked keychain, so nobody knows who is in `main` either.
         c.locked.store(true, SeqCst);
         let a = c.launch();

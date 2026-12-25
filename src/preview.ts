@@ -209,6 +209,7 @@ function previewSignOut(id: string) {
   // The next steps belong to the account, as in the app.
   if (!accounts.length) state = { ...state, signedIn: false, login: null, nextSteps: [], github: [] };
   else if (id === state.accountId) showAccount(accounts[0].id);
+  parked.delete(id);
   state = { ...state, accounts };
 }
 
@@ -218,11 +219,14 @@ function previewAddAccount() {
   state = { ...sampleAccount(`preview-${++accountsMade}`, []), login: null, signedIn: false };
 }
 
-/** Waits `ms`, and until the account it began in shows again: `state` is of the one that shows. */
+/** Waits `ms`, and until the account it began in shows again: `state` is of the one that shows.
+ * Once that account signed out, the command ends, as in the app. */
 async function later(ms: number) {
   const { accountId } = state;
-  do await new Promise((r) => setTimeout(r, ms));
-  while (state.accountId !== accountId);
+  do {
+    await new Promise((r) => setTimeout(r, ms));
+    if (state.accountId !== accountId && !parked.has(accountId)) throw { kind: "other", message: "The account changed. Nothing was done." };
+  } while (state.accountId !== accountId);
 }
 
 const listeners = new Set<(s: AppState) => void>();
@@ -255,8 +259,8 @@ async function previewGithubSignIn(id: string) {
   setGithub(id, { status: "starting" });
   await later(600);
   setGithub(id, { status: "signing", code: SAMPLE_CODE, url: "https://github.com/login/device", copied: true });
-  const cancelled = await new Promise<boolean>((resolve) => {
-    void later(AUTHORIZE_MS).then(() => resolve(false));
+  const cancelled = await new Promise<boolean>((resolve, reject) => {
+    later(AUTHORIZE_MS).then(() => resolve(false), reject);
     cancels.set(id, () => resolve(true));
   });
   cancels.delete(id);
