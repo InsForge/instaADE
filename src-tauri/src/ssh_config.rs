@@ -187,6 +187,12 @@ pub fn remove_host(home: &Path, id: &str) -> Result<bool> {
     remove_where(home, |b| b.id == id).map(|n| n > 0)
 }
 
+/// `remove_host`, only while the host names the instabox account `account`: another account may
+/// have written its own meanwhile, for a sandbox of a workspace both are in.
+pub fn remove_own_host(home: &Path, id: &str, account: i64) -> Result<bool> {
+    remove_where(home, |b| b.id == id && b.account == Some(account)).map(|n| n > 0)
+}
+
 /// Removes the hosts of the instabox account `account`: those that name it, and those that
 /// name no account whose sandbox is in `listed`, the account's sandboxes. Hosts of other
 /// accounts stay. Returns how many went.
@@ -993,6 +999,19 @@ Host instabox-dev-1
     fn a_user_part_without_a_final_newline_keeps_it() {
         user_part_survives("\nHost mine\n  User me");
         user_part_survives("Host mine\r\n  User me");
+    }
+
+    #[test]
+    fn a_host_that_another_account_wrote_meanwhile_stays() {
+        let home = tempfile::tempdir().unwrap();
+        for wrote in [Some(8), None] {
+            write_host(home.path(), "m1", "dev", &tok("ibssh_a"), wrote).unwrap();
+            assert!(!remove_own_host(home.path(), "m1", 7).unwrap(), "{wrote:?}");
+            assert!(remove_host(home.path(), "m1").unwrap());
+        }
+        write_host(home.path(), "m1", "dev", &tok("ibssh_a"), Some(7)).unwrap();
+        assert!(!remove_own_host(home.path(), "m2", 7).unwrap());
+        assert!(remove_own_host(home.path(), "m1", 7).unwrap());
     }
 
     #[test]

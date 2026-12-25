@@ -7,13 +7,14 @@
 //! accounts in it.
 //!
 //! An account has an id on this computer, which is not its user id. The first one is `main`, and
-//! keeps the keychain entries InstaADE had when it knew one account only; the entries of any
-//! other end in its id (`entry_name`). `accounts.json` lists the accounts and holds no secret.
+//! keeps the keychain entries InstaADE had when it knew one account only. Once it is signed out,
+//! the next new account is `main` (`Inner::free_id`). The entries of any other end in its id
+//! (`entry_name`). `accounts.json` lists the accounts and holds no secret.
 //!
 //! A change of the list (a switch, an account that comes or goes) is one step for every other
 //! one (`Accounts::changes`), so two of them never meet halfway.
 //!
-//! Lock order: the lock here comes before a core's locks (`gate`), and nothing here holds it
+//! Lock order: the locks here come before a core's locks (`gate`). Nothing here holds `inner`
 //! while a core changes its account or sends a state. A core sends its state with no lock held.
 
 use std::collections::HashSet;
@@ -79,7 +80,7 @@ pub struct AccountView {
     /// None until the server or an earlier run named the user.
     pub login: Option<String>,
     pub status: AccountStatus,
-    /// Something waits for the user there: an error, or a next step in an ADE.
+    /// Something waits for the user there (`app::Glance::attention`).
     pub attention: bool,
 }
 
@@ -113,6 +114,10 @@ struct Ended {
     user_id: i64,
     /// Their sandboxes (`app::HostsLeft`).
     sandboxes: Vec<String>,
+    /// The hosts could not be removed. The next `settle_hosts` tries again, or the next launch,
+    /// but not every state.
+    #[serde(skip)]
+    failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +162,7 @@ fn read_saved(path: &Path) -> Result<Option<Saved>, String> {
 fn write_saved(path: &Path, saved: &Saved) -> Result<(), String> {
     serde_json::to_vec_pretty(saved)
         .map_err(anyhow::Error::from)
-        .and_then(|b| crate::t3proxy::store::write_private(path, &b))
+        .and_then(|b| crate::t3proxy::store::write_private_synced(path, &b))
         .map_err(|e| format!("Could not save the list of accounts: {e:#}"))
 }
 
@@ -197,19 +202,23 @@ struct Slot {
     id: String,
     core: Arc<Core>,
     /// Who the account is, from the server or from an earlier run. None for one that never
-    /// signed in, and for the only one after it signed out.
+    /// signed in, for one whose user the server did not name yet (`unnamed`), and for the only one
+    /// after it signed out.
     user: Option<i64>,
     login: Option<String>,
     /// The server said in this run that it is `user`.
     named: bool,
-    /// It has a saved sign-in whose user the server did not name yet. It stays in the list, or that
-    /// sign-in would have no entry.
+    /// The keychain has a saved sign-in whose user the server did not name yet, or kept a secret
+    /// of an account that signed out. It stays in the list, or that secret would have no entry.
     unnamed: bool,
     /// It is being ended: once it is signed out it is nobody's.
     leaving: bool,
     /// A second entry of a user whose saved sign-in the keychain did not give, so it could not be
-    /// ended (`Accounts::tidy`). The next launch tries again.
+    /// ended (`Accounts::tidy`), or kept something of it. The next launch tries again, and so does
+    /// **Try again**.
     unended: bool,
+    /// The keychain is about to get its sign-in (`Accounts::install`).
+    arriving: bool,
     timer: Option<JoinHandle<()>>,
 }
 
@@ -224,12 +233,20 @@ impl Slot {
             unnamed: false,
             leaving: false,
             unended: false,
+            arriving: false,
             timer: None,
         }
     }
 
     fn known(&self) -> bool {
         self.user.is_some() || (self.unnamed && self.core.glance().saved)
+    }
+
+    /// It is in the list, and the keychain did not give its sign-in: another one in its place would
+    /// end that unseen. The first launch after an update has no list, so a sign-in takes `main`
+    /// then, as it did in the older release.
+    fn unread(&self) -> bool {
+        self.known() && self.core.glance().unread
     }
 
     /// Nobody's yet: it shows a sign-in, and is not in the list.
@@ -277,9 +294,10 @@ struct Inner {
     /// The list in the last state sent, so a change in an account that does not show is sent
     /// only when the list says it.
     sent: Vec<AccountView>,
-    /// The list as last written, or last tried: a failed write is not tried again until the
-    /// list changes.
+    /// The list as last written.
     saved: Option<Saved>,
+    /// The list that could not be written, as the user was told. Every state tries it again.
+    unsaved: Option<Saved>,
     /// Why `accounts.json` could not be read. It is not written then, and no account is added
     /// to the one that shows.
     unreadable: Option<String>,
@@ -325,16 +343,23 @@ impl Inner {
                 self.ended.push(Ended {
                     user_id,
                     sandboxes: left.sandboxes,
+                    failed: false,
                 });
             }
         }
     }
 
+    /// Whether to ask the keychain now who is in `main`: it did not say so at the launch, and no
+    /// account is left whose **Try again** would.
+    fn asks_main(&self) -> bool {
+        self.main_unread && !self.slots.iter().any(|s| s.core.glance().unread)
+    }
+
     /// Two entries of one user, the one to keep first. An older release makes them: it knows
     /// `main` only, and may have signed somebody in there who is in the list too. So does
     /// `INSTABOX_API_KEY`, which signs in `main` for as long as it is set, and gives way.
-    /// None until the saved sign-in of both is read, their users are sure and the one to keep is
-    /// signed in: one that is signed out may be so because the keychain is locked.
+    /// None while one of the two is still being read, while it is not sure who `main` is, and
+    /// while the one to keep is not signed in: that may be so because the keychain is locked.
     fn double(&self) -> Option<(String, String)> {
         let rank = |s: &Slot| {
             (
@@ -357,11 +382,10 @@ impl Inner {
         })
     }
 
-    /// An entry of nobody that does not show: its saved sign-in ended before the server named the
-    /// user.
-    fn stray(&self) -> Option<String> {
-        let stray = |s: &&Slot| s.unnamed && s.blank() && s.id != self.shown;
-        self.slots.iter().find(stray).map(|s| s.id.clone())
+    /// An entry of nobody: its saved sign-in ended before the server named the user, or there was
+    /// none.
+    fn stray(&self) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.unnamed && s.blank())
     }
 
     /// Whether the SSH hosts of `user`, whose account here ended, stay: another account here is
@@ -389,6 +413,17 @@ impl Inner {
         } else {
             new_id()
         }
+    }
+
+    /// Whether a sign-in whose user the server does not name goes in the account here: it is the
+    /// only one, so there is nobody else to take them for. Not while somebody may be in `main` too,
+    /// nor while the sign-in of an account in the list is not read: it would be lost when this
+    /// is somebody else.
+    fn takes_unnamed(&self) -> bool {
+        let [only] = &self.slots[..] else {
+            return false;
+        };
+        !self.main_unread && !only.unread()
     }
 
     /// The shown account's state, numbered, with the list. Read under the lock, so a state with
@@ -446,6 +481,8 @@ pub struct Accounts {
     changes: tokio::sync::Mutex<()>,
     /// One `add_mcp` at a time: the accounts share the clients' configs.
     mcp: tokio::sync::Mutex<()>,
+    /// One `read_main` at a time, until `main` is read.
+    main: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
     /// `start` ran: a new account gets its timer at once.
     started: OnceLock<()>,
@@ -489,6 +526,7 @@ impl Accounts {
             me: me.clone(),
             changes: tokio::sync::Mutex::new(()),
             mcp: tokio::sync::Mutex::new(()),
+            main: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner {
                 slots: Vec::new(),
                 shown,
@@ -498,6 +536,7 @@ impl Accounts {
                 seq: 0,
                 sent: Vec::new(),
                 saved,
+                unsaved: None,
                 unreadable,
             }),
             started: OnceLock::new(),
@@ -584,7 +623,8 @@ impl Accounts {
 
     /// The account whose sandbox `id` is: the shown one when it has it, else another that does.
     /// So an action the user picked just before a switch still runs in its own account. One of an
-    /// account that is gone, such as from a tray menu that was open, runs in none.
+    /// account that is gone, such as from a tray menu that was open, runs in none. With one
+    /// account here it runs in that one, and the server says that the sandbox is not there.
     pub fn of_sandbox(&self, id: &str) -> Res<Arc<Core>> {
         let shown = self.shown();
         if shown.has_sandbox(id) {
@@ -634,46 +674,45 @@ impl Accounts {
     }
 
     /// Reads the saved sign-ins and refreshes every account from here on. Returns once each was
-    /// read and refreshed once.
+    /// read and refreshed once, and the Amp orbs provider of the hidden ones was read.
     pub async fn start(&self) {
         let _ = self.started.set(());
-        self.find_main().await;
         let ids: Vec<String> = self.lock().slots.iter().map(|s| s.id.clone()).collect();
         for id in &ids {
             self.run_timer(id);
         }
-        let starts = self
-            .cores()
-            .into_iter()
-            .map(|c| tokio::spawn(async move { c.start().await }));
-        for s in starts.collect::<Vec<_>>() {
-            let _ = s.await;
-        }
+        // Runs while the keychain asks about an account too: the others work already.
         let me = self.me.clone();
         tokio::spawn(async move {
             loop {
+                tokio::time::sleep(ORBS_CHECK).await;
                 let Some(accounts) = me.upgrade() else { return };
                 accounts.check_hidden_orbs().await;
-                drop(accounts);
-                tokio::time::sleep(ORBS_CHECK).await;
             }
         });
+        // The accounts in the list do not wait while the user is asked about `main`.
+        let main = async {
+            let found = self.find_main(&self.main.lock().await, false).await;
+            if let Some(main) = found {
+                self.run_timer(MAIN);
+                self.read(vec![main]).await;
+            }
+        };
+        tokio::join!(self.read(self.cores()), main);
+        self.check_hidden_orbs().await;
     }
 
     /// Asks the keychain again for every sign-in it did not give, once it is unlocked.
     pub async fn read_again(&self) {
         let mut cores = self.cores();
         cores.retain(|c| c.read_again());
-        let main_unread = {
-            let mut g = self.lock();
-            // A second entry it did not let go may end now (`tidy`).
-            g.slots.iter_mut().for_each(|s| s.unended = false);
-            g.main_unread
-        };
-        if main_unread && let Some(main) = self.find_main().await {
-            self.run_timer(MAIN);
-            cores.push(main);
-        }
+        // A second entry it did not let go may end now (`tidy`).
+        (self.lock().slots.iter_mut()).for_each(|s| s.unended = false);
+        self.read(cores).await;
+    }
+
+    /// Reads the saved sign-ins of `cores`.
+    async fn read(&self, cores: Vec<Arc<Core>>) {
         let start = |c: &Arc<Core>| {
             let c = c.clone();
             tokio::spawn(async move { c.start().await })
@@ -684,40 +723,85 @@ impl Accounts {
         if cores.iter().any(|c| c.glance().signed_in) {
             self.shown().start_t3_proxies().await;
         }
+        self.read_main().await;
+    }
+
+    /// Asks the keychain again who is in `main`, once every other account is read, signed in or
+    /// gone (`Inner::asks_main`): the user may have closed only the first of its dialogs.
+    async fn read_main(&self) {
+        let one = self.main.lock().await;
+        if !self.lock().asks_main() {
+            return;
+        }
+        let Some(main) = self.find_main(&one, true).await else {
+            return;
+        };
+        self.run_timer(MAIN);
+        if !main.state().keychain_refused {
+            main.start().await;
+        }
+        if main.glance().signed_in {
+            main.start_t3_proxies().await;
+        }
     }
 
     /// An older release knows `main` only. It signs in there also when the list has no `main`
-    /// any more, and that account belongs in the list. Answers it when it is new there.
-    async fn find_main(&self) -> Option<Arc<Core>> {
-        let _one = self.changes.lock().await;
+    /// any more, and that account belongs in the list. Returns the account when this call added
+    /// it, signed in with what the keychain gave. With `list`, it also adds an account whose sign-in the keychain refuses, because no
+    /// other account offers **Try again** then.
+    ///
+    /// The keychain may ask the user, who did not ask for this, so a change of the list does not
+    /// wait for the answer. Until it comes, `main_unread` keeps `main` free.
+    /// `_one` is the lock `main`.
+    async fn find_main(
+        &self,
+        _one: &tokio::sync::MutexGuard<'_, ()>,
+        list: bool,
+    ) -> Option<Arc<Core>> {
         {
-            let g = self.lock();
+            let mut g = self.lock();
             if g.unreadable.is_some() || g.slot(MAIN).is_some() {
                 return None;
             }
+            g.main_unread = true;
         }
         let (base, store) = (self.parts.base.clone(), (self.parts.tokens)(MAIN));
         let found = tokio::task::spawn_blocking(move || Session::load(&base, store, true));
         let found = found.await.unwrap_or(Ok(None));
-        if !matches!(found, Ok(Some(_))) {
-            self.lock().main_unread = found.is_err();
+        let refused = found.is_err();
+        let _one = self.changes.lock().await;
+        if !matches!(found, Ok(Some(_))) && !(refused && list) {
+            self.lock().main_unread = refused;
+            if list {
+                // Nobody is there, so the SSH hosts that waited for the answer can go.
+                self.send(None);
+            }
             return None;
         }
         let core = self.build(MAIN);
         core.take_computer_facts(&self.shown().state());
-        // In one step: a T3 pairing may be of this account (`for_proxies`).
-        let mut g = self.lock();
-        g.main_unread = false;
-        g.slots.push(Slot {
-            unnamed: true,
-            ..Slot::new(MAIN, core.clone())
-        });
+        if let Ok(Some(session)) = found {
+            core.install_session(session, core.account());
+        } else {
+            core.keychain_refused(core.account());
+            core.begin_blank();
+        }
+        {
+            // In one step: a T3 pairing may be of this account (`for_proxies`).
+            let mut g = self.lock();
+            g.main_unread = false;
+            g.slots.push(Slot {
+                unnamed: true,
+                ..Slot::new(MAIN, core.clone())
+            });
+        }
+        self.send(None);
         Some(core)
     }
 
-    /// Reads the Amp orbs provider of every account the popover does not show, which renews its
-    /// instabox key in time. The UI reads the one of the account it shows. A provider that does
-    /// not run is not asked, so nothing wakes.
+    /// Reads the Amp orbs provider of every account the popover does not show, in the workspace
+    /// that account is in, which renews its instabox key in time. The UI reads the one of the
+    /// account it shows. A provider that does not run is not asked, so nothing wakes.
     async fn check_hidden_orbs(&self) {
         let shown = self.shown();
         for core in self.cores() {
@@ -740,21 +824,32 @@ impl Accounts {
     /// of the account that added it, so another account is told whose it is.
     pub async fn add_mcp(&self, id: &str, client: McpClient) -> Res<()> {
         let core = self.named(id)?;
+        let since = core.account();
         let _one = self.mcp.lock().await;
+        if let Err(e) = self.may_add_mcp(&core, client).await {
+            return core.settle_in(since, Err(e));
+        }
+        core.add_mcp(client, since).await
+    }
+
+    /// An error when `client` has the server with the key that another account here keeps, or
+    /// when the keychain does not say whose key it is.
+    async fn may_add_mcp(&self, core: &Arc<Core>, client: McpClient) -> Res<()> {
         let used = core.mcp_key_in(client).await;
-        if used.is_some() && core.mcp_key().await != used {
-            for other in self.cores() {
-                if !Arc::ptr_eq(&other, &core) && other.mcp_key().await == used {
-                    let login = other.glance().user.map(|(_, l)| l);
-                    return core.settle(Err(ErrorView::other(format!(
-                        "{} has the instabox MCP server already, with the key of {}. Remove it there first.",
-                        client.name(),
-                        login.as_deref().unwrap_or("another account")
-                    ))));
-                }
+        if used.is_none() || core.mcp_key().await? == used {
+            return Ok(());
+        }
+        for other in self.cores() {
+            if !Arc::ptr_eq(&other, core) && other.mcp_key().await? == used {
+                let login = other.glance().user.map(|(_, l)| l);
+                return Err(ErrorView::other(format!(
+                    "{} has the instabox MCP server already, with the key of {}. Remove it there first.",
+                    client.name(),
+                    login.as_deref().unwrap_or("another account")
+                )));
             }
         }
-        core.add_mcp(client).await
+        Ok(())
     }
 
     /// Refreshes account `id` on its timer. Only the account the open popover shows refreshes at
@@ -797,8 +892,12 @@ impl Accounts {
                 g.sent.clone_from(&state.accounts);
                 state
             });
-            let settles = |e: &Ended| g.keeps_hosts(e.user_id).is_some();
-            let untidy = g.double().is_some() || g.stray().is_some() || g.ended.iter().any(settles);
+            let settles = |e: &Ended| !e.failed && g.keeps_hosts(e.user_id).is_some();
+            let untidy = g.double().is_some()
+                || g.stray().is_some()
+                || g.ended.iter().any(settles)
+                // Not while `read_main` runs, which may wait for the user.
+                || (g.asks_main() && self.main.try_lock().is_ok());
             (state, problem, untidy)
         };
         if let Some(s) = state {
@@ -808,7 +907,10 @@ impl Accounts {
             let _ = self.shown().settle::<()>(Err(ErrorView::other(e)));
         }
         if untidy && let (Some(me), Ok(rt)) = (self.me.upgrade(), Handle::try_current()) {
-            rt.spawn(async move { me.tidy().await });
+            rt.spawn(async move {
+                me.tidy().await;
+                me.read_main().await;
+            });
         }
     }
 
@@ -817,10 +919,28 @@ impl Accounts {
     async fn tidy(&self) {
         let _one = self.changes.lock().await;
         let _ = self.settle_hosts();
-        {
-            let mut g = self.lock();
-            while let Some(id) = g.stray() {
-                g.take(&id);
+        loop {
+            let stray = self.lock().stray().map(|s| (s.id.clone(), s.core.clone()));
+            let Some((id, core)) = stray else { break };
+            // The keychain may have kept a secret of it in an earlier run. While it does, the entry
+            // stays, and is of nobody no more (`Slot::known`).
+            let _ = core.merge_away();
+            if core.glance().saved {
+                continue;
+            }
+            let (shows, next) = {
+                let g = self.lock();
+                (g.shown == id, g.next_to(&id))
+            };
+            if let Some(next) = next {
+                // One the user looks at goes too, as after **Try again** on an account of nobody.
+                if shows {
+                    let _ = self.show(&next);
+                }
+                self.lock().take(&id);
+            } else if let Some(only) = self.lock().slot_mut(&id) {
+                // It stays for the sign-in that shows.
+                only.unnamed = false;
             }
         }
         loop {
@@ -845,9 +965,12 @@ impl Accounts {
             }) else {
                 return;
             };
-            // What `main` saved is not of the user the key signed in. An entry that the keychain
-            // does not let go stays in the list, so the next launch ends it.
-            let kept = !core.uses_api_key() && {
+            // What `main` saved is not of the user the key signed in, so it stays. An entry stays in
+            // the list while the keychain keeps something of it (`Slot::unended`).
+            let kept = if core.uses_api_key() {
+                core.end_flows();
+                false
+            } else {
                 let _ = core.merge_away();
                 core.glance().saved
             };
@@ -887,9 +1010,13 @@ impl Accounts {
             due
         };
         let mut r = Ok(());
-        for (e, core) in due {
-            let gone = ssh_config::remove_account(&core.home, e.user_id, &e.sandboxes);
+        for (ended, core) in due {
+            let gone = ssh_config::remove_account(&core.home, ended.user_id, &ended.sandboxes);
             if let Err(e) = gone {
+                self.lock().ended.push(Ended {
+                    failed: true,
+                    ..ended
+                });
                 r = r.and(core.settle(Err(ErrorView::other(format!("{e:#}")))));
             }
         }
@@ -897,24 +1024,26 @@ impl Accounts {
         r.and(problem.map_or(Ok(()), |e| Err(ErrorView::other(e))))
     }
 
-    /// Writes `accounts.json` when the list changed. Returns the failure, once for each list.
+    /// Writes `accounts.json` when it does not say what the list says. Returns the failure, once
+    /// for each list.
     fn save(&self, g: &mut Inner) -> Option<String> {
         if g.unreadable.is_some() {
             return None;
         }
-        // One that is leaving stays until its saved sign-in is gone, or a quit meanwhile would lose
-        // that.
+        // One that is leaving stays until its saved sign-in is gone, and one that arrives is there
+        // before it: a quit meanwhile would lose that.
+        let here = |s: &&Slot| s.known() || s.core.glance().signed_in;
         let accounts: Vec<SavedAccount> = g
             .slots
             .iter()
-            .filter(|s| s.known() || s.core.glance().signed_in)
+            .filter(|s| here(s) || s.arriving)
             .map(|s| SavedAccount {
                 id: s.id.clone(),
                 user_id: s.user,
                 login: s.login.clone(),
             })
             .collect();
-        let listed = |id: &String| accounts.iter().any(|a| &a.id == id);
+        let listed = |id: &String| g.slots.iter().filter(here).any(|s| &s.id == id);
         // A new account that shows its sign-in is not in the list: the next launch shows the
         // one before it.
         let shown = Some(&g.shown)
@@ -928,10 +1057,20 @@ impl Accounts {
         };
         // Before the first account there is nothing to write.
         if g.saved.as_ref() == Some(&now) || (g.saved.is_none() && now.accounts.is_empty()) {
+            g.unsaved = None;
             return None;
         }
-        g.saved = Some(now.clone());
-        write_saved(&self.parts.file, &now).err()
+        match write_saved(&self.parts.file, &now) {
+            Ok(()) => {
+                g.saved = Some(now);
+                g.unsaved = None;
+                None
+            }
+            Err(e) => {
+                let told = g.unsaved.replace(now.clone()) == Some(now);
+                (!told).then_some(e)
+            }
+        }
     }
 
     // ---- switch, add, remove ----
@@ -967,10 +1106,11 @@ impl Accounts {
         Ok(())
     }
 
-    /// The popover goes from account `old` to `new`: it starts on the list there, nothing of
-    /// `old` holds it open, and a sign-in there knows what is known of this computer.
+    /// The popover goes from account `old` to `new`: it starts on the list there, nothing that
+    /// came before holds it open, and a sign-in there knows what is known of this computer.
     fn hand_over(&self, old: &Core, new: &Core) {
         old.release_popover();
+        new.release_popover();
         new.set_picked(old.picked());
         new.set_screen(StepsShown::All);
         if !new.glance().signed_in {
@@ -1024,17 +1164,17 @@ impl Accounts {
     /// Signs account `id` out and takes it off the list. Only what is that account's goes: its
     /// session, its tokens and its SSH hosts. When it was the last one, the sign-in shows.
     ///
-    /// When the keychain keeps its saved sign-in, as while it is locked, the account stays in the
-    /// list, or nothing would know that sign-in. The user can remove it again.
+    /// When the keychain keeps one of its secrets, as while it is locked, the account stays in the
+    /// list, or nothing would know that secret. The user can remove it again.
     pub async fn sign_out(&self, id: &str) -> Res<()> {
         let _one = self.changes.lock().await;
-        let (core, next) = {
+        let (core, showed, next) = {
             let g = self.lock();
             let Some(core) = g.slot(id).map(|s| s.core.clone()) else {
                 return Ok(());
             };
-            let next = (g.shown == id).then(|| g.next_to(id)).flatten();
-            (core, next)
+            let showed = g.shown == id;
+            (core, showed, showed.then(|| g.next_to(id)).flatten())
         };
         // Another account shows first, so the sign-in does not flash.
         if let Some(next) = next {
@@ -1062,9 +1202,10 @@ impl Accounts {
             g.shown != id
         };
         self.send(None);
-        // The user does not see the error line of that account.
-        if elsewhere && let Err(e) = &r {
-            let _ = self.shown().settle::<()>(Err(e.clone()));
+        // The user does not see the error line of that account. A success clears the line of the
+        // screen they clicked on, and not that of the account that shows only now.
+        if elsewhere && (r.is_err() || !showed) {
+            return self.shown().settle(r);
         }
         r
     }
@@ -1076,7 +1217,8 @@ impl Accounts {
     ///
     /// - the account `from`, when it is new, or when it is that user's and its session ended;
     /// - another account here whose session ended, when it is that user's;
-    /// - a new account, when `from` is somebody else's whose session ended.
+    /// - a new account, when `from` is somebody else's whose session ended, or is in the list and
+    ///   the keychain did not say whose it is.
     ///
     /// Two accounts here must not be one user: they would share their sandboxes and SSH hosts, and
     /// a command could not tell them apart. So a user who is signed in here already is an error
@@ -1106,14 +1248,11 @@ impl Accounts {
         };
         let me = match self.approved_by(token, gone).await {
             Ok(me) => me,
-            // Nobody else is here, so there is nobody to take them for. The next refresh names
-            // the user.
-            Err(_) if !gone() && self.lock().slots.len() == 1 => {
-                return self.place_unnamed(from, session, since).await;
-            }
-            Err(e) => return Err(e),
+            Err(e) => return self.place_unnamed(from, session, since, e).await,
         };
-        self.name_everyone(from).await?;
+        if let Err(e) = self.name_everyone(from).await {
+            return Err(if gone() { account_changed() } else { e });
+        }
         let _one = self.changes.lock().await;
 
         // None: a new account.
@@ -1126,15 +1265,19 @@ impl Accounts {
             let asked = at.core.clone();
             // One that may be somebody else, whom the keychain did not give, keeps its place.
             let is_me = |s: &&Slot| s.user == Some(me.user_id) && (s.id == from || !s.unsure());
-            let to = match g.slots.iter().find(is_me) {
+            let signed_in = |s: &&Slot| is_me(s) && s.core.glance().signed_in;
+            let mine = (g.slots.iter().find(signed_in)).or_else(|| g.slots.iter().find(is_me));
+            let to = match mine {
                 Some(s) if s.core.glance().signed_in => {
                     return Err(ErrorView::other(format!(
-                        "You are already signed in as {0} here, and so is your browser. To add another account, click Sign in again, then Copy sign-in link, and open the link in a private window.",
+                        "You are already signed in as {0} here, and so is your browser. To add another account, sign in again, click Copy sign-in link, and open the link in a private window.",
                         me.login
                     )));
                 }
                 Some(s) => Some((s.id.clone(), s.core.clone(), s.core.account())),
-                None if at.user.is_none() => Some((at.id.clone(), at.core.clone(), since)),
+                None if at.user.is_none() && !at.unread() => {
+                    Some((at.id.clone(), at.core.clone(), since))
+                }
                 // The list could not say who this is, so the next launch would not know them.
                 None => match &g.unreadable {
                     Some(e) => return Err(ErrorView::other(e.clone())),
@@ -1158,11 +1301,11 @@ impl Accounts {
         if id != from {
             core.take_computer_facts(&asked.state());
         }
-        let session = session.stored_in((self.parts.tokens)(&id));
-        if let Err(e) = core.install_signed_in(session, count) {
+        if let Err(e) = self.install(&id, &core, session, count) {
             if id != from {
                 self.lock().take_blank(&id);
             }
+            self.send(None);
             return Err(e);
         }
         let shows = {
@@ -1196,6 +1339,28 @@ impl Accounts {
         Ok(core)
     }
 
+    /// `Core::install_signed_in` in entry `id`, which `accounts.json` names first: nothing would
+    /// know what the keychain has there if the app quits meanwhile.
+    fn install(&self, id: &str, core: &Arc<Core>, session: Session, since: u64) -> Res<()> {
+        let arriving = |g: &mut Inner, on| {
+            if let Some(s) = g.slot_mut(id) {
+                s.arriving = on;
+            }
+        };
+        {
+            let mut g = self.lock();
+            arriving(&mut g, true);
+            if self.save(&mut g).is_some() {
+                // The next state says what is wrong.
+                g.unsaved = None;
+            }
+        }
+        let session = session.stored_in((self.parts.tokens)(id));
+        let r = core.install_signed_in(session, since);
+        arriving(&mut self.lock(), false);
+        r.map(|_| ())
+    }
+
     /// Whose sign-in `token` is. The user approved it in the browser already, so a server that
     /// does not answer or fails is asked again for a while, until the sign-in is `gone`.
     async fn approved_by(&self, token: &str, gone: impl Fn() -> bool) -> Res<Me> {
@@ -1215,28 +1380,42 @@ impl Accounts {
         }
     }
 
-    /// Puts the session in the only account here, whose user the server did not name yet.
-    async fn place_unnamed(&self, from: &str, session: Session, since: u64) -> Res<Arc<Core>> {
+    /// Puts the session, whose user the server did not name for the reason `why`, in the only
+    /// account here. The next refresh names the user, who may be another one than the user whose
+    /// session ended here before. With several accounts, `why` is the error.
+    async fn place_unnamed(
+        &self,
+        from: &str,
+        session: Session,
+        since: u64,
+        why: ErrorView,
+    ) -> Res<Arc<Core>> {
         let _one = self.changes.lock().await;
-        let (core, was) = {
+        let (core, was, ended) = {
             let mut g = self.lock();
-            let slot = g.slot_mut(from);
+            let takes = g.takes_unnamed();
+            let slot = g.slot_mut(from).filter(|s| s.core.account() == since);
             let slot = slot.ok_or_else(account_changed)?;
+            if !takes {
+                return Err(why);
+            }
             let unnamed = std::mem::replace(&mut slot.unnamed, true);
             let was = (slot.user.take(), slot.login.take(), unnamed);
-            (slot.core.clone(), was)
+            let core = slot.core.clone();
+            // In the list with the new sign-in, so a quit does not leave the hosts either.
+            let ended = g.ended.clone();
+            g.ended.extend(was.0.map(|user_id| Ended {
+                user_id,
+                sandboxes: Vec::new(),
+                failed: false,
+            }));
+            (core, was, ended)
         };
-        let session = session.stored_in((self.parts.tokens)(from));
-        let r = core.install_signed_in(session, since);
-        {
+        let r = self.install(from, &core, session, since);
+        if r.is_err() {
             let mut g = self.lock();
-            if r.is_ok() {
-                // The server says later whether the new user is the one who was here.
-                g.ended.extend(was.0.map(|user_id| Ended {
-                    user_id,
-                    sandboxes: Vec::new(),
-                }));
-            } else if let Some(s) = g.slot_mut(from) {
+            g.ended = ended;
+            if let Some(s) = g.slot_mut(from) {
                 (s.user, s.login, s.unnamed) = was;
             }
         }
@@ -1247,7 +1426,7 @@ impl Accounts {
     /// Learns the user of every signed-in account but `from` whose user is not known or not sure,
     /// so a sign-in is never taken for the wrong person.
     async fn name_everyone(&self, from: &str) -> Res<()> {
-        let unknown: Vec<Arc<Core>> = self
+        let unknown: Vec<_> = self
             .lock()
             .slots
             .iter()
@@ -1256,15 +1435,16 @@ impl Accounts {
                 let g = s.core.glance();
                 g.signed_in && g.user.is_none()
             })
-            .map(|s| s.core.clone())
+            .map(|s| (s.core.clone(), s.login.clone()))
             .collect();
-        for core in unknown {
-            core.refresh(true).await;
+        for (core, login) in unknown {
+            core.refresh_and_sync(true).await;
             let g = core.glance();
             if g.signed_in && g.user.is_none() {
-                return Err(ErrorView::other(
-                    "InstaADE could not read who is signed in here already. Try again in a moment.",
-                ));
+                let of = login.unwrap_or("the Unknown account".into());
+                return Err(ErrorView::other(format!(
+                    "InstaADE could not read who is signed in as {of} here. Try again in a moment, or sign out there first."
+                )));
             }
         }
         Ok(())
@@ -1299,6 +1479,8 @@ pub(crate) mod tests {
         given: u32,
         /// How many times the server fails to say whose a sign-in is.
         me_fails: u32,
+        /// The person whose sign-ins it never names.
+        nameless: Option<i64>,
         /// Each sandbox is an Amp orbs provider.
         providers: bool,
     }
@@ -1382,6 +1564,7 @@ pub(crate) mod tests {
                     w.me_fails -= 1;
                     refuse(503, "unavailable")
                 }
+                "me" if w.nameless == Some(user) => refuse(500, "internal"),
                 "keys" => json(
                     200,
                     serde_json::json!({"key": format!("ibk_{}", login_of(user))}),
@@ -1399,6 +1582,11 @@ pub(crate) mod tests {
                 "templates" => json(200, serde_json::json!({"templates": []})),
                 "snapshots" => json(200, serde_json::json!({"snapshots": []})),
                 "orgs" => json(200, serde_json::json!({"orgs": []})),
+                p if p == format!("machines/{own}") && r.method.as_str() == "DELETE" => json(
+                    200,
+                    serde_json::json!({"id": "op", "machineId": own, "type": "delete",
+                        "state": "succeeded", "machine": machine}),
+                ),
                 p if p == format!("machines/{own}") => json(200, machine),
                 p if p == format!("machines/{own}/exec") => json(
                     200,
@@ -1434,12 +1622,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// A sign-in store in a keychain that may be locked, or ask the user before it changes one.
+    /// A sign-in store in a keychain that may be locked, or ask the user (`Computer`).
     struct Lockable {
         store: Arc<MemoryStore>,
         locked: Arc<AtomicBool>,
+        id: String,
+        closes: Arc<Mutex<Option<String>>>,
         keeps: Arc<AtomicBool>,
         asks: Arc<AtomicBool>,
+        asks_read: Arc<AtomicBool>,
     }
 
     impl Lockable {
@@ -1450,8 +1641,12 @@ pub(crate) mod tests {
             Ok(&self.store)
         }
 
-        fn wait(&self) {
-            while self.asks.load(SeqCst) {
+        /// Not for ever: a test that fails meanwhile must end.
+        fn wait(&self, asks: &AtomicBool) {
+            for _ in 0..10_000 {
+                if !asks.load(SeqCst) {
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -1459,14 +1654,24 @@ pub(crate) mod tests {
 
     impl TokenStore for Lockable {
         fn load(&self) -> Result<Option<Tokens>, String> {
+            self.wait(&self.asks_read);
+            if self
+                .closes
+                .lock()
+                .unwrap()
+                .take_if(|id| *id == self.id)
+                .is_some()
+            {
+                return Err("the dialog was closed".into());
+            }
             self.open()?.load()
         }
         fn save(&self, tokens: &Tokens) -> Result<(), String> {
-            self.wait();
+            self.wait(&self.asks);
             self.open()?.save(tokens)
         }
         fn clear(&self) -> Result<(), String> {
-            self.wait();
+            self.wait(&self.asks);
             if self.keeps.load(SeqCst) {
                 return Err("the keychain keeps it".into());
             }
@@ -1474,21 +1679,28 @@ pub(crate) mod tests {
         }
     }
 
-    /// The MCP key, in a keychain that may delete nothing.
-    struct Keys(MemoryKeyStore, Arc<AtomicBool>);
+    /// The MCP key, in a keychain that may give or delete nothing.
+    struct Keys {
+        store: MemoryKeyStore,
+        locked: Arc<AtomicBool>,
+        keeps: Arc<AtomicBool>,
+    }
 
     impl KeyStore for Keys {
         fn load(&self) -> Result<Option<String>, String> {
-            self.0.load()
+            if self.locked.load(SeqCst) {
+                return Err("the keychain is locked".into());
+            }
+            self.store.load()
         }
         fn save(&self, key: &str) -> Result<(), String> {
-            self.0.save(key)
+            self.store.save(key)
         }
         fn clear(&self) -> Result<(), String> {
-            if self.1.load(SeqCst) {
+            if self.keeps.load(SeqCst) {
                 return Err("the keychain keeps it".into());
             }
-            self.0.clear()
+            self.store.clear()
         }
     }
 
@@ -1503,11 +1715,15 @@ pub(crate) mod tests {
         connected: Arc<MemoryConnectedStore>,
         /// The keychain does not open.
         locked: Arc<AtomicBool>,
+        /// The user closes the next dialog for the sign-in of this entry, and answers all others.
+        closes: Arc<Mutex<Option<String>>>,
         /// The keychain deletes no sign-in, or no MCP key.
         keeps: Arc<AtomicBool>,
         keeps_key: Arc<AtomicBool>,
-        /// The keychain asks the user, who has not answered.
+        /// The keychain asks the user, who has not answered, before it changes a sign-in, or
+        /// before it gives one.
         asks: Arc<AtomicBool>,
+        asks_read: Arc<AtomicBool>,
         /// `INSTABOX_API_KEY` is set.
         api_key: AtomicBool,
         /// Whose sandbox has an SSH host while they are signed in.
@@ -1534,9 +1750,11 @@ pub(crate) mod tests {
                 ssh: Arc::default(),
                 connected: Arc::default(),
                 locked: Arc::default(),
+                closes: Arc::default(),
                 keeps: Arc::default(),
                 keeps_key: Arc::default(),
                 asks: Arc::default(),
+                asks_read: Arc::default(),
                 api_key: AtomicBool::default(),
                 with_host: Mutex::default(),
                 got: Arc::default(),
@@ -1574,7 +1792,8 @@ pub(crate) mod tests {
             let got = self.got.clone();
             let (tokens, locked) = (self.tokens.clone(), self.locked.clone());
             let (keeps, asks) = (self.keeps.clone(), self.asks.clone());
-            let keeps_key = self.keeps_key.clone();
+            let (closes, asks_read) = (self.closes.clone(), self.asks_read.clone());
+            let (keeps_key, locks) = (self.keeps_key.clone(), self.locked.clone());
             Accounts::new(Parts {
                 base: self.base.clone(),
                 file: self.file(),
@@ -1587,7 +1806,11 @@ pub(crate) mod tests {
                         .clone();
                     let core = Core::new(
                         base.clone(),
-                        Arc::new(Keys(MemoryKeyStore::default(), keeps_key.clone())),
+                        Arc::new(Keys {
+                            store: MemoryKeyStore::default(),
+                            locked: locks.clone(),
+                            keeps: keeps_key.clone(),
+                        }),
                         store,
                         connected.clone(),
                         Arc::new(|_, _| Ok(())),
@@ -1604,8 +1827,11 @@ pub(crate) mod tests {
                     Arc::new(Lockable {
                         store: tokens.lock().unwrap().entry(id.into()).or_default().clone(),
                         locked: locked.clone(),
+                        id: id.into(),
+                        closes: closes.clone(),
                         keeps: keeps.clone(),
                         asks: asks.clone(),
+                        asks_read: asks_read.clone(),
                     })
                 }),
                 publish: Arc::new(move |s: &AppState| got.lock().unwrap().push(s.clone())),
@@ -1618,7 +1844,7 @@ pub(crate) mod tests {
         /// the ADEs' apps, which takes seconds.
         async fn launch_signed_in(&self) -> Arc<Accounts> {
             let accounts = self.launch();
-            accounts.find_main().await;
+            accounts.find_main(&accounts.main.lock().await, false).await;
             let ids: Vec<String> = accounts.lock().slots.iter().map(|s| s.id.clone()).collect();
             for id in ids {
                 self.read(&accounts, &id).await;
@@ -1866,6 +2092,22 @@ pub(crate) mod tests {
         assert_eq!(list(&*c.launch_signed_in().await), ["*alex SignedIn"]);
     }
 
+    /// `main` is free, so each new account has that id.
+    #[tokio::test]
+    async fn a_sign_in_that_was_cancelled_is_not_of_the_next_one_with_its_id() {
+        let c = Computer::new().await;
+        let (a, _) = bo_alone(&c).await;
+        a.add().await.unwrap();
+        assert_eq!(a.state().account_id, MAIN);
+        let (late, since) = (approved(&c, ALEX), a.shown().account());
+        a.cancel_add().await.unwrap();
+        a.add().await.unwrap();
+        assert_eq!(a.state().account_id, MAIN);
+        let r = a.place(MAIN, late, since).await.map(|_| ());
+        assert_eq!(r, Err(account_changed()));
+        assert_eq!(list(&a), ["bo SignedIn"]);
+    }
+
     #[tokio::test]
     async fn a_second_sign_in_before_the_first_is_approved_shows_no_error() {
         let c = Computer::new().await;
@@ -2018,7 +2260,7 @@ pub(crate) mod tests {
             a.switch(id).await.unwrap();
             // Both read their lists again, as their timers do, which renews and removes hosts.
             for m in ["m-alex", "m-bo"] {
-                a.of_sandbox(m).unwrap().refresh(true).await;
+                a.of_sandbox(m).unwrap().full_pass().await;
             }
             assert_eq!(ways_in(&c, &bo), before, "after a switch to {id}");
         }
@@ -2121,6 +2363,33 @@ pub(crate) mod tests {
             assert_eq!((e.kind, e.message), (ErrorKind::Other, error));
             assert_eq!(std::fs::read_to_string(c.file()).unwrap(), bad);
         }
+    }
+
+    #[tokio::test]
+    async fn a_list_that_could_not_be_written_is_tried_again_with_the_next_state() {
+        let c = Computer::new().await;
+        let a = c.launch_signed_in().await;
+        c.sign_in(&a, ALEX).await.unwrap();
+        a.add().await.unwrap();
+        // A folder stands where the new file goes first.
+        let blocked = c.file().with_extension("tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        approve(&c, &a, BO).await.unwrap();
+        assert_eq!(c.saved_ids(), [MAIN]);
+        let says = || {
+            let e = a.state().error.map(|e| e.message).unwrap_or_default();
+            e.contains("Could not save the list of accounts")
+        };
+        assert!(says());
+        // The user is told once.
+        a.shown().settle(Ok(())).unwrap();
+        a.shown().refresh(true).await;
+        assert!(!says());
+        std::fs::remove_dir(&blocked).unwrap();
+        a.shown().settle(Ok(())).unwrap();
+        a.shown().refresh(true).await;
+        a.send(Some(MAIN));
+        assert_eq!(c.saved_ids().len(), 2);
     }
 
     #[tokio::test]
@@ -2233,6 +2502,11 @@ pub(crate) mod tests {
         let e = c.sign_in(&a, ALEX).await.unwrap_err();
         assert!(e.message.contains("locked"), "{e:?}");
         assert_eq!(hosts(&c), ["m-alex"]);
+        // Nor does one of a new account leave an entry.
+        a.add().await.unwrap();
+        approve(&c, &a, BO).await.unwrap_err();
+        assert_eq!(list(&a), ["alex Unread"]);
+        assert_eq!(c.saved_ids(), [MAIN]);
     }
 
     #[tokio::test]
@@ -2256,12 +2530,53 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_sign_in_next_to_one_the_server_does_not_name_says_which_account_that_is() {
+        for named_before in [true, false] {
+            let c = Computer::new().await;
+            let a = c.launch_signed_in().await;
+            if named_before {
+                approve(&c, &a, ALEX).await.unwrap();
+            }
+            c.world.0.lock().unwrap().nameless = Some(ALEX);
+            if !named_before {
+                approve(&c, &a, ALEX).await.unwrap();
+            }
+            let a = c.launch_signed_in().await;
+            a.add().await.unwrap();
+            let e = approve(&c, &a, BO).await.unwrap_err();
+            let of = match named_before {
+                true => "signed in as alex here",
+                false => "signed in as the Unknown account here",
+            };
+            assert!(e.message.contains(of), "{e:?}");
+            // One that a later sign-in replaced meanwhile has nothing to say.
+            let (id, since) = (a.state().account_id, a.shown().account());
+            a.shown().end_sign_in();
+            let r = a.place(&id, approved(&c, BO), since).await.map(|_| ());
+            assert_eq!(r, Err(account_changed()));
+            // The way out that the error names.
+            a.sign_out(MAIN).await.unwrap();
+            approve(&c, &a, BO).await.unwrap();
+            assert_eq!(list(&a), ["*bo SignedIn"]);
+        }
+    }
+
+    #[tokio::test]
     async fn the_only_account_is_signed_in_before_the_server_names_it() {
         let c = Computer::new().await;
         let a = c.launch_signed_in().await;
         c.world.0.lock().unwrap().me_fails = 100;
         approve(&c, &a, ALEX).await.unwrap();
         assert_eq!(list(&a), ["*? SignedIn"]);
+        // While the keychain does not give that sign-in, another one does not take its place.
+        c.locked.store(true, SeqCst);
+        let a = c.launch_signed_in().await;
+        c.locked.store(false, SeqCst);
+        assert!(!a.lock().main_unread);
+        approve(&c, &a, BO).await.unwrap_err();
+        assert_eq!(list(&a), ["*? Unread"]);
+        assert_eq!(c.sessions_of(ALEX), 1);
+        a.read_again().await;
         c.world.0.lock().unwrap().me_fails = 0;
         a.shown().refresh(true).await;
         assert_eq!(list(&a), ["*alex SignedIn"]);
@@ -2396,19 +2711,41 @@ pub(crate) mod tests {
         drop(a);
         c.sign_in_main(BO);
         c.keeps.store(true, SeqCst);
-        // The MCP key, which it does not let go either, needs no entry.
         c.keeps_key.store(true, SeqCst);
         let a = c.launch();
         a.start().await;
-        until("the second one is out", || {
-            list(&a) == ["*bo SignedIn", "bo SignedOut"]
-        })
-        .await;
+        let both = ["*bo SignedIn", "bo SignedOut"];
+        until("the second one is out", || list(&a) == both).await;
         assert_eq!(timers(&a), 2, "it can be signed in to again");
+        // Its MCP key needs the entry as its sign-in does.
         c.keeps.store(false, SeqCst);
         let a = c.launch_signed_in().await;
+        until("its sign-in goes", || {
+            c.tokens_of(&bo).load().unwrap().is_none()
+        })
+        .await;
+        until("the entry stays", || list(&a) == both).await;
+        c.keeps_key.store(false, SeqCst);
+        let a = c.launch_signed_in().await;
         until("bo is there once", || list(&a) == ["*bo SignedIn"]).await;
-        assert!(c.tokens_of(&bo).load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_account_stays_in_the_list_while_the_keychain_keeps_any_secret_of_it() {
+        let c = Computer::new().await;
+        let a = c.two().await;
+        let bo = id_of(&a, "bo");
+        c.keeps_key.store(true, SeqCst);
+        let e = a.sign_out(&bo).await.unwrap_err();
+        assert_eq!(list(&a), ["*alex SignedIn", "bo SignedOut"]);
+        assert_eq!(a.state().error, Some(e));
+        assert!(!a.named(&bo).unwrap().state().keychain_refused);
+        // Also after a restart, and then **Remove** works.
+        let a = c.launch_signed_in().await;
+        assert_eq!(list(&a), ["*alex SignedIn", "bo SignedOut"]);
+        c.keeps_key.store(false, SeqCst);
+        a.sign_out(&bo).await.unwrap();
+        assert_eq!(list(&a), ["*alex SignedIn"]);
     }
 
     #[tokio::test]
@@ -2421,7 +2758,7 @@ pub(crate) mod tests {
         let a = c.launch();
         // `setup` says it before the account is found.
         a.each(|c| c.set_start_at_login(true));
-        a.find_main().await;
+        a.find_main(&a.main.lock().await, false).await;
         assert!(a.named(MAIN).unwrap().state().start_at_login);
     }
 
@@ -2438,6 +2775,43 @@ pub(crate) mod tests {
         assert!(e.message.contains(".ssh"), "{e:?}");
         assert_eq!(list(&a), ["*alex SignedIn"]);
         assert_eq!(a.state().error, Some(e));
+        // It is not tried again with every state, but it is at the next launch.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent = c.got.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(c.got.lock().unwrap().len(), sent);
+        assert_eq!(c.saved().ended.len(), 1);
+        std::fs::remove_dir(ssh_config::hosts_path(c.dir.path())).unwrap();
+        write_host(&c, BO);
+        let a = c.launch_signed_in().await;
+        until("bo's host goes", || hosts(&c).is_empty()).await;
+        until("nothing waits", || a.lock().ended.is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn a_removal_that_works_clears_the_error_of_the_one_before_only() {
+        let c = Computer::new().await;
+        drop(c.two().await);
+        c.locked.store(true, SeqCst);
+        let a = c.launch_signed_in().await;
+        let bo = id_of(&a, "bo");
+        a.switch(MAIN).await.unwrap();
+        let e = a.sign_out(&bo).await.unwrap_err();
+        assert_eq!(a.state().error, Some(e), "on the screen with the click");
+        c.locked.store(false, SeqCst);
+        a.sign_out(&bo).await.unwrap();
+        assert_eq!(list(&a), ["*alex Unread"]);
+        assert_eq!(a.state().error, None);
+
+        // An error of the account that shows next is not of the removal.
+        let c = Computer::new().await;
+        let a = c.two().await;
+        let failed = ErrorView::other("the install failed");
+        let alex = a.of_sandbox("m-alex").unwrap();
+        let _ = alex.settle::<()>(Err(failed.clone()));
+        a.sign_out(&id_of(&a, "bo")).await.unwrap();
+        assert_eq!(list(&a), ["*alex SignedIn"]);
+        assert_eq!(a.state().error, Some(failed));
     }
 
     #[tokio::test]
@@ -2457,8 +2831,10 @@ pub(crate) mod tests {
         let (id, token) = write_host(&c, ALEX);
         let ssh = c.ssh_of(MAIN);
         ssh.save(&id, Kind::Background, &token).unwrap();
+        let count = main.account();
         main.refresh(true).await;
         until("bo is there once", || list(&a) == ["*bo SignedIn"]).await;
+        assert!(main.account() > count, "its flows end");
         assert_eq!(id_of(&a, "bo"), bo);
         assert_eq!(hosts(&c), ["m-bo", "m-alex"]);
         assert!(c.tokens_of(MAIN).load().unwrap().is_some(), "alex's stay");
@@ -2573,6 +2949,58 @@ pub(crate) mod tests {
             a.add_mcp(&bo, McpClient::Codex)
         );
         assert!(alex.is_ok() != bo.is_ok(), "{alex:?} {bo:?}");
+        // The keychain does not say whose key it is.
+        c.locked.store(true, SeqCst);
+        let e = a.add_mcp(&a.state().account_id, McpClient::Codex).await;
+        let e = e.unwrap_err();
+        assert_eq!(e.message, "keychain: the keychain is locked");
+        assert_eq!(a.state().error, Some(e));
+    }
+
+    #[tokio::test]
+    async fn an_mcp_server_that_waited_is_not_added_for_who_signed_in_meanwhile() {
+        let c = Computer::new().await;
+        let a = c.launch_signed_in().await;
+        c.sign_in(&a, ALEX).await.unwrap();
+        let waits = a.mcp.lock().await;
+        let adds = a.clone();
+        let adds = tokio::spawn(async move { adds.add_mcp(MAIN, McpClient::Codex).await });
+        tokio::task::yield_now().await;
+        a.sign_out(MAIN).await.unwrap();
+        c.sign_in(&a, CARA).await.unwrap();
+        drop(waits);
+        assert_eq!(adds.await.unwrap(), Err(account_changed()));
+        assert_eq!(a.shown().mcp_key_in(McpClient::Codex).await, None);
+    }
+
+    #[tokio::test]
+    async fn what_came_before_a_switch_does_not_hold_the_popover_after_it() {
+        let c = Computer::new().await;
+        let a = c.two().await;
+        a.shown().hold_popover();
+        assert!(a.shown().holds_popover());
+        // An Open of alex's that the tray started while bo shows.
+        a.of_sandbox("m-alex").unwrap().hold_popover();
+        for id in [MAIN.to_string(), id_of(&a, "bo")] {
+            a.switch(&id).await.unwrap();
+            assert!(!a.shown().holds_popover(), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_that_a_sign_in_asked_for_its_user_renews_its_hosts_as_ever() {
+        let c = Computer::new().await;
+        let a = c.launch_signed_in().await;
+        c.sign_in(&a, ALEX).await.unwrap();
+        write_host(&c, ALEX);
+        c.world.0.lock().unwrap().me_fails = 1;
+        let a = c.launch_signed_in().await;
+        assert!(a.shown().glance().user.is_none());
+        a.add().await.unwrap();
+        approve(&c, &a, BO).await.unwrap();
+        assert_eq!(list(&a), ["alex SignedIn", "*bo SignedIn"]);
+        let token = || c.ssh_of(MAIN).load("m-alex", Kind::Background).unwrap();
+        until("alex's host has a token", || token().is_some()).await;
     }
 
     #[tokio::test]
@@ -2647,12 +3075,15 @@ pub(crate) mod tests {
         // An older release signed bo in to `main` too, and the keychain gives only that one.
         c.sign_in_main(BO);
         let a = c.launch();
-        a.find_main().await;
+        a.find_main(&a.main.lock().await, false).await;
         c.read(&a, MAIN).await;
         c.locked.store(true, SeqCst);
         c.read(&a, &bo).await;
         a.tidy().await;
         assert_eq!(list(&a), ["*bo Unread", "bo SignedIn"]);
+        // Bo is here already, whichever entry is the first.
+        let e = approve(&c, &a, BO).await.unwrap_err();
+        assert!(e.message.contains("already signed in as bo"), "{e:?}");
         c.locked.store(false, SeqCst);
         a.read_again().await;
         until("bo is there once", || list(&a) == ["*bo SignedIn"]).await;
@@ -2667,22 +3098,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_t3_proxies_start_after_a_locked_launch_too() {
-        use crate::t3proxy::hub::{Instabox, MemoryTokenStore, TokenStore as _};
+        use crate::t3proxy::hub::{Instabox, MemoryTokenStore, TokenStore as _, quiet_port};
         use crate::t3proxy::{Gate, Hub, runtime};
-        let case = async |again: bool| {
+        let case = async |how: &str| {
             let c = Computer::new().await;
             drop(c.two().await);
             c.locked.store(true, SeqCst);
-            let a = c.launch_signed_in().await;
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = match how {
+                "launch" => c.launch(),
+                _ => c.launch_signed_in().await,
+            };
             let record = runtime::Record {
                 id: "m-bo".into(),
-                port: port.local_addr().unwrap().port(),
+                port: quiet_port(),
                 upstream_url: "http://127.0.0.1:9".into(),
                 account: Some(BO),
                 ..runtime::Record::default()
             };
-            drop(port);
             let dir = c.dir.path().join("t3");
             let path = runtime::record_path(&dir.join("m-bo"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2696,14 +3128,15 @@ pub(crate) mod tests {
             let token = r#"{"kind":"bearer","token":"tttttttttttttttttt"}"#;
             tokens.save("m-bo", token).unwrap();
             c.locked.store(false, SeqCst);
-            if again {
-                a.read_again().await;
-            } else {
-                c.sign_in(&a, BO).await.unwrap();
+            match how {
+                // Only the dialog for its token was closed.
+                "launch" => a.start().await,
+                "Try again" => a.read_again().await,
+                _ => c.sign_in(&a, BO).await.unwrap(),
             }
-            assert!(hub.runtime("m-bo").await.is_some());
+            assert!(hub.runtime("m-bo").await.is_some(), "{how}");
         };
-        tokio::join!(case(true), case(false));
+        tokio::join!(case("launch"), case("Try again"), case("sign in"));
     }
 
     #[tokio::test]
@@ -2914,6 +3347,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_sign_out_takes_the_host_of_an_older_release_of_its_own_sandbox_only() {
+        let c = Computer::new().await;
+        let a = c.two().await;
+        for user in [ALEX, BO] {
+            let (id, token) = write_host(&c, user);
+            ssh_config::remove_host(c.dir.path(), &id).unwrap();
+            ssh_config::write_host(c.dir.path(), &id, "dev", &token, None).unwrap();
+        }
+        a.sign_out(&id_of(&a, "bo")).await.unwrap();
+        assert_eq!(hosts(&c), ["m-alex"]);
+    }
+
+    #[tokio::test]
     async fn the_ssh_hosts_of_an_ended_session_go_also_after_a_quit() {
         let c = Computer::new().await;
         let a = c.two().await;
@@ -3015,10 +3461,26 @@ pub(crate) mod tests {
             let a = c.launch_signed_in().await;
             c.sign_in(&a, ALEX).await.unwrap();
             write_host(&c, ALEX);
+            // A saved sign-in that was not read keeps its place: this may be somebody else.
             c.locked.store(true, SeqCst);
             let a = c.launch_signed_in().await;
             c.locked.store(false, SeqCst);
             c.world.0.lock().unwrap().me_fails = 100;
+            approve(&c, &a, next).await.unwrap_err();
+            assert_eq!(list(&a), ["*alex Unread"]);
+            a.read_again().await;
+            assert_eq!(list(&a), ["*alex SignedIn"]);
+            // Somebody took the sign-in out of the keychain while the app was closed.
+            c.tokens_of(MAIN).clear().unwrap();
+            let a = c.launch_signed_in().await;
+            assert_eq!(list(&a), ["*alex SignedOut"]);
+            c.world.0.lock().unwrap().me_fails = 100;
+            // One that is not saved takes no place.
+            c.locked.store(true, SeqCst);
+            approve(&c, &a, next).await.unwrap_err();
+            c.locked.store(false, SeqCst);
+            assert_eq!(list(&a), ["*alex SignedOut"]);
+            assert_eq!(a.lock().ended, []);
             approve(&c, &a, next).await.unwrap();
             assert_eq!(hosts(&c), ["m-alex"], "the server did not say who it is");
             c.world.0.lock().unwrap().me_fails = 0;
@@ -3044,6 +3506,8 @@ pub(crate) mod tests {
             c.locked.store(true, SeqCst);
             let a = c.launch_signed_in().await;
             c.locked.store(false, SeqCst);
+            // The user does not answer the dialog for `main` meanwhile.
+            let _asks = a.main.lock().await;
             if !listed {
                 a.add().await.unwrap();
                 assert_ne!(a.state().account_id, MAIN, "it may be somebody's");
@@ -3212,24 +3676,93 @@ pub(crate) mod tests {
         let saved = c.saved();
         // An older release signs alex in to `main`, and pairs a sandbox. It writes no account.
         c.sign_in_main(ALEX);
-        // The keychain is asked whether somebody is in `main`, and then for the sign-in.
-        for (found, refused) in [(true, false), (false, false), (true, true)] {
+        for found in [true, false] {
             write_saved(&c.file(), &saved).unwrap();
             let a = c.launch();
+            // The user does not answer when the keychain asks for `main` again.
+            let asks = a.main.lock().await;
             c.locked.store(!found, SeqCst);
-            a.find_main().await;
+            a.find_main(&asks, false).await;
             c.locked.store(false, SeqCst);
             c.read(&a, &bo).await;
-            if refused {
-                c.locked.store(true, SeqCst);
-                c.read(&a, MAIN).await;
-                c.locked.store(false, SeqCst);
-                assert_eq!(list(&a), ["*bo SignedIn", "? Unread"]);
-            }
             let control = Instabox::new(a.for_proxies());
-            let e = control.machine("m-alex").await.unwrap_err();
-            let gone = matches!(e, ControlError::Gone);
-            assert!(!gone, "{found} {refused}: {e:?}");
+            let r = control.machine("m-alex").await;
+            // An account that is found is signed in at once.
+            assert_eq!(r.is_ok(), found, "{r:?}");
+            assert!(!matches!(r, Err(ControlError::Gone)), "{r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_deleted_here_is_gone_for_its_proxy_also_while_somebody_is_signed_out() {
+        use crate::t3proxy::hub::{Instabox, MemoryTokenStore, TokenStore, quiet_port};
+        use crate::t3proxy::{Gate, Hub, runtime, runtime::Control, runtime::ControlError};
+        /// The keychain, which may be locked.
+        #[derive(Default)]
+        struct Tokens(MemoryTokenStore, AtomicBool);
+        impl Tokens {
+            fn open(&self) -> Result<&MemoryTokenStore, String> {
+                (!self.1.load(SeqCst))
+                    .then_some(&self.0)
+                    .ok_or("locked".into())
+            }
+        }
+        impl TokenStore for Tokens {
+            fn load(&self, id: &str) -> Result<Option<String>, String> {
+                self.open()?.load(id)
+            }
+            fn save(&self, id: &str, token: &str) -> Result<(), String> {
+                self.open()?.save(id, token)
+            }
+            fn remove(&self, id: &str) -> Result<(), String> {
+                self.open()?.remove(id)
+            }
+        }
+        let c = Computer::new().await;
+        let a = c.two().await;
+        c.end(BO);
+        a.shown().refresh(true).await;
+        until("bo is signed out", || !a.state().signed_in).await;
+        let control = Arc::new(Instabox::new(a.for_proxies()));
+        let dir = c.dir.path().join("t3");
+        let tokens = Arc::new(Tokens::default());
+        let hub = Hub::new(
+            dir.clone(),
+            control.clone(),
+            tokens.clone(),
+            Default::default(),
+            true,
+        );
+        a.each(|core| core.set_t3_proxy(hub.clone(), Gate::Any));
+        assert!(control.machine("m-alex").await.is_ok());
+        // Its proxy runs, or could not start since the keychain is locked, which it may still be
+        // at the delete.
+        for (runs, removes) in [(true, true), (false, true), (false, false)] {
+            let record = runtime::Record {
+                id: "m-alex".into(),
+                port: quiet_port(),
+                upstream_url: "http://127.0.0.1:9".into(),
+                account: Some(ALEX),
+                ..runtime::Record::default()
+            };
+            let path = runtime::record_path(&dir.join("m-alex"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let token = r#"{"kind":"bearer","token":"tttttttttttttttttt"}"#;
+            tokens.save("m-alex", token).unwrap();
+            tokens.1.store(!runs, SeqCst);
+            hub.start_saved().await;
+            assert_eq!(hub.runtime("m-alex").await.is_some(), runs);
+            tokens.1.store(!removes, SeqCst);
+            let alex = a.of_sandbox("m-alex").unwrap();
+            alex.delete("m-alex").await.unwrap();
+            let read = control.machine("m-alex").await;
+            assert!(matches!(read, Err(ControlError::Gone)), "{read:?}");
+            // Nothing is left that the next launch would start.
+            assert!(hub.runtime("m-alex").await.is_none() && !path.exists());
+            tokens.1.store(false, SeqCst);
+            assert_eq!(tokens.load("m-alex").unwrap().is_none(), removes);
+            alex.refresh(true).await;
         }
     }
 
@@ -3266,6 +3799,192 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dialog_closed_before_the_others_were_answered_hides_no_account() {
+        let c = Computer::new().await;
+        let a = c.two().await;
+        let bo = id_of(&a, "bo");
+        a.sign_out(MAIN).await.unwrap();
+        drop(a);
+        let saved = c.saved();
+        // The user closes the dialog that asks who is in `main`: nobody, or an older release's cara.
+        for cara in [false, true] {
+            if cara {
+                c.sign_in_main(CARA);
+            }
+            *c.closes.lock().unwrap() = Some(MAIN.into());
+            let a = c.launch();
+            a.start().await;
+            let both = ["*bo SignedIn", "cara SignedIn"];
+            assert_eq!(list(&a), both[..1 + usize::from(cara)]);
+            assert_eq!(timers(&a), 1 + usize::from(cara));
+            assert!(!a.lock().main_unread);
+        }
+        // It is refused each time, so its place in the list has **Try again**.
+        for cara in [true, false] {
+            write_saved(&c.file(), &saved).unwrap();
+            if !cara {
+                c.tokens_of(MAIN).clear().unwrap();
+            }
+            let a = c.launch();
+            c.read(&a, &bo).await;
+            c.locked.store(true, SeqCst);
+            a.find_main(&a.main.lock().await, false).await;
+            assert_eq!(list(&a), ["*bo SignedIn"]);
+            a.read_again().await;
+            assert_eq!(list(&a), ["*bo SignedIn", "? Unread"]);
+            assert_eq!(c.got.lock().unwrap().last().unwrap().accounts.len(), 2);
+            a.switch(MAIN).await.unwrap();
+            assert!(a.state().keychain_refused);
+            c.locked.store(false, SeqCst);
+            a.read_again().await;
+            // With nobody there, bo shows again and not a sign-in nobody asked for.
+            let right: &[&str] = match cara {
+                true => &["bo SignedIn", "*cara SignedIn"],
+                false => &["*bo SignedIn"],
+            };
+            until("the list is right", || list(&a) == right).await;
+            until("no other core is left", || a.cores().len() == right.len()).await;
+        }
+    }
+
+    /// The last account that needs the keychain gets a new sign-in or goes, and no screen has
+    /// **Try again** then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn who_is_in_main_is_asked_again_also_without_a_click_on_try_again() {
+        let case = async |signs_out: bool, cara: bool| {
+            let c = Computer::new().await;
+            let (a, bo) = bo_alone(&c).await;
+            drop(a);
+            write_host(&c, BO);
+            if cara {
+                c.sign_in_main(CARA);
+            }
+            c.locked.store(true, SeqCst);
+            let a = c.launch_signed_in().await;
+            assert_eq!(list(&a), ["*bo Unread"]);
+            assert!(a.lock().main_unread);
+            c.locked.store(false, SeqCst);
+            if signs_out {
+                a.sign_out(&bo).await.unwrap();
+            } else {
+                approve(&c, &a, BO).await.unwrap();
+            }
+            until("the keychain said it", || !a.lock().main_unread).await;
+            drop(a.main.lock().await);
+            let all = ["*bo SignedIn", "cara SignedIn"];
+            let left = &all[usize::from(signs_out)..1 + usize::from(cara)];
+            assert_eq!(list(&a), left, "{signs_out} {cara}");
+            // Bo's SSH hosts wait no longer.
+            let want = if signs_out { vec![] } else { vec!["m-bo"] };
+            until("the hosts are right", || hosts(&c) == want).await;
+        };
+        tokio::join!(
+            case(false, false),
+            case(false, true),
+            case(true, false),
+            case(true, true)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_who_is_in_main_holds_up_no_change_of_the_list() {
+        let c = Computer::new().await;
+        let (a, _) = bo_alone(&c).await;
+        // An older release signed cara in, and the user does not answer the keychain yet.
+        c.sign_in_main(CARA);
+        c.asks_read.store(true, SeqCst);
+        let finds = a.clone();
+        let finds = tokio::spawn(async move {
+            let one = finds.main.lock().await;
+            finds.find_main(&one, false).await.is_some()
+        });
+        until("the keychain asks", || a.lock().main_unread).await;
+        // Whom the server does not name may be who is in `main`.
+        c.world.0.lock().unwrap().me_fails = 100;
+        assert!(!a.lock().takes_unnamed());
+        a.add().await.unwrap();
+        approve(&c, &a, ALEX).await.unwrap_err();
+        c.world.0.lock().unwrap().me_fails = 0;
+        assert_ne!(a.state().account_id, MAIN, "its sign-in is not read yet");
+        approve(&c, &a, ALEX).await.unwrap();
+        assert_eq!(list(&a), ["bo SignedIn", "*alex SignedIn"]);
+        c.asks_read.store(false, SeqCst);
+        assert!(finds.await.unwrap());
+        c.read(&a, MAIN).await;
+        let all = ["bo SignedIn", "*alex SignedIn", "cara SignedIn"];
+        assert_eq!(list(&a), all);
+    }
+
+    /// The keychain kept a secret of an account that ended before the server named its user.
+    #[tokio::test]
+    async fn an_entry_of_nobody_goes_once_the_keychain_keeps_nothing_of_it() {
+        // Alex is here too, or not, and that entry shows, or not.
+        for (alex, shows) in [(true, false), (true, true), (false, true)] {
+            let c = Computer::new().await;
+            drop(c.two().await);
+            let mut saved = c.saved();
+            saved.accounts.retain(|a| alex || a.id != MAIN);
+            let bo = saved.accounts.last_mut().unwrap();
+            (bo.user_id, bo.login) = (None, None);
+            c.tokens_of(&bo.id).clear().unwrap();
+            if !alex {
+                c.tokens_of(MAIN).clear().unwrap();
+            }
+            saved.shown = Some(if shows { bo.id.clone() } else { MAIN.into() });
+            write_saved(&c.file(), &saved).unwrap();
+            c.keeps_key.store(true, SeqCst);
+            let a = c.launch_signed_in().await;
+            a.tidy().await;
+            let both = match shows {
+                true => ["alex SignedIn", "*? SignedOut"],
+                false => ["*alex SignedIn", "? SignedOut"],
+            };
+            assert_eq!(list(&a), both[usize::from(!alex)..]);
+            assert_eq!(c.saved_ids().len(), saved.accounts.len());
+            c.keeps_key.store(false, SeqCst);
+            let a = c.launch_signed_in().await;
+            a.tidy().await;
+            assert_eq!(list(&a), ["*alex SignedIn"][usize::from(!alex)..]);
+            assert_eq!(c.saved_ids(), [MAIN][usize::from(!alex)..]);
+            assert_eq!(a.cores().len(), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sign_in_where_nobody_knows_who_is_there_ends_no_sign_in_of_theirs() {
+        let c = Computer::new().await;
+        let (a, bo) = bo_alone(&c).await;
+        drop(a);
+        // An older release signed cara in, and the keychain does not say so.
+        c.sign_in_main(CARA);
+        let a = c.launch();
+        c.read(&a, &bo).await;
+        c.locked.store(true, SeqCst);
+        a.find_main(&a.main.lock().await, false).await;
+        a.read_again().await;
+        a.switch(MAIN).await.unwrap();
+        c.locked.store(false, SeqCst);
+        approve(&c, &a, ALEX).await.unwrap();
+        assert_eq!(list(&a), ["bo SignedIn", "? Unread", "*alex SignedIn"]);
+        a.read_again().await;
+        let all = ["bo SignedIn", "cara SignedIn", "*alex SignedIn"];
+        assert_eq!(list(&a), all);
+        assert_eq!(c.sessions_of(CARA), 1);
+    }
+
+    /// The first sign-in waits for the server to say whose it is, and the second one is there.
+    #[tokio::test]
+    async fn a_sign_in_that_a_later_one_replaced_shows_no_error() {
+        let c = Computer::new().await;
+        let a = c.launch_signed_in().await;
+        let (first, since) = (approved(&c, ALEX), a.shown().account());
+        a.shown().end_sign_in();
+        c.world.0.lock().unwrap().me_fails = 100;
+        let r = a.place(MAIN, first, since).await.map(|_| ());
+        assert_eq!(r, Err(account_changed()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_click_while_the_keychain_asks_loses_no_account() {
         let c = Computer::new().await;
         let a = c.launch_signed_in().await;
@@ -3276,7 +3995,11 @@ pub(crate) mod tests {
         let (id, since) = (a.state().account_id, a.shown().account());
         let (saves, bo) = (a.clone(), approved(&c, BO));
         let saves = tokio::spawn(async move { saves.place(&id, bo, since).await.map(|_| ()) });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until("it is being saved", || a.changes.try_lock().is_err()).await;
+        // The app may quit once the keychain has it, so the list on disk names its entry first.
+        until("the entry is there", || c.saved_ids().len() == 2).await;
+        assert_eq!(c.saved().shown.as_deref(), Some(MAIN));
+        assert_eq!(list(&a), ["alex SignedIn"]);
         let cancels = a.clone();
         let cancels = tokio::spawn(async move { cancels.cancel_add().await });
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3376,8 +4099,12 @@ pub(crate) mod tests {
             usize::try_from(n % to as u64).unwrap()
         };
         let mut log: Vec<String> = Vec::new();
+        // Who must be in the list: all who were in it when nothing ran, but for those who went
+        // since.
+        let mut must: HashSet<String> = HashSet::new();
         for _ in 0..steps {
-            let ids: Vec<String> = a.state().accounts.into_iter().map(|v| v.id).collect();
+            let before = a.state().accounts;
+            let ids: Vec<String> = before.iter().map(|v| v.id.clone()).collect();
             let any = |roll: &mut dyn FnMut(usize) -> usize| {
                 let id = ids.get(roll(3)).cloned().unwrap_or_else(|| MAIN.into());
                 match roll(9) {
@@ -3420,6 +4147,10 @@ pub(crate) mod tests {
                     log.push(format!("restart after {older:?}, locked: {locked}"));
                     drop(a);
                     if let Some(user) = older {
+                        let main = c.saved().accounts.into_iter().find(|a| a.id == MAIN);
+                        if let Some(login) = main.and_then(|a| a.login) {
+                            must.remove(&login);
+                        }
                         c.older_release(user);
                     }
                     c.locked.store(locked, SeqCst);
@@ -3446,6 +4177,19 @@ pub(crate) mod tests {
                     let fails = [0, 0, 1, 9][roll(4)];
                     c.world.0.lock().unwrap().me_fails = fails;
                     log.push(format!("{x:?} with {y:?}, {fails} without a name"));
+                    for what in [&x, &y] {
+                        match what {
+                            Do::SignOut(id) => {
+                                let who = before.iter().find(|v| v.id == *id);
+                                if let Some(login) = who.and_then(|v| v.login.as_ref()) {
+                                    must.remove(login);
+                                }
+                            }
+                            // The only account may take a sign-in without a name.
+                            Do::Approve(_) if fails > 0 && before.len() < 2 => must.clear(),
+                            _ => {}
+                        }
+                    }
                     let (x, y) = (run(x), run(y));
                     x.await.unwrap();
                     y.await.unwrap();
@@ -3455,8 +4199,10 @@ pub(crate) mod tests {
             if roll(2) == 0 && c.locked.swap(false, SeqCst) {
                 log.push("unlock".into());
             }
-            let unread = || a.lock().main_unread || a.cores().iter().any(|c| c.glance().unread);
-            if unread() {
+            // It shows only on an account that needs the keychain. The app asks for `main` itself.
+            until("the app asks for `main`", || !a.lock().asks_main()).await;
+            drop(a.main.lock().await);
+            if a.cores().iter().any(|c| c.glance().unread) {
                 if c.locked.load(SeqCst) || roll(2) == 0 {
                     continue;
                 }
@@ -3481,7 +4227,12 @@ pub(crate) mod tests {
                     c.with_host.lock().unwrap().insert(user);
                 }
             }
-            holds(&c, &a, &format!("seed {seed}: {}", log.join(", "))).await;
+            let after = format!("seed {seed}: {}", log.join(", "));
+            holds(&c, &a, &after).await;
+            let here = a.state().accounts.into_iter().filter_map(|v| v.login);
+            let here: HashSet<String> = here.collect();
+            assert!(must.is_subset(&here), "{after}: {must:?} not in {here:?}");
+            must = here;
         }
     }
 

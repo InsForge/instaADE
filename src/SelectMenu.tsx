@@ -52,7 +52,8 @@ export default function SelectMenu({ label, value, options, onChange, children, 
       if (!trigger.current?.contains(node) && !menu.current?.contains(node)) setOpen(false);
     };
     const resize = () => setLayoutVersion((version) => version + 1);
-    // The popover hides with it, and comes back without the menu.
+    // The window lost the focus. The popover hides then, unless something holds it, and the menu
+    // closes either way.
     const blur = () => setOpen(false);
     document.addEventListener('pointerdown', outside);
     window.addEventListener('resize', resize);

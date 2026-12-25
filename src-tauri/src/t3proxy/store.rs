@@ -9,6 +9,16 @@ use std::path::{Path, PathBuf};
 
 /// Atomic write of a file only its owner can read, never readable by others even briefly.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write(path, bytes, false)
+}
+
+/// `write_private`, on the disk before it takes the place of the old file, so a power loss leaves
+/// the old file or the new one. That is slow, so it is for a file that nothing can make again.
+pub fn write_private_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    write(path, bytes, true)
+}
+
+fn write(path: &Path, bytes: &[u8], synced: bool) -> Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(path.parent().expect("path has a parent"))?;
     let tmp = path.with_extension("tmp");
@@ -18,8 +28,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&tmp)?;
     file.write_all(bytes)?;
-    // On the disk before the rename, so a power loss leaves the old file or the new one.
-    file.sync_all()?;
+    if synced {
+        file.sync_all()?;
+    }
     drop(file);
     std::fs::rename(&tmp, path)?;
     Ok(())

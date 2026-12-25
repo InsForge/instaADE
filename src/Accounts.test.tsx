@@ -52,11 +52,13 @@ afterEach(() => {
   vi.restoreAllMocks();
   invoke.mockReset();
   localStorage.clear();
+  // jsdom has none: a test that needs one puts it there.
+  Reflect.deleteProperty(navigator, "clipboard");
 });
 
 test("the footer switches to another account and adds one", async () => {
   show(alex);
-  await userEvent.click(await screen.findByRole("combobox", { name: "Account" }));
+  await userEvent.click(await screen.findByRole("combobox", { name: "Account alex" }));
   const options = screen.getAllByRole("option");
   expect(options.map((o) => o.getAttribute("aria-label"))).toEqual(["alex", "bo", "Add account"]);
   expect(options[0].getAttribute("aria-selected")).toBe("true");
@@ -69,8 +71,20 @@ test("the footer switches to another account and adds one", async () => {
 
 test("one account has the switcher too, to add a second", async () => {
   show({ ...alex, accounts: [ALEX] });
-  await userEvent.click(await screen.findByRole("combobox", { name: "Account" }));
+  await userEvent.click(await screen.findByRole("combobox", { name: "Account alex" }));
   expect(screen.getAllByRole("option").map((o) => o.getAttribute("aria-label"))).toEqual(["alex", "Add account"]);
+});
+
+test("an account the server did not name yet has a name of its own only beside others", async () => {
+  const nameless: AccountView = { ...ALEX, login: null };
+  show({ ...alex, login: null, accounts: [nameless] });
+  await userEvent.click(await screen.findByRole("button", { name: /^Settings/ }));
+  const names = () => [...document.querySelectorAll(".account-name")].map((n) => n.textContent);
+  expect(names()).toEqual(["Signed in"]);
+  emit({ ...bo, accounts: [nameless, BO] });
+  await userEvent.click(screen.getByRole("button", { name: /^Settings/ }));
+  expect(names()).toEqual(["Unknown account", "bo"]);
+  expect(screen.getByRole("button", { name: "Switch to Unknown account" })).toBeTruthy();
 });
 
 test("another account shows on its list, with its own ADE", async () => {
@@ -169,7 +183,7 @@ test.each(SCREENS)("whatever a click on %s starts, its failure does not reach th
     await open();
   };
   const buttons = () => [...document.querySelectorAll<HTMLElement>("main button, main [role=menuitem], main [role=option]")];
-  // The ids React gives, and what a click left focused, are not what the user sees.
+  // The ids React gives are not what the user sees.
   const looks = () => document.querySelector("main")!.outerHTML.replace(/_r_\w+_/g, "id");
 
   await start();
@@ -264,15 +278,31 @@ test("the keyboard goes on from the account button after a switch", async () => 
   expect(calls("switch_account")).toEqual([{ account: BO.id }]);
   emit(bo);
   expect(document.activeElement).toBe(switcher());
+  // An account that picked no ADE yet is asked for one: the arrow keys move from the pick.
+  emit({ ...alex, seq: 3, accountId: "aaaaaaaaaaaa", login: "cara", accounts: [ALEX, BO, { ...BO, id: "aaaaaaaaaaaa", login: "cara" }] });
+  expect(document.activeElement?.getAttribute("aria-checked")).toBe("true");
+  // A new account shows its sign-in, and Settings keeps the keyboard when a row goes.
+  emit(adding);
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Sign in with GitHub" }));
+  emit({ ...alex, seq: 4 });
+  await userEvent.click(screen.getByRole("button", { name: /^Settings/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Sign out bo" }));
+  screen.getByRole("button", { name: "Confirm sign out bo" }).focus();
+  await userEvent.keyboard("{Enter}");
+  emit({ ...alex, seq: 5, accounts: [ALEX] });
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add account" }));
 });
 
 test("an account that needs the user is marked in the footer", async () => {
   show({ ...alex, accounts: [ALEX, { ...BO, attention: true }] });
-  await userEvent.click(await screen.findByRole("combobox", { name: "Account, another account needs you" }));
+  await userEvent.click(await screen.findByRole("combobox", { name: "Account alex, another account needs you" }));
   expect(screen.getByRole("option", { name: "bo, needs you" })).toBeTruthy();
   // The account on the screen shows its own errors, so it gets no mark.
   emit({ ...alex, seq: 5, accounts: [{ ...ALEX, attention: true }, BO] });
-  expect(screen.getByRole("combobox", { name: "Account" })).toBeTruthy();
+  expect(screen.getByRole("combobox", { name: "Account alex" })).toBeTruthy();
+  // One whose session ended waits for its sign-in.
+  emit({ ...alex, seq: 6, accounts: [ALEX, { ...BO, status: "signedOut" }] });
+  expect(screen.getByRole("combobox", { name: "Account alex, another account needs you" })).toBeTruthy();
 });
 
 test("Settings lists every account, with a switch and its own sign-out", async () => {
@@ -286,6 +316,8 @@ test("Settings lists every account, with a switch and its own sign-out", async (
   await userEvent.click(within(rows[1]).getByRole("button", { name: "Sign out bo" }));
   expect(calls("sign_out")).toEqual([]);
   await userEvent.click(within(rows[1]).getByRole("button", { name: "Confirm sign out bo" }));
+  // The keychain kept a secret of bo, so bo stays, and the next click only asks again.
+  expect(within(rows[1]).getByRole("button", { name: "Sign out bo" })).toBeTruthy();
   await userEvent.click(within(rows[2]).getByRole("button", { name: "Remove cara" }));
   await userEvent.click(within(rows[2]).getByRole("button", { name: "Confirm remove cara" }));
   expect(calls("sign_out")).toEqual([{ account: BO.id }, { account: "aaaaaaaaaaaa" }]);
@@ -302,7 +334,15 @@ test("a double click on Sign out ends one account, also when the next one takes 
   const second = () => screen.getAllByRole("button", { name: /sign out/i })[1];
   // The list is without bo as soon as the sign-out is asked for.
   answers.sign_out = () => emit({ ...alex, seq: 5, accounts: [ALEX, cara] });
-  for (let i = 0; i < 3; i++) await userEvent.click(second());
+  const twice = async () => {
+    for (const detail of [1, 2]) await act(async () => void fireEvent.click(second(), { detail }));
+  };
+  // The first double click only asks.
+  await twice();
+  expect(second().textContent).toBe("Confirm sign out");
+  expect(calls("sign_out")).toEqual([]);
+  await twice();
+  expect(second().textContent).toBe("Sign out");
   expect(calls("sign_out")).toEqual([{ account: BO.id }]);
 });
 
@@ -339,7 +379,7 @@ test("the second click of a double click does nothing on the screen the first on
   expect(calls("pause")).toHaveLength(1);
 });
 
-test("an account whose sign-in is not read yet says so, and leaves a way to those that wait for nothing", async () => {
+test("an account whose sign-in is not read yet says so, and leaves a way to those that are read", async () => {
   const cara: AccountView = { ...BO, id: "aaaaaaaaaaaa", login: "cara", status: "starting" };
   const starting = { ...adding, starting: true, accountId: ALEX.id, accounts: [{ ...ALEX, status: "starting" as const }, { ...BO, status: "starting" as const }, cara] };
   show(starting);
@@ -396,6 +436,8 @@ test("the sign-in of a new account says the others stay, copies its link, and ca
   await screen.findByText("alex-box");
   emit(adding);
   expect(screen.getByText("Add another account. The others stay signed in.")).toBeTruthy();
+  emit({ ...adding, accounts: [ALEX] });
+  expect(screen.getByText("Add another account. The other one stays signed in.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Copy sign-in link" })).toBeNull();
   emit({ ...adding, seq: 4, signInCode: "ABCD-1234", signInUrl: "https://instabox.test/device?c=1" });
   await user.click(screen.getByRole("button", { name: "Copy sign-in link" }));
@@ -404,8 +446,22 @@ test("the sign-in of a new account says the others stay, copies its link, and ca
   // Why the browser's account was refused shows on the same screen.
   emit({ ...adding, seq: 5, error: { kind: "other", message: "You are already signed in as alex here." } });
   expect(screen.getByText("You are already signed in as alex here.")).toBeTruthy();
+  emit({ ...adding, seq: 6, accounts: [ALEX, { ...BO, status: "signedOut" }] });
+  expect(screen.getByText("Add another account. The others stay as they are.")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Cancel" }));
   expect(calls("cancel_add_account")).toHaveLength(1);
+});
+
+test("the only account can be removed too once its session ended, and nothing else can go there", async () => {
+  const alone = { ...adding, accountId: ALEX.id, accounts: [{ ...ALEX, status: "signedOut" as const }] };
+  show(alone);
+  await userEvent.click(await screen.findByRole("button", { name: "Remove alex" }));
+  expect(calls("sign_out")).toEqual([{ account: ALEX.id }]);
+  // Nobody is here: there is only the sign-in, which moves under the pointer of a double click.
+  emit({ ...alone, seq: 4, accounts: [] });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" }), { detail: 2 });
+  expect(calls("sign_in")).toEqual([]);
+  expect(screen.queryByRole("button", { name: /^(Remove|Cancel|Switch)/ })).toBeNull();
 });
 
 test("an account whose session ended offers its sign-in, the others, and its removal", async () => {
@@ -434,7 +490,7 @@ test("a sign-in the keychain did not give is read again, and is not called signe
   expect(primary()).toEqual(["Sign in with GitHub", "Sign in with Google"]);
   // In the list of an account that works.
   emit({ ...bo, seq: 6, accounts: [{ ...ALEX, status: "unread" }, BO, { ...ALEX, id: "aaaaaaaaaaaa", login: null, status: "unread" }] });
-  await userEvent.click(screen.getByRole("combobox", { name: "Account" }));
+  await userEvent.click(switcher());
   expect(screen.getByRole("option", { name: "alex, needs the keychain" })).toBeTruthy();
   expect(screen.getByRole("option", { name: "Unknown account, needs the keychain" })).toBeTruthy();
 });

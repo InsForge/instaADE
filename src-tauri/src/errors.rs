@@ -76,6 +76,10 @@ impl ErrorView {
         }
     }
 
+    pub fn is_no_connection(&self) -> bool {
+        self.code.as_deref() == Some("network")
+    }
+
     /// An error of `anyhow` for the screen: `no_connection` when it got no answer
     /// (`is_network`), else its whole chain.
     pub fn from_anyhow(e: &anyhow::Error) -> Self {

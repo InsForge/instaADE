@@ -11,12 +11,13 @@ metadata:
 See the canonical development guide at [DEVELOPMENT.md](../../../DEVELOPMENT.md) in the repo root. It covers:
 
 1. **Layout**: every action on a sandbox, the account or this computer is a Rust command in `src-tauri/`, and the React UI in `src/` reaches the API only through those commands.
-2. **Running it**: `bun tauri dev` with hot reload, and the API environment variables.
-3. **Before a pull request**: the local checks, which cover CI's `check` job, tests with every fix, keeping `src/types.ts` in step with Rust.
-4. **ADEs and the sandbox mark**: the `instabox-ades` and `instabox-bridge` keys and the compatibility rules.
-5. **Adding an ADE**: the registry, the ADE modules, the five ways an ADE opens, the flow and UI files, and what each kind of ADE needs.
-6. **Preview builds**: the `preview-build` label, `.github/PREVIEW_AUTHORS`, and the two stage signing flow.
-7. **Releases**: the version bump, the `v*` tag, where the signing secrets live, and in-app updates (the updater key, the updater files and `latest.json`).
+2. **Accounts**: one `Core` for each instabox account, how a command names its account, the keychain entry names, the files the accounts share, and the locks.
+3. **Running it**: `bun tauri dev` with hot reload, and the API environment variables.
+4. **Before a pull request**: the local checks, which cover CI's `check` job, tests with every fix, keeping `src/types.ts` in step with Rust.
+5. **ADEs and the sandbox mark**: the `instabox-ades` and `instabox-bridge` keys and the compatibility rules.
+6. **Adding an ADE**: the registry, the ADE modules, the five ways an ADE opens, the flow and UI files, and what each kind of ADE needs.
+7. **Preview builds**: the `preview-build` label, `.github/PREVIEW_AUTHORS`, and the two stage signing flow.
+8. **Releases**: the version bump, the `v*` tag, where the signing secrets live, and in-app updates (the updater key, the updater files and `latest.json`).
 
 What each ADE does on the sandbox and on the user's computer is in [docs/ades.md](../../../docs/ades.md).
 

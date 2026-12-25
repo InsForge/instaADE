@@ -1,12 +1,15 @@
-//! The commands the UI calls. Each one parses its arguments and hands off to `Core`.
+//! The commands the UI calls. Each one parses its arguments and hands off to a `Core` or to
+//! `Accounts`.
 //! Errors are `ErrorView` values the UI can branch on.
 //!
-//! A command about a sandbox runs in the account the sandbox belongs to. Any other one names the
-//! account whose screen it comes from (`account`), since the popover may show another one by the
-//! time it runs. One about this computer alone runs in the account that shows.
+//! A command about a sandbox runs in the account the sandbox belongs to. One about the list of
+//! accounts goes to `Accounts`, and `sign_out` and `switch_account` name the account to sign out
+//! or to show. One about this computer runs in every account, or in the one that shows. Any other
+//! one names the account whose screen it comes from (`account`), since the popover may show
+//! another one by the time it runs.
 //!
 //! An optional `ade` argument picks the ADE (`"t3"`, `"cmux"`, `"orca"`, `"paradev"`,
-//! `"paseo"`, `"herdr"`, `"amp"`). Without it a command uses the sandbox's own ADE (the first in its mark), else
+//! `"paseo"`, `"herdr"`, `"amp"`, `"rex"`). Without it a command uses the sandbox's own ADE (the first in its mark), else
 //! the default (T3); `create_sandbox` without it creates a plain sandbox, with no ADE.
 
 use std::sync::Arc;
@@ -51,7 +54,7 @@ pub async fn switch_account(accounts: Shared<'_>, account: String) -> Res<()> {
     accounts.switch(&account).await
 }
 
-/// Shows the sign-in of one more account. The others stay signed in.
+/// Shows the sign-in of one more account. The others stay as they are.
 #[tauri::command]
 pub async fn add_account(accounts: Shared<'_>) -> Res<()> {
     accounts.add().await

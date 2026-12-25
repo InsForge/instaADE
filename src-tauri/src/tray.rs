@@ -1,5 +1,6 @@
 //! The menu-bar tray. A left click opens the popover window under the icon; a right click
-//! shows a menu with one item per sandbox, then Open and Quit.
+//! shows a menu with one item per sandbox, then the accounts when there is another one to show,
+//! then Open and Quit.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -107,14 +108,14 @@ pub fn account_rows(state: &AppState) -> Vec<AccountRow> {
         .accounts
         .iter()
         .map(|a| {
-            let login = a.login.as_deref();
-            let known = login.unwrap_or("Unknown account");
+            let known = a.login.as_deref().unwrap_or("Unknown account");
             AccountRow {
                 id: a.id.clone(),
                 label: match a.status {
                     AccountStatus::SignedOut => format!("{known} (signed out)"),
                     AccountStatus::Unread => format!("{known} (needs the keychain)"),
-                    _ => login.unwrap_or("Signed in").to_string(),
+                    AccountStatus::Starting => format!("{known} (starting)"),
+                    AccountStatus::SignedIn => known.to_string(),
                 },
                 shown: a.id == state.account_id,
             }
@@ -485,11 +486,10 @@ pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, show: impl 
 }
 
 /// Shows account `id`, picked in the tray menu, and the menu with its check mark there also
-/// when it showed already: a click on a check item turns its mark over by itself.
+/// when it showed already: a click on a check item turns its mark over by itself. An account that
+/// is gone, from a menu that was open, shows nothing.
 async fn pick_account(app: &AppHandle, accounts: &Accounts, id: &str) {
-    if let Err(e) = accounts.switch(id).await {
-        let _ = accounts.shown().settle::<()>(Err(e));
-    }
+    let _ = accounts.switch(id).await;
     let memo = app.state::<TrayMemo>();
     memo.0.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
     update(app, &accounts.state());
@@ -537,6 +537,10 @@ pub fn build(app: &AppHandle, accounts: Arc<Accounts>) -> tauri::Result<()> {
                             return;
                         };
                         run_action(&core, &verb, &sandbox, || {
+                            // The step waits on its sandbox when another account shows by now.
+                            if !Arc::ptr_eq(&accounts.shown(), &core) {
+                                return;
+                            }
                             let shown = app.clone();
                             // Without the focus: the ADE that just opened keeps it.
                             let _ = app.run_on_main_thread(move || reveal_popover(&shown));
@@ -707,6 +711,30 @@ mod tests {
         // The sign-in of a new account shows, which is not in the list yet.
         assert_eq!(rows(&["alex"], "new"), [("alex".into(), false)]);
         assert_eq!(rows(&[], "new"), []);
+    }
+
+    #[test]
+    fn the_account_menu_says_who_is_not_signed_in() {
+        use AccountStatus::*;
+        let label = |login: Option<&str>, status| {
+            let state = AppState {
+                account_id: "other".into(),
+                accounts: vec![crate::accounts::AccountView {
+                    id: "main".into(),
+                    login: login.map(Into::into),
+                    status,
+                    attention: false,
+                }],
+                ..AppState::default()
+            };
+            account_rows(&state).remove(0).label
+        };
+        assert_eq!(label(Some("alex"), SignedIn), "alex");
+        assert_eq!(label(None, SignedIn), "Unknown account");
+        assert_eq!(label(Some("alex"), SignedOut), "alex (signed out)");
+        assert_eq!(label(Some("alex"), Starting), "alex (starting)");
+        assert_eq!(label(None, Starting), "Unknown account (starting)");
+        assert_eq!(label(None, Unread), "Unknown account (needs the keychain)");
     }
 
     #[test]
