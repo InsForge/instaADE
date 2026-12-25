@@ -350,6 +350,14 @@ test("preview: what takes a while ends when its account signs out", async () => 
     await vi.advanceTimersByTimeAsync(20_000);
     expect((await running).map((r) => r.status)).toEqual(["rejected", "rejected"]);
     expect(await getState()).toEqual(shown);
+    // So does the sign-out of the only account, whose id stays.
+    const last = Promise.allSettled([createSandbox("main", { name: "dev-2", vcpus: 4, memMiB: 8192 }), githubSignIn(shown.sandboxes[0].id)]);
+    await vi.advanceTimersByTimeAsync(1000);
+    await signOut("main");
+    const out = await getState();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect((await last).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(await getState()).toEqual(out);
     expect(vi.getTimerCount()).toBe(0);
   } finally {
     vi.useRealTimers();

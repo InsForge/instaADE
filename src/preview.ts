@@ -209,7 +209,6 @@ function previewSignOut(id: string) {
   // The next steps belong to the account, as in the app.
   if (!accounts.length) state = { ...state, signedIn: false, login: null, nextSteps: [], github: [] };
   else if (id === state.accountId) showAccount(accounts[0].id);
-  parked.delete(id);
   state = { ...state, accounts };
 }
 
@@ -225,7 +224,7 @@ async function later(ms: number) {
   const { accountId } = state;
   do {
     await new Promise((r) => setTimeout(r, ms));
-    if (state.accountId !== accountId && !parked.has(accountId)) throw { kind: "other", message: "The account changed. Nothing was done." };
+    if (!state.accounts.some((a) => a.id === accountId)) throw { kind: "other", message: "The account changed. Nothing was done." };
   } while (state.accountId !== accountId);
 }
 
