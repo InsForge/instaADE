@@ -1,7 +1,8 @@
 import fixture from "./fixtures/state.json";
+import { stepShows } from "./ades";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
+import type { AccountView, AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -111,6 +112,7 @@ function filler(listed: number): SandboxView[] {
 let state: AppState = {
   ...(structuredClone(fixture) as AppState),
   login,
+  accounts: [{ id: "main", login, status: "signedIn", attention: false }],
   progress: null,
   oldApp: null,
   // `?guide=t3-switch` shows the T3 switch guide for dev-workspace.
@@ -145,6 +147,99 @@ let state: AppState = {
   ]) as SandboxView[],
 };
 if (!newUser) state = { ...state, sandboxes: [...state.sandboxes, ...filler(state.sandboxes.length)] };
+
+// ---- accounts: `?accounts=2` starts with a second one, whose Orca step waits for the user ----
+
+/** The states of the accounts the preview does not show. */
+const parked = new Map<string, AppState>();
+/** The number of the last account Add account made: the first is preview-2. */
+let accountsMade = 1;
+/** The account that showed before Add account; Cancel shows it again. */
+let addedFrom = "main";
+/** How long the fake sign-in of a new account waits for its approval. */
+const APPROVE_MS = 8000;
+
+/** Another account, on a paid plan, whose id is its login. */
+function sampleAccount(name: string, sandboxes: SandboxView[]): AppState {
+  const org = { id: `org-${name}`, name, tier: "pro", personal: true };
+  return { ...paidPlan(state), accountId: name, login: name, orgs: [org], orgId: org.id, sandboxes, nextSteps: [], github: [],
+    progress: null, t3Switch: null, error: null };
+}
+
+if (query?.get("accounts") === "2") {
+  const box = { ...(fixture.sandboxes[2] as SandboxView), id: "preview-work-1", name: "billing-service", state: "running" as const, ades: ["orca" as const] };
+  const work = sampleAccount("acme-work", [box, { ...box, id: "preview-work-2", name: "data-pipeline", state: "paused", ades: [] }]);
+  work.nextSteps = [{ sandboxId: box.id, ade: "orca", alias: `instabox-${box.name}`, address: null, seen: null, kind: null, repo: null, cameIn: "orca" }];
+  parked.set(work.accountId, work);
+  state = { ...state, accounts: [...state.accounts, { id: work.accountId, login: work.login, status: "signedIn", attention: true }] };
+}
+
+/** The account that shows goes off the screen and keeps its state. As in the app, an error or a
+ * next step waits there, which the list it returns says. */
+function park(): AccountView[] {
+  const attention = !!state.error || state.nextSteps.some((n) => stepShows(n, picked ?? "instabox"));
+  parked.set(state.accountId, state);
+  return state.accounts.map((a) => (a.id === state.accountId ? { ...a, attention } : a));
+}
+
+/** Shows account `id`. */
+function showAccount(id: string) {
+  const next = parked.get(id);
+  if (!next || id === state.accountId) return;
+  // What is of this computer is the same in every account.
+  const { startAtLogin, oldApp } = state;
+  const accounts = park();
+  state = { ...next, startAtLogin, oldApp, accounts };
+}
+
+/** The sample sign-in. After the last sign-out it brings the sample data back. Another account
+ * shows a sample code and link, then comes in with an empty list. */
+async function previewSignIn() {
+  const { accountId } = state;
+  const first = !state.accounts.length;
+  if (!first) {
+    state = { ...state, signInCode: SAMPLE_CODE, signInUrl: "https://example.invalid/device" };
+    emitPreview();
+    await new Promise((r) => setTimeout(r, APPROVE_MS));
+    // Cancelled, or an earlier click signed it in already.
+    if (state.accountId !== accountId || state.signedIn) return;
+  }
+  const name = first ? login : accountId;
+  state = { ...state, signedIn: true, login: name, signInCode: null, signInUrl: null,
+    accounts: [...state.accounts, { id: accountId, login: name, status: "signedIn", attention: false }] };
+}
+
+/** How often each account signed out. The id of the last one stays, for who signs in next. */
+const signOuts = new Map<string, number>();
+
+function previewSignOut(id: string) {
+  signOuts.set(id, (signOuts.get(id) ?? 0) + 1);
+  const accounts = state.accounts.filter((a) => a.id !== id);
+  const { accountId, startAtLogin, oldApp } = state;
+  // The sample data again, so nothing half done is left. The next steps belong to the account,
+  // as in the app.
+  if (!accounts.length) state = { ...sample, accountId, startAtLogin, oldApp, signedIn: false, login: null, nextSteps: [], github: [], error: null };
+  else if (id === accountId) showAccount(accounts[0].id);
+  state = { ...state, accounts };
+}
+
+function previewAddAccount() {
+  addedFrom = state.accountId;
+  const accounts = park();
+  state = { ...sampleAccount(`preview-${++accountsMade}`, []), accounts, login: null, signedIn: false };
+}
+
+/** Waits `ms`, and until the account it began in shows again: `state` is of the one that shows.
+ * Once that account signed out, the command ends, as in the app. */
+async function later(ms: number) {
+  const { accountId } = state;
+  const before = signOuts.get(accountId);
+  do {
+    await new Promise((r) => setTimeout(r, ms));
+    if (signOuts.get(accountId) !== before) throw { kind: "other", message: "The account changed. Nothing was done." };
+  } while (state.accountId !== accountId);
+}
+
 const listeners = new Set<(s: AppState) => void>();
 /** The ADE the switcher picks, as the app last said (`set_screen`); null: No ADE. */
 let picked: AdeId | null = null;
@@ -173,14 +268,11 @@ function setGithub(id: string, patch: Partial<GithubView>) {
 
 async function previewGithubSignIn(id: string) {
   setGithub(id, { status: "starting" });
-  await new Promise((r) => setTimeout(r, 600));
+  await later(600);
   setGithub(id, { status: "signing", code: SAMPLE_CODE, url: "https://github.com/login/device", copied: true });
-  const cancelled = await new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => resolve(false), AUTHORIZE_MS);
-    cancels.set(id, () => {
-      clearTimeout(timer);
-      resolve(true);
-    });
+  const cancelled = await new Promise<boolean>((resolve, reject) => {
+    later(AUTHORIZE_MS).then(() => resolve(false), reject);
+    cancels.set(id, () => resolve(true));
   });
   cancels.delete(id);
   if (cancelled) return setGithub(id, { status: "signedOut", code: null, url: null });
@@ -231,15 +323,20 @@ function orbSandbox(id: string, name: string, sandboxState: SandboxView["state"]
     autoSleep: { seconds: 0, label: "Never" } };
 }
 
-function seededOrbs(s: AppState): AppState {
-  const asked = query?.get("orbs");
-  if (!asked || asked === "free") return s;
-  const paid: AppState = {
+/** The state with what a paid plan has, and no Amp orbs set up yet. */
+function paidPlan(s: AppState): AppState {
+  return {
     ...s, tier: "pro",
-    sleepChoices: [...s.sleepChoices, { seconds: 0, label: "Never" }],
+    sleepChoices: [...s.sleepChoices.filter((c) => c.seconds !== 0), { seconds: 0, label: "Never" }],
     sizes: [{ vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" }, { vcpus: 4, memMiB: 8192, label: "4 vCPU / 8 GB" }, { vcpus: 8, memMiB: 16384, label: "8 vCPU / 16 GB" }],
     orbs: { allowed: true, step: null, providerId: null, status: null },
   };
+}
+
+function seededOrbs(s: AppState): AppState {
+  const asked = query?.get("orbs");
+  if (!asked || asked === "free") return s;
+  const paid = paidPlan(s);
   if (asked === "setup") return paid;
   const provider = orbSandbox(ORBS_PROVIDER, "amp-orb-provider", "running", "ampOrbProvider", "2 vCPU / 4 GB");
   const orbs = asked === "connected"
@@ -260,7 +357,7 @@ function setOrbs(patch: Partial<OrbsView>) {
   emitPreview();
 }
 
-const orbsWait = (ms = 1500) => new Promise((r) => setTimeout(r, ms));
+const orbsWait = (ms = 1500) => later(ms);
 
 async function previewOrbsSetUp() {
   const had = state.sandboxes.some((s) => s.role === "ampOrbProvider");
@@ -299,6 +396,8 @@ async function previewOrbsRemove() {
 
 // After the constants above: the sample state needs them.
 state = seededOrbs(state);
+/** The state the preview starts with. */
+const sample = state;
 
 // ---- a fake create: as the API lists them, the new sandbox comes last ----
 
@@ -308,7 +407,7 @@ let made = 0;
 
 async function previewCreate(args: Record<string, unknown>) {
   const ade = (args.ade as AdeId | undefined) ?? null;
-  const wait = () => new Promise((r) => setTimeout(r, CREATE_STEP_MS));
+  const wait = () => later(CREATE_STEP_MS);
   const step = (patch: Partial<ProgressView>) => {
     if (state.progress) state = { ...state, progress: { ...state.progress, ...patch } };
     emitPreview();
@@ -360,7 +459,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
       };
       const fullName = String(args.repo);
       setRepo({ fullName, status: "cloning", error: null });
-      await new Promise((r) => setTimeout(r, 4000));
+      await later(4000);
       if (state.nextSteps.some((n) => n.sandboxId === id && n.repo?.status === "cloning")) setRepo({ fullName, status: "ready", error: null });
       return undefined;
     }
@@ -379,9 +478,11 @@ export async function invokePreview(command: string, args: Record<string, unknow
       throw { kind: "other", message: `Paradev needs git's name and email on ${name} for a session. ${fix}` };
     }
     case "ssh_command": return "ssh preview@example.invalid";
-    case "sign_in": state = { ...state, signedIn: true }; break;
-    // The next steps belong to the account, as in the app.
-    case "sign_out": state = { ...state, signedIn: false, nextSteps: [], github: [] }; break;
+    case "sign_in": await previewSignIn(); break;
+    case "sign_out": previewSignOut(String(args.account)); break;
+    case "switch_account": showAccount(String(args.account)); break;
+    case "add_account": previewAddAccount(); break;
+    case "cancel_add_account": showAccount(addedFrom); break;
     case "switch_org": {
       const org = state.orgs.find((o) => o.id === args.orgId);
       if (org) state = { ...state, orgId: org.id, tier: org.tier };
@@ -438,8 +539,9 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "close_t3_switch": state = { ...state, t3Switch: null }; break;
     case "orbs_set_up": return previewOrbsSetUp();
     case "orbs_refresh": return undefined;
-    case "orbs_sign_in": void previewOrbsSignIn(); return undefined;
-    case "orbs_rebuild_image": void previewOrbsRebuild(); return undefined;
+    // These two answer at once, and nobody waits for an account that signed out meanwhile.
+    case "orbs_sign_in": previewOrbsSignIn().catch(() => {}); return undefined;
+    case "orbs_rebuild_image": previewOrbsRebuild().catch(() => {}); return undefined;
     case "orbs_remove": return previewOrbsRemove();
     default:
       throw { kind: "other", message: "This is a browser preview. Use the InstaADE menu bar app for this action." };

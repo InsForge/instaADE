@@ -62,17 +62,30 @@ impl<S: SshTokenStore + ?Sized> SshTokenStore for &S {
 
 /// The OS keychain: one entry per kind, account `ssh-tokens` (ordinary) or
 /// `ssh-tokens-background`, each holding a JSON map from sandbox id to token, so sign-out can
-/// remove them all. The ordinary entry is the one older releases keep every token in.
-pub struct KeyringSshStore;
+/// remove them all. The ordinary entry is the one older releases keep every token in. Each
+/// instabox account of this computer has its own two (`accounts::entry_name`), so a sign-out
+/// takes the tokens of that account only.
+pub struct KeyringSshStore {
+    account: String,
+    /// Serializes read-change-write of the entries. One for each account: on macOS, no account
+    /// waits while the keychain asks the user for the entry of another.
+    lock: StdMutex<()>,
+}
 
 const SSH_ACCOUNT: &str = "ssh-tokens";
 const BACKGROUND_ACCOUNT: &str = "ssh-tokens-background";
-/// Serializes read-change-write of the entries.
-static SSH_LOCK: StdMutex<()> = StdMutex::new(());
 
 type TokenMap = HashMap<String, SshToken>;
 
 impl KeyringSshStore {
+    /// The entries of the instabox account `id` of this computer.
+    pub fn of(id: &str) -> KeyringSshStore {
+        KeyringSshStore {
+            account: id.to_string(),
+            lock: StdMutex::new(()),
+        }
+    }
+
     fn account(kind: Kind) -> &'static str {
         match kind {
             Kind::Ordinary => SSH_ACCOUNT,
@@ -80,21 +93,21 @@ impl KeyringSshStore {
         }
     }
 
-    fn entry(kind: Kind) -> std::result::Result<keyring::Entry, String> {
-        keyring::Entry::new(crate::keychain_service(), Self::account(kind))
-            .map_err(|e| e.to_string())
+    fn entry(&self, kind: Kind) -> std::result::Result<keyring::Entry, String> {
+        let name = crate::accounts::entry_name(Self::account(kind), &self.account);
+        keyring::Entry::new(crate::keychain_service(), &name).map_err(|e| e.to_string())
     }
 
-    fn read(kind: Kind) -> std::result::Result<TokenMap, String> {
-        match Self::entry(kind)?.get_password() {
+    fn read(&self, kind: Kind) -> std::result::Result<TokenMap, String> {
+        match self.entry(kind)?.get_password() {
             Ok(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
             Err(keyring::Error::NoEntry) => Ok(TokenMap::new()),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    fn delete(kind: Kind) -> std::result::Result<(), String> {
-        match Self::entry(kind)?.delete_credential() {
+    fn delete(&self, kind: Kind) -> std::result::Result<(), String> {
+        match self.entry(kind)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
@@ -103,27 +116,33 @@ impl KeyringSshStore {
 
 impl SshTokenStore for KeyringSshStore {
     fn load(&self, id: &str, kind: Kind) -> std::result::Result<Option<SshToken>, String> {
-        let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(Self::read(kind)?.remove(id))
+        crate::in_keychain(|| {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(self.read(kind)?.remove(id))
+        })
     }
 
     fn save(&self, id: &str, kind: Kind, token: &SshToken) -> std::result::Result<(), String> {
-        let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = Self::read(kind)?;
-        all.insert(id.to_string(), token.clone());
-        let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
-        Self::entry(kind)?
-            .set_password(&json)
-            .map_err(|e| e.to_string())
+        crate::in_keychain(|| {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = self.read(kind)?;
+            all.insert(id.to_string(), token.clone());
+            let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+            self.entry(kind)?
+                .set_password(&json)
+                .map_err(|e| e.to_string())
+        })
     }
 
     /// Removes both entries, the second also when the first fails, and answers the first
     /// failure.
     fn clear_all(&self) -> std::result::Result<(), String> {
-        let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let ordinary = Self::delete(Kind::Ordinary);
-        let background = Self::delete(Kind::Background);
-        ordinary.and(background)
+        crate::in_keychain(|| {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let ordinary = self.delete(Kind::Ordinary);
+            let background = self.delete(Kind::Background);
+            ordinary.and(background)
+        })
     }
 }
 

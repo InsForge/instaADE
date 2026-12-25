@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod ade;
 pub mod agents;
 pub mod api;
@@ -30,12 +31,15 @@ use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_opener::OpenerExt;
 
+use crate::accounts::{Accounts, Parts, Seat};
 use crate::app::{AppState, Core, Opener, api_base};
+use crate::auth::KeyringStore;
+use crate::clipboard::SecretClipboard;
 use crate::connected::FileConnectedStore;
 use crate::mcp::KeyringKeyStore;
 use crate::settings::FileSettings;
 use crate::ssh::KeyringSshStore;
-use crate::updater::{PluginSource, Updater};
+use crate::updater::{PluginSource, UpdateView, Updater};
 
 /// InstaBox's bundle identifier. Instabox Preview has its own.
 pub(crate) const APP_IDENTIFIER: &str = "sh.instabox.bridge";
@@ -98,46 +102,94 @@ pub fn run() {
                         .map_err(|e| e.to_string())
                 })
             };
-            let emit = {
+            let publish = {
                 let h = handle.clone();
                 Arc::new(move |state: &AppState| {
                     let _ = h.emit("state", state);
                     tray::update(&h, state);
                 })
             };
-            let core = Arc::new(Core::new(
-                api_base(std::env::var("INSTABOX_API_URL").ok()),
-                Arc::new(KeyringKeyStore),
-                // Each flow wraps it so a new background token also rewrites the sandbox's SSH
-                // host (Orca, Paseo) of the flow's account only (`Core::token_store`). A
-                // sign-out removes the hosts of its account (`Core::transition`).
-                Arc::new(KeyringSshStore),
-                Arc::new(FileConnectedStore::new(
-                    handle
-                        .path()
-                        .app_config_dir()
-                        .unwrap_or_default()
-                        .join("connected.json"),
-                )),
-                opener,
-                emit,
-                dirs::home_dir().unwrap_or_default(),
-            ));
-            // Later on the GitHub sign-in of a sandbox, and Done on Orca's and Paseo's next step,
-            // last across restarts.
-            core.set_settings(Arc::new(FileSettings::new(
-                handle
-                    .path()
-                    .app_config_dir()
-                    .unwrap_or_default()
-                    .join("settings.json"),
-            )));
+            let config_dir = handle.path().app_config_dir().unwrap_or_default();
+            let visible = {
+                let h = handle.clone();
+                Arc::new(move || {
+                    h.get_webview_window(tray::MAIN_WINDOW)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false)
+                })
+            };
+            // The T3 local proxy: on unless INSTAADE_T3_PROXY turns it off. One serves the
+            // sandboxes of every account, so it is made after them and given to each.
+            let gate = t3proxy::Gate::from_env();
+            let t3_proxy_dir = config_dir.join("t3-proxy");
+            let base = api_base(std::env::var("INSTABOX_API_URL").ok());
+            // A core for each instabox account of this computer. Each has its own keychain
+            // entries. The files name the user in what they keep, and are one for all of them.
+            let shared_hub: Arc<OnceLock<Arc<t3proxy::Hub>>> = Arc::default();
+            let build = {
+                let (h, hub) = (handle.clone(), shared_hub.clone());
+                let connected =
+                    Arc::new(FileConnectedStore::new(config_dir.join("connected.json")));
+                // Later on the GitHub sign-in of a sandbox, and Done on Orca's and Paseo's next
+                // step, last across restarts.
+                let settings = Arc::new(FileSettings::new(config_dir.join("settings.json")));
+                let clipboard = Arc::new(SecretClipboard::system());
+                let (base, visible) = (base.clone(), visible.clone());
+                let t3_proxy_dir = t3_proxy_dir.clone();
+                Arc::new(move |seat: Seat| {
+                    let core = Core::new(
+                        base.clone(),
+                        Arc::new(KeyringKeyStore::of(&seat.id)),
+                        // Each flow wraps it so a new background token also rewrites the
+                        // sandbox's SSH host (Orca, Paseo) of the flow's account only
+                        // (`Core::token_store`). A sign-out removes the hosts of its account
+                        // (`Accounts::settle_hosts`).
+                        Arc::new(KeyringSshStore::of(&seat.id)),
+                        connected.clone(),
+                        opener.clone(),
+                        seat.emit,
+                        dirs::home_dir().unwrap_or_default(),
+                    )
+                    .with_clipboard(clipboard.clone());
+                    core.set_settings(settings.clone());
+                    core.set_t3_proxy_dir(t3_proxy_dir.clone());
+                    if let Some(hub) = hub.get() {
+                        core.set_t3_proxy(hub.clone(), gate);
+                    }
+                    // A connect's next step shows a hidden popover, without the focus. One of an
+                    // account the popover does not show waits on its sandbox there.
+                    core.set_show_popover({
+                        let (h, shown) = (h.clone(), seat.shown.clone());
+                        Arc::new(move || {
+                            if shown() {
+                                let app = h.clone();
+                                let _ = h.run_on_main_thread(move || tray::reveal_popover(&app));
+                            }
+                        })
+                    });
+                    core.set_popover_shown({
+                        let (visible, shown) = (visible.clone(), seat.shown);
+                        Arc::new(move || shown() && visible())
+                    });
+                    core
+                })
+            };
+            let accounts = Accounts::new(Parts {
+                base,
+                file: config_dir.join("accounts.json"),
+                build,
+                tokens: Arc::new(|id: &str| Arc::new(KeyringStore::of(id))),
+                publish,
+                visible,
+                api_key: std::env::var("INSTABOX_API_KEY").is_ok_and(|k| !k.is_empty()),
+            });
             let release = !cfg!(debug_assertions);
             // On macOS 13 and later, a LaunchAgent an older build wrote becomes the app's own
             // login item.
             login::migrate(&handle, release);
             // macOS: a copy of the app from before it was InstaADE is offered for the Trash.
-            core.set_old_app(old_app::look(&app.config().identifier, release));
+            let old = old_app::look(&app.config().identifier, release);
+            accounts.each(|c| c.set_old_app(old.clone()));
             // Without a config dir there is nowhere to save the marker, so no default.
             let marker = handle
                 .path()
@@ -174,58 +226,33 @@ pub fn run() {
                     }
                 }
             }
-            core.set_start_at_login(login::is_enabled(&handle));
-            // The T3 local proxy: on unless INSTAADE_T3_PROXY turns it off.
-            let gate = t3proxy::Gate::from_env();
-            let t3_proxy_dir = handle
-                .path()
-                .app_config_dir()
-                .unwrap_or_default()
-                .join("t3-proxy");
-            core.set_t3_proxy_dir(t3_proxy_dir.clone());
+            let at_login_on = login::is_enabled(&handle);
+            accounts.each(|c| c.set_start_at_login(at_login_on));
             if gate.on() {
-                let source: t3proxy::hub::ClientSource = {
-                    let core = Arc::downgrade(&core);
-                    Arc::new(move || core.upgrade().and_then(|c| c.current_client()))
-                };
                 let hub = t3proxy::Hub::new(
                     t3_proxy_dir,
-                    Arc::new(t3proxy::hub::Instabox::new(source)),
+                    Arc::new(t3proxy::hub::Instabox::new(accounts.for_proxies())),
                     Arc::new(t3proxy::hub::KeyringTokenStore),
                     t3proxy::runtime::Tuning::default(),
                     // A T3 without DPoP gets a bearer session only with INSTAADE_T3_PROXY=any.
                     gate == t3proxy::Gate::Any,
                 );
-                core.set_t3_proxy(hub.clone(), gate);
+                // For the accounts added later, and for those already here.
+                let _ = shared_hub.set(hub.clone());
+                accounts.each(|c| c.set_t3_proxy(hub.clone(), gate));
                 tauri::async_runtime::spawn(async move { hub.start_saved().await });
             }
-            // A connect's next step shows a hidden popover, without the focus.
-            core.set_show_popover({
-                let h = handle.clone();
-                Arc::new(move || {
-                    let shown = h.clone();
-                    let _ = h.run_on_main_thread(move || tray::reveal_popover(&shown));
-                })
-            });
-            core.set_popover_shown({
-                let h = handle.clone();
-                Arc::new(move || {
-                    h.get_webview_window(tray::MAIN_WINDOW)
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false)
-                })
-            });
-            app.manage(core.clone());
+            app.manage(accounts.clone());
             let updates = Arc::new(Updater::new(
                 handle.package_info().version.clone(),
                 updater::enabled(&app.config().identifier, release),
                 Arc::new(PluginSource::new(handle.clone(), {
-                    let c = core.clone();
-                    Arc::new(move || c.on_quit())
+                    let a = accounts.clone();
+                    Arc::new(move || a.shown().on_quit())
                 })),
                 {
-                    let c = core.clone();
-                    Arc::new(move |u| c.set_update(Some(u)))
+                    let a = accounts.clone();
+                    Arc::new(move |u: UpdateView| a.each(|c| c.set_update(Some(u.clone()))))
                 },
                 // Through the app's exit, so `on_quit` runs before the new version starts.
                 {
@@ -236,7 +263,7 @@ pub fn run() {
             updates.publish();
             app.manage(updates.clone());
             tauri::async_runtime::spawn(updates.run());
-            tray::build(&handle, core.clone())?;
+            tray::build(&handle, accounts.clone())?;
             // Opened by hand: show where the app lives. Started at login: stay in the menu bar.
             if !at_login {
                 let h = handle.clone();
@@ -247,14 +274,7 @@ pub fn run() {
                 });
             }
 
-            let starter = core.clone();
-            tauri::async_runtime::spawn(async move { starter.start().await });
-            let h = handle.clone();
-            tauri::async_runtime::spawn(core.run_loop(move || {
-                h.get_webview_window(tray::MAIN_WINDOW)
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(false)
-            }));
+            tauri::async_runtime::spawn(async move { accounts.start().await });
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -271,6 +291,10 @@ pub fn run() {
             commands::get_state,
             commands::sign_in,
             commands::sign_out,
+            commands::switch_account,
+            commands::add_account,
+            commands::cancel_add_account,
+            commands::read_sign_ins,
             commands::switch_org,
             commands::create_sandbox,
             commands::connect_sandbox,
@@ -329,9 +353,10 @@ pub fn run() {
         // A copied SSH address whose minute is not up yet does not outlive the app, nor an
         // update's restart.
         if let tauri::RunEvent::Exit = event
-            && let Some(core) = app.try_state::<Arc<Core>>()
+            && let Some(accounts) = app.try_state::<Arc<Accounts>>()
         {
-            core.on_quit();
+            // The accounts share one clipboard.
+            accounts.shown().on_quit();
         }
     });
 }
@@ -350,9 +375,68 @@ fn autostart<R: tauri::Runtime>(identifier: &str) -> tauri::plugin::TauriPlugin<
     builder.build()
 }
 
+/// Runs `f`, a call to the OS keychain. On Linux the keyring may ask for its password first, and
+/// the call lasts until the user answers. Each account of this computer can wait there at the
+/// same time, and they could be as many as the threads of the async runtime: this gives it
+/// another thread meanwhile, so the rest of the app goes on.
+///
+/// There, one call at a time: GNOME's keyring asks once, and when the user cancels that, a call
+/// that waited behind it never ends. On macOS each entry has a question of its own, and the
+/// sign-in or the SSH tokens of an account do not wait for the question of another account.
+pub(crate) fn in_keychain<R>(f: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    let f = || {
+        #[cfg(target_os = "linux")]
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        #[cfg(target_os = "linux")]
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    };
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_KEYCHAIN_SERVICE, service_or_default};
+    use super::{DEFAULT_KEYCHAIN_SERVICE, in_keychain, service_or_default};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn the_app_goes_on_while_every_account_waits_for_the_keychain() {
+        const SOON: Duration = Duration::from_secs(10);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        // As many accounts as threads, and nobody types the password.
+        let (asks, asked) = channel();
+        let answers: Vec<_> = (0..2)
+            .map(|_| {
+                let (answer, answered) = channel::<()>();
+                let asks = asks.clone();
+                rt.spawn(async move {
+                    asks.send(()).unwrap();
+                    in_keychain(|| {
+                        let _ = answered.recv();
+                    });
+                });
+                answer
+            })
+            .collect();
+        for _ in 0..2 {
+            asked.recv_timeout(SOON).unwrap();
+        }
+        let (done, goes_on) = channel();
+        rt.spawn(async move { done.send(()).unwrap() });
+        let goes_on = goes_on.recv_timeout(SOON);
+        drop(answers);
+        assert_eq!(goes_on, Ok(()));
+        // Outside the runtime it is a plain call.
+        assert_eq!(in_keychain(|| 7), 7);
+    }
 
     fn identifier(conf: &str) -> String {
         let v: serde_json::Value = serde_json::from_str(conf).unwrap();

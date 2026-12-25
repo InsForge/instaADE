@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import fixture from "./fixtures/state.json";
@@ -19,6 +19,7 @@ import App from "./App";
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   invoke.mockReset();
 });
 
@@ -130,8 +131,8 @@ test("the guide takes focus without scrolling the popover, so Done leaves no bla
   const focus = vi.spyOn(HTMLElement.prototype, "focus");
   show(guide);
   await screen.findByRole("dialog", { name: title });
-  const calls = focus.mock.calls.filter((_, i) => (focus.mock.contexts[i] as HTMLElement).getAttribute("role") === "dialog");
-  expect(calls.length).toBeGreaterThan(0);
-  for (const c of calls) expect(c[0]).toEqual({ preventScroll: true });
+  const calls = () => focus.mock.calls.filter((_, i) => (focus.mock.contexts[i] as HTMLElement).getAttribute("role") === "dialog");
+  await waitFor(() => expect(calls().length).toBeGreaterThan(0));
+  for (const c of calls()) expect(c[0]).toEqual({ preventScroll: true });
   focus.mockRestore();
 });

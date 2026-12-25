@@ -1,8 +1,20 @@
 {
+  "seq": 0,
+  "accountId": "main",
+  "accounts": [
+    {
+      "id": "main",
+      "login": "alex",
+      "status": "signedIn",
+      "attention": false
+    }
+  ],
   "signedIn": true,
   "starting": false,
+  "keychainRefused": false,
   "login": "alex",
   "signInCode": null,
+  "signInUrl": null,
   "orgs": [
     {
       "id": "org-me",

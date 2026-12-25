@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
 import { agentSignIn, isBrowserPreview, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
 import type { Agent } from "./api";
+import { AccountSwitcher } from "./Accounts";
 import { AdeMissing } from "./AdeCards";
 import { AdeBadge, adeName, connectedHere, hasAde, localAde } from "./ades";
 import type { Mode } from "./ades";
@@ -310,14 +311,15 @@ export default function SandboxList(props: Props) {
         </div>
       )}
       <div className="foot workspace-footer">
-        <SelectMenu
+        {/* With one workspace there is nothing to pick: its name is part of the account's menu. */}
+        <AccountSwitcher state={state} run={run} name={state.orgs.length < 2 ? workspaceName : undefined} />
+        {state.orgs.length > 1 && <SelectMenu
           className="workspace-picker"
           label="Workspace"
           value={state.orgId ?? ""}
           above
-          disabled={state.orgs.length < 2}
           onChange={(value) => {
-            void run(() => switchOrg(value));
+            void run(() => switchOrg(state.accountId, value));
           }}
           options={state.orgs.map((org) => ({
             value: org.id,
@@ -332,7 +334,7 @@ export default function SandboxList(props: Props) {
         >
           <span className="workspace-name">{workspaceName}</span>
           <img src={unfold} alt="" />
-        </SelectMenu>
+        </SelectMenu>}
         <div className="workspace-actions">
           <button
             className="icon-btn hd"

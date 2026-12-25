@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import fixture from "./fixtures/state.json";
@@ -224,11 +224,11 @@ test("github: signed in, the green block names the account and the commit identi
 test("github: the steps show in every mode, after the ADE's next step", async () => {
   for (const mode of ["instabox", "t3", "cmux", "orca", "paradev", "paseo", "herdr", "amp", "rex"]) {
     localStorage.setItem(modeKey("alex"), mode);
+    invoke.mockClear();
     const state = show([signedOut]);
-    await screen.findByText("dev-1");
     // Paseo's step came in the pick the screen shows (a pick of an ADE not on this computer
     // shows No ADE), as the back end heard of it.
-    const cameIn = invoke.mock.calls.filter((c) => c[0] === "set_screen").at(-1)![1].ade;
+    const cameIn = await waitFor(() => invoke.mock.calls.find((c) => c[0] === "set_screen")![1].ade);
     act(() => emit({ ...state, nextSteps: [{ sandboxId: "a", ade: "paseo", alias: "instabox-dev-1", address: "ssh://instabox-dev-1", seen: null, kind: null, repo: null, cameIn }] }));
     const row = within(rowOf("dev-1"));
     const regions = row.getAllByRole("region").map((r) => r.getAttribute("aria-label"));

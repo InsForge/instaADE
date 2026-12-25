@@ -224,22 +224,22 @@ test("next steps: each screen tells the back end which steps it shows, so only t
   const screens = () => invoke.mock.calls.filter((c) => c[0] === "set_screen").map((c) => c[1]);
   await screen.findByText("name-a");
   // The list shows every step, in the picked ADE.
-  expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: "t3" });
+  expect(screens().at(-1)).toEqual({ account: "main", list: true, sandbox: null, ade: "t3" });
   // A sandbox's details show its own step only.
   await userEvent.click(screen.getByText("name-a"));
-  expect(screens().at(-1)).toEqual({ list: false, sandbox: "a", ade: "t3" });
+  expect(screens().at(-1)).toEqual({ account: "main", list: false, sandbox: "a", ade: "t3" });
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
-  expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: "t3" });
+  expect(screens().at(-1)).toEqual({ account: "main", list: true, sandbox: null, ade: "t3" });
   // Another pick shows other steps: the back end hears of it too. No ADE is none.
   await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
   await userEvent.click(screen.getByRole("menuitemradio", { name: /cmux/ }));
-  expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: "cmux" });
+  expect(screens().at(-1)).toEqual({ account: "main", list: true, sandbox: null, ade: "cmux" });
   await userEvent.click(screen.getByRole("button", { name: /Switch ADE/ }));
   await userEvent.click(screen.getByRole("menuitemradio", { name: /No ADE/ }));
-  expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: null });
+  expect(screens().at(-1)).toEqual({ account: "main", list: true, sandbox: null, ade: null });
   // Settings shows none.
   await userEvent.click(screen.getByRole("button", { name: "Settings" }));
-  expect(screens().at(-1)).toEqual({ list: false, sandbox: null, ade: null });
+  expect(screens().at(-1)).toEqual({ account: "main", list: false, sandbox: null, ade: null });
 });
 
 test("next steps: signed out, Escape hides the popover though a menu was open at sign-out", async () => {

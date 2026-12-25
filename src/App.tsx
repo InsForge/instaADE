@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { Dispatch, MouseEvent, RefObject, SetStateAction } from "react";
+import { StartingExits } from "./Accounts";
 import { adeSwitched, connectSandbox, createSandbox, deleteSandbox, getState, hidePopover, onState, openInAde, openRepo, orbsRefresh, setScreen, toErrorView } from "./api";
 import AdePicker from "./AdePicker";
 import AmpOrbs, { OrbSandboxDetails, orbsProvider } from "./AmpOrbs";
 import type { Mode } from "./ades";
-import { agentKey } from "./common";
+import { agentKey, focusLost } from "./common";
 import type { AgentCache, OnAgentStatus } from "./common";
 import Details from "./Details";
 import ErrorNotice from "./ErrorNotice";
@@ -43,9 +45,82 @@ const ORBS_CHECK_MS = 12 * 3_600_000;
 /** T3 Code keeps a deleted sandbox it paired with, and has no way for InstaADE to remove it. */
 export const t3Leftover = (name: string) => `T3 Code still lists ${name}. In T3 Code, open Settings → Environments and remove it.`;
 
-/** `showHero`: the browser preview's original hero layout (`?layout=hero`). */
+/**
+ * The state from the back end, on the screen of its account. Each account has a screen of its own
+ * (`key`): a switch starts the other account on its list, and an answer for a screen that is gone,
+ * such as a failed Resume of the account before, changes nothing on this one. What must outlast a
+ * switch there and back is kept here, by account, login or sandbox.
+ *
+ * `showHero`: the browser preview's original hero layout (`?layout=hero`).
+ */
 export default function App({ showHero = false }: { showHero?: boolean }) {
   const [state, setState] = useState<AppState | null>(null);
+  // The last create of each account, by account, so its row has its name again after a switch
+  // there and back.
+  const [creates, setCreates] = useState<Record<string, PendingCreate>>({});
+  const [agents, setAgents] = useState<AgentCache>({});
+  const picker = useMode(state);
+  const tip = useTip(state?.login ?? null);
+  const stepsSeen = useRef<StepsSeen>({});
+
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let gone = false;
+    // A state that comes late, such as one from before a switch, is dropped.
+    const take = (s: AppState) => setState((cur) => (cur && s.seq < cur.seq ? cur : s));
+    onState(take).then((u) => (gone ? u() : (off = u)));
+    getState().then((s) => setState((cur) => cur ?? s), () => {});
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, []);
+
+  const account = state?.accountId ?? "";
+  // The control the user switched with went with its screen. The keyboard goes on from the account
+  // button of the new screen, from the first button of a sign-in, or from the picked ADE where
+  // that is asked for.
+  const last = useRef(account);
+  useEffect(() => {
+    const switched = last.current !== "" && last.current !== account;
+    last.current = account;
+    if (switched && focusLost()) {
+      document.querySelector<HTMLElement>(".account-picker, .setup .sign-in button, .pick-ade-list [aria-checked='true']")?.focus();
+    }
+  }, [account]);
+
+  return (
+    <Popover
+      key={account}
+      state={state}
+      pending={creates[account] ?? null}
+      onPending={(create) => setCreates((all) => ({ ...all, [account]: create }))}
+      agents={agents}
+      setAgents={setAgents}
+      picker={picker}
+      tip={tip}
+      stepsSeen={stepsSeen}
+      showHero={showHero}
+    />
+  );
+}
+
+/** The next steps the screen of each account showed already, by account. */
+type StepsSeen = Record<string, Set<string>>;
+
+interface PopoverProps {
+  state: AppState | null;
+  pending: PendingCreate | null;
+  onPending: (create: PendingCreate) => void;
+  agents: AgentCache;
+  setAgents: Dispatch<SetStateAction<AgentCache>>;
+  picker: ReturnType<typeof useMode>;
+  tip: ReturnType<typeof useTip>;
+  stepsSeen: RefObject<StepsSeen>;
+  showHero: boolean;
+}
+
+function Popover({ state, pending, onPending, agents, setAgents, picker, tip, stepsSeen, showHero }: PopoverProps) {
   const [view, setView] = useState<View>({ name: "list" });
   // The error of the last rejected command. state.error covers the rest.
   const [failure, setFailure] = useState<ErrorView | null>(null);
@@ -53,23 +128,23 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   // it. What the user does next in an ADE is not one: it stays in state.nextSteps.
   const [notice, setNotice] = useState<string | null>(null);
   const [menu, setMenu] = useState<Menu>(null);
-  const [agents, setAgents] = useState<AgentCache>({});
-  const [pending, setPending] = useState<PendingCreate | null>(null);
   const [switcher, setSwitcher] = useState(false);
   const root = useRef<HTMLElement>(null);
-  const { mode, ask, choose } = useMode(state);
-  const tip = useTip(state?.login ?? null);
+  const accountId = state?.accountId ?? "";
+  const { mode, ask, choose } = picker;
 
+  // The second click of a double click may land here when the first one, such as a switch, brought
+  // this screen. It was not meant for what is under it now.
+  const clicked = useRef(false);
+  const onClickCapture = (e: MouseEvent) => {
+    if (e.detail > 1 && !clicked.current) {
+      e.preventDefault();
+      e.stopPropagation();
+    } else clicked.current = true;
+  };
   useEffect(() => {
-    let off: (() => void) | undefined;
-    let gone = false;
-    onState(setState).then((u) => (gone ? u() : (off = u)));
-    getState().then((s) => setState((cur) => cur ?? s), () => {});
-    return () => {
-      gone = true;
-      off?.();
-    };
-  }, []);
+    clicked.current = false;
+  }, [state?.starting, state?.signedIn, state?.accounts.length]);
 
   // Escape hides the popover, as a click elsewhere does, also while a new next step holds it
   // open. An open menu or dialog takes Escape first; on the sign-in screen, none shows.
@@ -90,19 +165,20 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const orbsProviderId = state ? orbsProvider(state)?.id : undefined;
   useEffect(() => {
     if (!orbsProviderId) return;
-    const check = () => void orbsRefresh().catch(() => {});
+    const check = () => void orbsRefresh(accountId).catch(() => {});
     check();
     const t = setInterval(check, ORBS_CHECK_MS);
     return () => clearInterval(t);
-  }, [orbsProviderId]);
+  }, [orbsProviderId, accountId]);
 
   // A new step holds the popover open only while the screen shows it: the list every step, a
   // sandbox's details its own, other screens none, and each only in the picked ADE or the one
   // it came in (`ades.stepShows`). The back end hears of each screen and pick.
   const pickedAde = mode === "instabox" ? null : mode;
   useEffect(() => {
-    setScreen(view.name === "list", view.name === "details" ? view.id : null, pickedAde).catch(() => {});
-  }, [view, pickedAde]);
+    if (!accountId) return;
+    setScreen(accountId, view.name === "list", view.name === "details" ? view.id : null, pickedAde).catch(() => {});
+  }, [view, pickedAde, accountId]);
 
   // The sandbox a create makes scrolls into view, since the list keeps the API's order, which
   // puts it last: its pending row at once, its own row once listed, and again each time the
@@ -137,17 +213,16 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
 
   // A next step that just came scrolls into view, such as one on a row far down the list,
   // once it is on the screen: a step that came while another screen showed waits for the
-  // list. Steps that were there already do not, so going back from a sandbox's details, or
-  // picking an ADE again, keeps the list where it was.
-  const stepsSeen = useRef<Set<string> | null>(null);
+  // list, and one that came in an account the popover did not show for its screen. Steps that
+  // were there already do not, so going back from a sandbox's details, or picking an ADE again,
+  // keeps the list where it was.
   useEffect(() => {
     if (!state) return;
     const keys = state.nextSteps.map(stepKey);
-    const seen = stepsSeen.current;
-    if (!seen) {
-      stepsSeen.current = new Set(keys);
-      return;
-    }
+    const all = stepsSeen.current;
+    // On the first screen after the launch, the steps were there already, so they count as seen.
+    all[accountId] ??= new Set(Object.keys(all).length ? [] : keys);
+    const seen = all[accountId];
     // A step that went and comes back is new again.
     for (const k of seen) if (!keys.includes(k)) seen.delete(k);
     const shown = keys.flatMap((k) => {
@@ -156,7 +231,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     });
     for (const { k } of shown) seen.add(k);
     shown[0]?.block.scrollIntoView?.({ block: "nearest" });
-  }, [state, view, mode]);
+  }, [state, view, mode, accountId, stepsSeen]);
 
   const run = useCallback((f: () => Promise<unknown>) => {
     setFailure(null);
@@ -181,7 +256,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
       }
       return c[k] === signedIn ? c : { ...c, [k]: signedIn };
     });
-  }, []);
+  }, [setAgents]);
 
   const closeMenu = useCallback(() => setMenu(null), []);
   // Opening the switcher shows what the tip says, so the tip is done. Stable, since the open
@@ -207,8 +282,16 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   }, [menuGone]);
 
   // Until the back end has read the saved sign-in, such as at the restart after an update, the
-  // popover stays empty: signedIn is not known yet, so the sign-in would flash.
-  if (!state || state.starting) return <main className="popover" ref={root} />;
+  // popover stays empty: signedIn is not known yet, so the sign-in would flash. An account whose
+  // sign-in takes long, such as while the keychain asks the user, says so and leaves a way to the
+  // others.
+  if (!state || state.starting) {
+    return (
+      <main className="popover" ref={root} onClickCapture={onClickCapture}>
+        {state && <StartingExits state={state} run={run} />}
+      </main>
+    );
+  }
 
   const error = failure ?? state.error;
   const signedOut = !state.signedIn || error?.kind === "signedOut";
@@ -258,16 +341,16 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   };
   const create = (args: CreateArgs, size: string) => {
     made.current = null;
-    setPending({ name: args.name, size });
+    onPending({ name: args.name, size });
     go({ name: "list" });
-    void run(() => createSandbox(args));
+    void run(() => createSandbox(accountId, args));
   };
   const toggleMenu = (id: string, anchor: HTMLElement) =>
     setMenu((m) => (m && m.id === id && m.anchor === anchor ? null : { id, anchor }));
   const pickMode = (m: Mode) => {
     // The errors of the ADE the user leaves say nothing of the one they pick: the back end
     // drops them. Errors about the account, the sandbox or the connection stay.
-    if (m !== mode) adeSwitched().catch(() => {});
+    if (m !== mode) adeSwitched(accountId).catch(() => {});
     choose(m);
     setMenu(null);
     setFailure(null);
@@ -395,6 +478,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
       className={`popover${needSetup ? " sign-in-view" : isList || picking ? " main-view" : ""}${ambient ? " ambient-view" : ""}`}
       ref={root}
       data-mode={shownMode}
+      onClickCapture={onClickCapture}
     >
       {ambient && <AppBackground mode={shownMode} />}
       {!isList && header}

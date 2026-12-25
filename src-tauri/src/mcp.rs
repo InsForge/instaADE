@@ -26,6 +26,7 @@ const KEY_SCOPES: [&str; 4] = [
 /// The key lives a year; adding MCP again after it expires makes a new one.
 const KEY_DAYS: u32 = 365;
 const SERVER_NAME: &str = "instabox";
+const KEY_HEADER: &str = "X-API-Key";
 const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,6 +37,15 @@ pub enum McpClient {
     Codex,
 }
 
+impl McpClient {
+    pub fn name(self) -> &'static str {
+        match self {
+            McpClient::ClaudeCode => "Claude Code",
+            McpClient::Codex => "Codex",
+        }
+    }
+}
+
 /// Where the MCP API key lives between runs.
 pub trait KeyStore: Send + Sync {
     fn load(&self) -> std::result::Result<Option<String>, String>;
@@ -44,18 +54,28 @@ pub trait KeyStore: Send + Sync {
     fn clear(&self) -> std::result::Result<(), String>;
 }
 
-/// The OS keychain.
-pub struct KeyringKeyStore;
+/// The OS keychain: one entry per instabox account (`accounts::entry_name`).
+pub struct KeyringKeyStore {
+    entry: String,
+}
 
 impl KeyringKeyStore {
-    fn entry() -> std::result::Result<keyring::Entry, String> {
-        keyring::Entry::new(crate::keychain_service(), KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())
+    /// The entry of the instabox account `id` of this computer.
+    pub fn of(id: &str) -> KeyringKeyStore {
+        KeyringKeyStore {
+            entry: crate::accounts::entry_name(KEYCHAIN_ACCOUNT, id),
+        }
+    }
+
+    fn entry(&self) -> std::result::Result<keyring::Entry, String> {
+        keyring::Entry::new(crate::keychain_service(), &self.entry).map_err(|e| e.to_string())
     }
 }
 
 impl KeyStore for KeyringKeyStore {
     fn load(&self) -> std::result::Result<Option<String>, String> {
-        match Self::entry()?.get_password() {
+        let entry = self.entry()?;
+        match crate::in_keychain(|| entry.get_password()) {
             Ok(k) => Ok(Some(k)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
@@ -63,11 +83,13 @@ impl KeyStore for KeyringKeyStore {
     }
 
     fn save(&self, key: &str) -> std::result::Result<(), String> {
-        Self::entry()?.set_password(key).map_err(|e| e.to_string())
+        let entry = self.entry()?;
+        crate::in_keychain(|| entry.set_password(key)).map_err(|e| e.to_string())
     }
 
     fn clear(&self) -> std::result::Result<(), String> {
-        match Self::entry()?.delete_credential() {
+        let entry = self.entry()?;
+        match crate::in_keychain(|| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
@@ -215,7 +237,7 @@ fn add_args(url: &str, key: &str) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
-    v.push(format!("X-API-Key: {key}"));
+    v.push(format!("{KEY_HEADER}: {key}"));
     v
 }
 
@@ -234,6 +256,25 @@ pub fn configured_with(home: &Path, client: McpClient, runner: &dyn CliRunner) -
     }
 }
 
+/// The API key the instabox server in `client`'s config sends, whichever account added it. None
+/// without that server, or when the user set it up another way.
+pub fn key_in(home: &Path, client: McpClient) -> Option<String> {
+    match client {
+        McpClient::ClaudeCode => {
+            let config = std::fs::read(home.join(".claude.json")).ok()?;
+            let config: serde_json::Value = serde_json::from_slice(&config).ok()?;
+            let key = &config["mcpServers"][SERVER_NAME]["headers"][KEY_HEADER];
+            key.as_str().map(String::from)
+        }
+        McpClient::Codex => {
+            let config = read_codex(&codex_path(home)).ok()??;
+            let server = config.get("mcp_servers")?.get(SERVER_NAME)?;
+            let key = server.get("http_headers")?.get(KEY_HEADER)?;
+            key.as_str().map(String::from)
+        }
+    }
+}
+
 /// True when the `claude` CLI can be found.
 pub fn claude_installed() -> bool {
     SystemRunner::locate().is_some()
@@ -248,9 +289,9 @@ pub async fn add(
     home: &Path,
     client: McpClient,
     keys: Arc<dyn KeyStore>,
+    api_key_session: bool,
     gate: Arc<dyn Gate>,
 ) -> Result<()> {
-    let api_key_session = std::env::var("INSTABOX_API_KEY").is_ok_and(|k| !k.is_empty());
     add_with(
         api,
         url,
@@ -384,7 +425,7 @@ fn write_codex(home: &Path, url: &str, key: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("mcp_servers.{SERVER_NAME} is not a table"))?;
     server["url"] = value(url);
     let mut headers = InlineTable::new();
-    headers.insert("X-API-Key", key.into());
+    headers.insert(KEY_HEADER, key.into());
     server["http_headers"] = value(headers);
     write_atomic(&path, doc.to_string().as_bytes())
 }
@@ -530,6 +571,25 @@ mod tests {
             McpClient::Codex,
             &Fake::default()
         ));
+        let key = key_in(home.path(), McpClient::Codex);
+        assert_eq!(key.as_deref(), Some("ibk_test"));
+    }
+
+    #[test]
+    fn the_key_of_claude_code_is_read_from_its_config() {
+        let home = tempfile::tempdir().unwrap();
+        let key = |config: &str| {
+            std::fs::write(home.path().join(".claude.json"), config).unwrap();
+            key_in(home.path(), McpClient::ClaudeCode)
+        };
+        // As `claude mcp add --transport http --scope user --header` writes it.
+        let added = r#"{"numStartups": 3, "mcpServers": {"instabox": {"type": "http", "url": "https://api.instabox.sh/mcp", "headers": {"X-API-Key": "ibk_test"}}}}"#;
+        assert_eq!(key(added).as_deref(), Some("ibk_test"));
+        // The server the user set up another way, no server, and a file that is no JSON.
+        let own = r#"{"mcpServers": {"instabox": {"command": "instabox", "args": ["mcp"]}}}"#;
+        for config in [own, "{}", "{"] {
+            assert_eq!(key(config), None, "{config}");
+        }
     }
 
     #[tokio::test]
@@ -800,6 +860,7 @@ mod tests {
                 McpClient::Codex,
                 &Fake::default()
             ));
+            assert_eq!(key_in(home.path(), McpClient::Codex), None);
             add_codex(&server, home.path(), Default::default())
                 .await
                 .unwrap();

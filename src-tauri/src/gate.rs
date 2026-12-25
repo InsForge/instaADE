@@ -14,21 +14,34 @@
 //! change as a sign-out at once, so no command has to notice the end itself.
 //!
 //! Lock order, outermost first. A thread that holds one of these locks may take a later one,
-//! never an earlier one:
+//! never an earlier one, unless it only tries (`try_lock`) and does not wait:
 //!
-//! 1. a connected-list store's own lock (the store writes through a gate);
-//! 2. the account lock (`Core::side_effects`);
-//! 3. the app state lock (`Core::inner`), held only for short reads and writes;
-//! 4. a session's own lock (`auth`), which makes "check that the session is alive, then save
+//! 1. the locks of `Accounts`: `main`, held until the account in `main` is read (`read_main`), or
+//!    `mcp`, held through one `add_mcp`; then `changes`, held through a whole change of the list;
+//!    then `inner`, held to find a core, to pick the one that shows, to save `accounts.json` and
+//!    to read the cores' states;
+//! 2. a connected-list store's own lock (the store writes through a gate);
+//! 3. the account lock (`Core::side_effects`);
+//! 4. the app state lock (`Core::inner`), held only for short reads and writes;
+//! 5. a session's own lock (`auth`), which makes "check that the session is alive, then save
 //!    or clear its tokens" one step;
-//! 5. the stores themselves (keychain entries, files, in-memory test stores) and a session's
+//! 6. the stores themselves (keychain entries, files, in-memory test stores) and a session's
 //!    end signal, which only wakes the watcher task and never runs it in place.
 //!
-//! A refresh holds its session's token lock across the network call and then takes 4; nothing
-//! that holds 2, 3 or 4 waits for that token lock. Locks 2 and 3 are never held across an
-//! await, and the state is emitted only after both are released. The only callbacks run under
-//! 2 are the launches themselves (the URL opener, Terminal, the port forward, the `claude`
-//! command); none of them calls back into the app.
+//! Each instabox account of this computer has a `Core` of its own, so 3, 4 and 5 are one lock
+//! per account, and a thread holds those of one account only. An account change is a change of
+//! who is signed in to one core. Showing another account is none: it closes no gate but that of
+//! the sign-in of a new account, which ends then. Lock 2 and
+//! the lock of the SSH hosts file (`ssh_config`, one of 6) are shared by all accounts.
+//!
+//! A refresh holds its session's token lock across the network call and then takes 5; nothing
+//! that holds 3, 4 or 5 waits for that token lock. `Accounts::inner`, 3 and 4 are never held
+//! across an await, and the state is emitted only after all three are released.
+//! `Accounts::changes` is held while a change waits for the keychain, but never while it waits
+//! for the server. `Accounts::main` and `Accounts::mcp` are held while they wait for either.
+//! Nothing that takes one of these three runs under a lock of 2 to 6. The only callbacks run
+//! under 3 are the launches themselves (the URL opener, Terminal, the port forward, the
+//! `claude` command); none of them calls back into the app.
 
 /// A flow's permission to act. `run` does the work only while the flow's account is still
 /// the current one, and it does the check and the work as one step with respect to every

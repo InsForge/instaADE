@@ -276,13 +276,37 @@ export interface OrbsView {
   status: ProviderStatus | null;
 }
 
+/** An account of this computer. All of them run at the same time; the popover shows one. */
+export interface AccountView {
+  /** Its id on this computer, not a user id. */
+  id: string;
+  login: string | null;
+  /** signedOut: its session ended, until the user signs in again or removes it. unread: the
+   * keychain did not give its saved sign-in, which is still there. */
+  status: "signedIn" | "signedOut" | "starting" | "unread";
+  /** Something waits for the user there: an error, a next step in an ADE, or a sign-in the
+   * keychain did not give. */
+  attention: boolean;
+}
+
 export interface AppState {
+  /** Moves on with every state the back end sends: one with a lower number came late. */
+  seq: number;
+  /** The account of this computer the rest of the state is about. While a new account signs
+   * in, it is not in accounts yet. */
+  accountId: string;
+  accounts: AccountView[];
   signedIn: boolean;
   /** From launch until the back end has read the saved sign-in: signedIn is not known yet, so
    * neither the sign-in nor the list shows. */
   starting: boolean;
+  /** The keychain did not give the saved sign-in, which is still there: it is locked, or its
+   * dialog was closed. */
+  keychainRefused: boolean;
   login: string | null;
   signInCode: string | null;
+  /** The page the sign-in opened, while it waits. */
+  signInUrl: string | null;
   orgs: OrgView[];
   orgId: string | null;
   tier: string;
