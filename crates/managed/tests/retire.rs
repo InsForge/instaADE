@@ -67,10 +67,29 @@ fn preview_never_contacts_provider_and_collects_independent_holds() {
     dirty["checkout"]["noStashes"] = json!(false);
     let mut child = machine("child");
     let mut nested = child["root"].clone();
+    nested["links"] = json!([]);
     nested["idle"] = json!(false);
     nested["unanswered"] = json!(true);
     child["root"]["children"] = json!([nested]);
-    let rows = preview(json!([machine("ready"), dirty, child]));
+    let mut repeated = machine("repeated");
+    let thread = repeated["root"].clone();
+    repeated["root"]["children"] = json!([thread, thread]);
+    let rows = preview(json!([
+        machine("ready"),
+        dirty,
+        child,
+        repeated,
+        machine("another")
+    ]));
+    assert_eq!(rows[3]["candidate"], false);
+    assert_eq!(
+        rows[3]["holds"],
+        json!([
+            "root.children[0].links[0]: missing or duplicate link identity",
+            "root.children[1].links[0]: missing or duplicate link identity"
+        ])
+    );
+    assert_eq!(rows[4]["candidate"], true);
     assert_eq!(
         rows[0],
         json!({"machineId":"ready","candidate":true,"holds":[]})

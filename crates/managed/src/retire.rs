@@ -86,7 +86,14 @@ fn fresh(timestamp: Option<u64>, parked: u64, now: u64) -> bool {
     timestamp.is_some_and(|t| t >= parked && t <= now && now - t <= 300)
 }
 
-fn inspect(thread: &Thread, path: &str, parked: u64, now: u64, holds: &mut Vec<String>) {
+fn inspect<'a>(
+    thread: &'a Thread,
+    path: &str,
+    parked: u64,
+    now: u64,
+    seen: &mut HashSet<&'a str>,
+    holds: &mut Vec<String>,
+) {
     if thread.settled != Some(true) {
         holds.push(format!("{path}: no explicit settlement"));
     }
@@ -97,12 +104,11 @@ fn inspect(thread: &Thread, path: &str, parked: u64, now: u64, holds: &mut Vec<S
         holds.push(format!("{path}: unanswered work or unknown questions"));
     }
     if let Some(links) = &thread.links {
-        let mut seen = HashSet::new();
         for (i, link) in links.iter().enumerate() {
             let at = format!("{path}.links[{i}]");
             if !link
                 .id
-                .as_ref()
+                .as_deref()
                 .is_some_and(|id| !id.trim().is_empty() && seen.insert(id))
             {
                 holds.push(format!("{at}: missing or duplicate link identity"));
@@ -119,7 +125,14 @@ fn inspect(thread: &Thread, path: &str, parked: u64, now: u64, holds: &mut Vec<S
     }
     if let Some(children) = &thread.children {
         for (i, child) in children.iter().enumerate() {
-            inspect(child, &format!("{path}.children[{i}]"), parked, now, holds);
+            inspect(
+                child,
+                &format!("{path}.children[{i}]"),
+                parked,
+                now,
+                seen,
+                holds,
+            );
         }
     } else {
         holds.push(format!("{path}: missing child inventory"));
@@ -211,7 +224,7 @@ pub fn preview(
             holds.push("missing checkout proof".into());
         }
         if let Some(root) = machine.root {
-            inspect(&root, "root", parked, now, &mut holds);
+            inspect(&root, "root", parked, now, &mut HashSet::new(), &mut holds);
         } else {
             holds.push("missing thread evidence".into());
         }
