@@ -28,6 +28,8 @@ import {
   openInAde,
   openSession,
   pause,
+  setT3ProxyMode,
+  t3Proxy,
   signIn,
   signOut,
 } from "./api";
@@ -35,6 +37,14 @@ import {
 // Each test starts from the preview's own sample data: the next import of the preview module
 // builds it again.
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetModules(); });
+
+test("preview scopes T3 proxy preferences to account and workspace", async () => {
+  await setT3ProxyMode(1, "shared", "off");
+  await setT3ProxyMode(2, "shared", "experimental");
+  expect((await t3Proxy(1, "shared", "a")).mode).toBe("off");
+  expect((await t3Proxy(2, "shared", null)).mode).toBe("experimental");
+  expect((await t3Proxy(1, "other", null)).mode).toBe("tested");
+});
 
 test("browser preview renders, navigates and updates sample data without native APIs", async () => {
   render(<StrictMode><App /></StrictMode>);

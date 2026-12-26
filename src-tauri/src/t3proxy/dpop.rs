@@ -180,8 +180,7 @@ impl DpopKey {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum Credential {
-    /// A long-lived bearer session (`t3 auth session issue`), for a T3 without DPoP. Only with
-    /// `INSTAADE_T3_PROXY=any`.
+    /// A long-lived bearer session (`t3 auth session issue`), for a T3 without DPoP.
     Bearer { token: String },
     /// A DPoP-bound session: the key (PKCS#8, base64url), the access token and when it expires
     /// (unix ms).

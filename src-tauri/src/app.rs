@@ -9705,7 +9705,7 @@ mod tests {
             Arc::new(t3proxy::hub::Instabox::new(Arc::new(|| None::<Client>))),
             Arc::new(t3proxy::hub::MemoryTokenStore::default()),
             t3proxy::runtime::Tuning::default(),
-            false,
+            t3proxy::Gate::allows_saved_bearer(None),
         );
         core.set_t3_proxy(hub, None);
         let r = core.pair_again("m1", None).await;
@@ -9836,7 +9836,7 @@ mod tests {
                 Arc::new(t3proxy::hub::Instabox::new(source)),
                 Arc::new(t3proxy::hub::MemoryTokenStore::default()),
                 t3proxy::runtime::Tuning::default(),
-                false,
+                t3proxy::Gate::allows_saved_bearer(None),
             );
             core.set_t3_proxy(hub, None);
         }
@@ -9920,7 +9920,7 @@ mod tests {
             Arc::new(t3proxy::hub::Instabox::new(Arc::new(|| None::<Client>))),
             Arc::new(DeniedTokenStore),
             t3proxy::runtime::Tuning::default(),
-            false,
+            t3proxy::Gate::allows_saved_bearer(None),
         );
         core.set_t3_proxy(hub, None);
         let refused = format!("The T3 proxy could not pair: {KEYCHAIN_DENIED}");

@@ -4,8 +4,7 @@
 //! Upstream, the proxy uses a DPoP session of its own (`dpop`): a P-256 key per sandbox, a
 //! pairing credential from `t3 auth pairing create` run through the instabox exec API, and the
 //! one-hour token T3 trades it for. Key and token are kept together in the keychain
-//! (`t3-proxy-token-<id>`). A T3 without DPoP (older than 0.1.11) gets the earlier bearer session
-//! (`t3 auth session issue`) only with `INSTAADE_T3_PROXY=any`.
+//! (`t3-proxy-token-<id>`).
 
 use super::dpop::{self, Credential, DpopKey};
 use super::runtime::{self, Control, ControlError, Record, Runtime, Tuning};
@@ -278,8 +277,7 @@ pub struct Hub {
     control: Arc<dyn Control>,
     tokens: Arc<dyn TokenStore>,
     tuning: Tuning,
-    /// `INSTAADE_T3_PROXY=any`: a T3 without DPoP gets a bearer session.
-    allow_bearer: bool,
+    allow_saved_bearer: bool,
     http: reqwest::Client,
     running: tokio::sync::Mutex<HashMap<String, Running>>,
     /// Held from the check for a running proxy to its start, so a sandbox gets one proxy.
@@ -297,14 +295,14 @@ impl Hub {
         control: Arc<dyn Control>,
         tokens: Arc<dyn TokenStore>,
         tuning: Tuning,
-        allow_bearer: bool,
+        allow_saved_bearer: bool,
     ) -> Arc<Hub> {
         Arc::new(Hub {
             dir,
             control,
             tokens,
             tuning,
-            allow_bearer,
+            allow_saved_bearer,
             http: reqwest::Client::new(),
             running: tokio::sync::Mutex::new(HashMap::new()),
             starting: tokio::sync::Mutex::new(()),
@@ -349,14 +347,8 @@ impl Hub {
                     continue;
                 }
             };
-            // A bearer session is for INSTAADE_T3_PROXY=any only, here as at pairing. It stays
-            // in the keychain for a later start with `any`: removing it would not end the
-            // session on the sandbox, and Open in T3 Code replaces it with a DPoP session once
-            // T3 there has them.
-            if !credential.is_dpop() && !self.allow_bearer {
-                log_warn!(
-                    "{id}: saved with a bearer session, which needs INSTAADE_T3_PROXY=any; not started"
-                );
+            if !credential.is_dpop() && !self.allow_saved_bearer {
+                log_warn!("{id}: INSTAADE_T3_PROXY blocks the saved bearer session; not started");
                 continue;
             }
             let _starting = self.starting.lock().await;
@@ -579,8 +571,6 @@ impl Hub {
     }
 
     /// The proxy's credential for T3 at `upstream`: the saved one when it fits, else a new one.
-    /// DPoP whenever T3 takes it; a bearer session only for a T3 without DPoP, and only with
-    /// `allow_bearer`.
     async fn credential_for(
         &self,
         client: &Client,
@@ -599,15 +589,18 @@ impl Hub {
                 _ => self.pair_dpop(id, upstream).await,
             };
         }
-        if !allow_bearer {
+        if let Some(c @ Credential::Bearer { .. }) = saved
+            && self.allow_saved_bearer
+            && (allow_bearer || self.paired(id).await)
+        {
+            return Ok(c);
+        }
+        if !allow_bearer || !self.allow_saved_bearer {
             bail!(
                 "T3 on this sandbox has no DPoP sessions (T3 older than 0.1.11). Use Open in T3 Code, which updates it to this T3 Code's version while its agent is idle, or start InstaADE with INSTAADE_T3_PROXY=any to use a bearer session."
             );
         }
-        match saved {
-            Some(c @ Credential::Bearer { .. }) => Ok(c),
-            _ => self.issue_token(client, id).await,
-        }
+        self.issue_token(client, id).await
     }
 
     /// Pairs T3 Code with the proxy of running sandbox `id`: publishes its T3 port, makes sure
@@ -687,10 +680,10 @@ impl Hub {
         if let Err(e) = rt.ensure_awake_for_open().await {
             log_warn!("{id}: {e:#}");
         }
-        // T3 refuses a session whose data was reset: one new session, then give up.
-        if rt.prime().await.is_err() {
+        if let Err(error) = rt.prime().await {
             let fresh = match credential {
                 Credential::Dpop { .. } => self.pair_dpop(id, &upstream).await?,
+                Credential::Bearer { .. } if !allow_bearer => return Err(error),
                 Credential::Bearer { .. } => self.issue_token(client, id).await?,
             };
             rt.set_credential(fresh).await;

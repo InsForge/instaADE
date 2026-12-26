@@ -193,8 +193,7 @@ pub fn run() {
                     Arc::new(t3proxy::hub::Instabox::new(source)),
                     Arc::new(t3proxy::hub::KeyringTokenStore),
                     t3proxy::runtime::Tuning::default(),
-                    // A T3 without DPoP gets a bearer session only with INSTAADE_T3_PROXY=any.
-                    gate == Some(t3proxy::Gate::Any),
+                    t3proxy::Gate::allows_saved_bearer(gate),
                 );
                 core.set_t3_proxy(hub.clone(), gate);
                 tauri::async_runtime::spawn(async move { hub.start_saved().await });

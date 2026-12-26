@@ -70,8 +70,8 @@ pub const FLAG: &str = "INSTAADE_T3_PROXY";
 
 /// The T3 Code versions the proxy was tried with. By default (and with `INSTAADE_T3_PROXY=1`)
 /// the proxy pairs these only; with `INSTAADE_T3_PROXY=any` every version. The proxy talks to T3
-/// on the sandbox with a DPoP session, which T3 has from 0.1.11 on (0.1.13 was tried). An older
-/// T3 (0.1.10 was tried) gets a bearer session, only with `any`. Towards T3 Code the proxy takes
+/// on the sandbox with a DPoP session, which T3 has from 0.1.11 on (0.1.13 was tried).
+/// Towards T3 Code the proxy takes
 /// `Bearer` and `DPoP` tokens alike without checking the proof.
 pub const TESTED_T3: &[&str] = &["0.1.13"];
 
@@ -85,6 +85,10 @@ pub enum Gate {
 }
 
 impl Gate {
+    pub fn allows_saved_bearer(environment: Option<Self>) -> bool {
+        matches!(environment, None | Some(Self::Any))
+    }
+
     pub fn from_env() -> Option<Gate> {
         std::env::var(FLAG).ok().map(|v| Gate::parse(Some(&v)))
     }

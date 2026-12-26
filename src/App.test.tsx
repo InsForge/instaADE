@@ -313,6 +313,37 @@ test("the menu of a running, connected sandbox", async () => {
   expect(document.activeElement?.textContent).toBe("Pair again");
 });
 
+test("the T3 menu waits for the route before Enter can open the sandbox", async () => {
+  let finish!: (value: unknown) => void;
+  show({}, [{}], { t3_proxy: () => new Promise((resolve) => { finish = resolve; }) });
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  const menu = within(screen.getByRole("menu"));
+  const open = menu.getByRole("menuitem", { name: "Open in T3 Code" }) as HTMLButtonElement;
+  expect(open.disabled).toBe(true);
+  expect((menu.getByRole("menuitem", { name: "Pair again" }) as HTMLButtonElement).disabled).toBe(true);
+  await userEvent.keyboard("{Enter}");
+  expect(calls("pause")).toHaveLength(0);
+  await act(async () => finish({ proxy: true, reason: "paired", mode: "tested", fromEnv: false }));
+  expect(menu.getByText(/already uses this local address/)).toBeTruthy();
+  expect(document.activeElement).toBe(open);
+  await userEvent.keyboard("{Enter}");
+  expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "a", ade: "t3" });
+});
+
+test("a failed T3 menu check blocks pairing but leaves Pause available", async () => {
+  show({}, [{}], { t3_proxy: () => { throw { kind: "other", message: "Route unavailable" }; } });
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  const menu = within(screen.getByRole("menu"));
+  expect(menu.getByText("Route unavailable")).toBeTruthy();
+  for (const name of ["Open in T3 Code", "Pair again"]) {
+    expect((menu.getByRole("menuitem", { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  await userEvent.click(menu.getByRole("menuitem", { name: "Pause" }));
+  expect(invoke).toHaveBeenCalledWith("pause", { id: "a" });
+});
+
 test("the menu of a paused sandbox without T3", async () => {
   picked("t3");
   show({}, [{ state: "paused", connected: false, ades: [], t3Version: null }]);
@@ -2780,11 +2811,20 @@ test("details offer Open only for an ADE whose app is on this computer", async (
 });
 
 test("details without T3 Code on this computer say so instead of Open", async () => {
-  show(noT3, [{ ades: ["t3"] }]);
+  let finish!: (value: unknown) => void;
+  show(noT3, [{ ades: ["t3"] }], {
+    t3_proxy: () => new Promise((resolve) => { finish = resolve; }),
+  });
   await userEvent.click(await screen.findByText("dev-1"));
   const section = screen.getByRole("region", { name: "Connected ADE" });
   expect(within(section).queryByRole("button", { name: "Open in T3 Code" })).toBeNull();
   expect(within(section).getByText("Not installed on this Mac")).toBeTruthy();
+  const pair = screen.getByRole("button", { name: "Pair again" }) as HTMLButtonElement;
+  expect(pair.disabled).toBe(true);
+  await act(async () => finish({ proxy: false, reason: "unknown", mode: "tested", fromEnv: false }));
+  expect(within(section).getByText(/Unknown T3 Code version/)).toBeTruthy();
+  await userEvent.click(pair);
+  expect(invoke).toHaveBeenCalledWith("pair_again", { id: "a", ade: "t3" });
 });
 
 // ---- the old app ----

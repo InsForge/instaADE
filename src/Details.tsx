@@ -24,7 +24,7 @@ import codexLogo from "./assets/agents/codex.svg";
 import { GitHubSection, GitHubStep } from "./GitHubSignIn";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
-import { T3Pairing, useT3Proxy } from "./T3Proxy";
+import { T3Pairing, useSandboxPairing } from "./T3Proxy";
 import TerminalOpen from "./TerminalOpen";
 import type { AdeId, AppState, SandboxView } from "./types";
 import AdeLogo from "./AdeLogo";
@@ -134,11 +134,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
   const [sleepPick, setSleepPick] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const progress = state.progress?.machineId === s.id ? state.progress : null;
-  const desktop = localAde(state, "t3")?.version;
-  const showPairing = !!desktop && (ade !== null || hasAde(s, "t3"));
-  const decision = useT3Proxy(state.account, showPairing ? state.orgId : null, s.id,
-    JSON.stringify([desktop, s.connected, !!state.t3Switch, !!progress]));
-  const waitingForProxy = showPairing && !decision?.view;
+  const showPairing = hasAde(s, "t3") || (ade !== null && onThisComputer(state, "t3"));
+  const { desktop, decision, waitingForProxy } = useSandboxPairing(state, s, showPairing);
 
   // Asked only when the user asks: each new command may mint a 30-day token.
   const fetchSsh = () =>
