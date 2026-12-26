@@ -27,7 +27,7 @@ import type { AdeId, AppState, ErrorView, SandboxView } from "./types";
 /** repos: the repo picker of Paradev's repo step on sandbox `id`, opened from the list or its details (`from`). */
 type View =
   | { name: "list" }
-  | { name: "new" }
+  | { name: "new"; scope: string | null; revision: number }
   | { name: "settings" }
   | { name: "orbs" }
   | { name: "details"; id: string }
@@ -337,7 +337,11 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   } else if (picking) {
     body = <AdePicker state={state} banners={banners} onContinue={pickMode} />;
   } else if (current.name === "new") {
-    body = <NewSandbox key={state.presetScope} state={state} run={run} mode={mode} onConnect={connect} onCreate={create} onBack={back} />;
+    if (current.scope !== state.presetScope) {
+      setView({ name: "new", scope: state.presetScope, revision: current.scope === null ? current.revision : current.revision + 1 });
+    }
+    const formKey = JSON.stringify([state.login, state.orgId, current.revision]);
+    body = <NewSandbox key={formKey} state={state} run={run} mode={mode} onConnect={connect} onCreate={create} onBack={back} />;
   } else if (current.name === "settings") {
     body = <Settings state={state} run={run} onOrbs={() => go({ name: "orbs" })} />;
   } else if (current.name === "orbs") {
@@ -373,7 +377,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         agents={agents}
         pending={pending}
         menuFor={menu?.id ?? null}
-        onNew={() => go({ name: "new" })}
+        onNew={() => go({ name: "new", scope: state.presetScope, revision: 0 })}
         onSettings={() => go({ name: "settings" })}
         onOrbs={() => go({ name: "orbs" })}
         onOpen={open}

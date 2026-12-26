@@ -141,13 +141,14 @@ pub async fn create(
     req: &NewSandbox,
     progress: &impl Fn(Step),
 ) -> Result<String, SandboxError> {
-    create_guarded(client, req, progress, || true).await
+    create_guarded(client, req, progress, None, || true).await
 }
 
 pub(crate) async fn create_guarded(
     client: &Client,
     req: &NewSandbox,
     progress: &impl Fn(Step),
+    workspace: Option<&tokio::sync::RwLock<()>>,
     current: impl Fn() -> bool,
 ) -> Result<String, SandboxError> {
     check_free_limit(client, req.org_id.as_deref()).await?;
@@ -170,6 +171,10 @@ pub(crate) async fn create_guarded(
     };
     let key = new_key();
     let op = retry_transient(|| async {
+        let _workspace = match workspace {
+            Some(lock) => Some(lock.read().await),
+            None => None,
+        };
         if !current() {
             return Err(crate::api::Error::local(
                 "preset_changed",

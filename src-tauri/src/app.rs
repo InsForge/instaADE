@@ -1436,6 +1436,7 @@ pub struct Core {
     /// keeps Later and Done in memory, and its connects and creates check no GitHub, so the
     /// commands they run stay as they are.
     settings: OnceLock<Arc<dyn SettingsStore>>,
+    preset_workspace: tokio::sync::RwLock<()>,
     /// Taken by each save of a next step's Done (`save_step_done`), so saves run one at a time.
     steps_saving: tokio::sync::Mutex<()>,
     /// The GitHub sign-ins that run, by sandbox, with their account and the sender that
@@ -1810,6 +1811,7 @@ impl Core {
             show_popover: OnceLock::new(),
             popover_shown: OnceLock::new(),
             settings: OnceLock::new(),
+            preset_workspace: tokio::sync::RwLock::new(()),
             steps_saving: tokio::sync::Mutex::new(()),
             github_flows: Mutex::new(HashMap::new()),
             repo_flows: Mutex::new(HashMap::new()),
@@ -2939,10 +2941,13 @@ impl Core {
         let r = self.update(|i| {
             if i.data.orgs.iter().any(|o| o.id == org_id) {
                 if i.state.org_id.as_deref() != Some(org_id) {
+                    let _workspace = self.preset_workspace.try_write().map_err(|_| {
+                        ErrorView::other("Wait for the preset create request to finish before switching workspaces.")
+                    })?;
                     i.state.preset_scope = None;
                     i.state.presets.clear();
+                    i.state.org_id = Some(org_id.to_string());
                 }
-                i.state.org_id = Some(org_id.to_string());
                 i.rebuild();
                 Ok(())
             } else {
@@ -3112,7 +3117,8 @@ impl Core {
             }
             to_progress(step);
         };
-        let created = connect::create_guarded(&client, &req, &progress, || {
+        let workspace = a.preset_scope.as_ref().map(|_| &self.preset_workspace);
+        let created = connect::create_guarded(&client, &req, &progress, workspace, || {
             a.preset_scope.as_deref().is_none_or(|scope| {
                 self.read_in(account, |i| i.state.preset_scope.as_deref() == Some(scope))
                     == Some(true)
@@ -9558,7 +9564,25 @@ mod tests {
         assert!(core.create_sandbox(args()).await.is_err());
         assert_eq!(core.state().org_id.as_deref(), Some("org-me"));
         core.switch_org("org-team").unwrap();
+        let switching = core.clone();
+        let (send, switched) = std::sync::mpsc::channel();
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .respond_with(move |_: &wiremock::Request| {
+                send.send(switching.switch_org("org-me")).unwrap();
+                ResponseTemplate::new(202).set_body_json(json!({
+                    "id": "op1", "machineId": "m1", "type": "create",
+                    "state": "queued", "machine": null
+                }))
+            })
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
         core.create_sandbox(args()).await.unwrap();
+        assert!(switched.try_recv().unwrap().is_err());
+        assert_eq!(core.state().org_id.as_deref(), Some("org-team"));
+        core.switch_org("org-me").unwrap();
         let bodies: Vec<serde_json::Value> = received(&server)
             .await
             .iter()

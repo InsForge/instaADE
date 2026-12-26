@@ -569,15 +569,19 @@ test("paid plan with always on: auto sleep defaults to 30 min, size to the first
   });
 });
 
-test("a picked size and auto sleep go into the create", async () => {
+test("manual sandbox choices survive presets loading for the first time", async () => {
   picked("t3");
-  show({ tier: "pro", sleepChoices: paidSleep });
+  const { state } = show({ tier: "pro", sleepChoices: paidSleep, presetScope: null });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   await userEvent.type(screen.getByLabelText("Name"), "dev-2");
+  await userEvent.click(screen.getByRole("button", { name: "My snapshot" }));
   await userEvent.click(screen.getByRole("button", { name: "4 vCPU / 8 GB" }));
   await userEvent.selectOptions(screen.getByLabelText("Auto sleep"), "600");
+  act(() => emit({ ...state, presetScope: "scope-a" }));
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
-  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 600 }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", {
+    name: "dev-2", ade: "t3", snapshotId: "s1", vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 600,
+  });
 });
 
 test("a saved preset reopens with its exact snapshot, size and sleep, scoped to its workspace", async () => {
@@ -611,6 +615,21 @@ test("a saved preset reopens with its exact snapshot, size and sleep, scoped to 
     name: "dev-1", ade: "t3", presetScope: "scope-a", presetId: calls("save_preset")[0][1].preset.id,
     snapshotId: "s2", vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 0,
   });
+});
+
+test("a late preset save cannot replace a draft in the next workspace", async () => {
+  picked("t3");
+  let finish!: () => void;
+  const { state } = show({}, [], { save_preset: () => new Promise<void>((resolve) => (finish = resolve)) });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save preset" }));
+  await userEvent.type(screen.getByLabelText("Preset name"), "Build{Enter}");
+  act(() => emit({ ...state, orgId: "org-team", presetScope: null }));
+  act(() => emit({ ...state, orgId: "org-team", presetScope: "scope-b" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save preset" }));
+  await userEvent.type(screen.getByLabelText("Preset name"), "Team");
+  await act(async () => finish());
+  expect((screen.getByLabelText("Preset name") as HTMLInputElement).value).toBe("Team");
 });
 
 test("a selected preset cannot fall back on refresh and clears when the scope changes", async () => {
