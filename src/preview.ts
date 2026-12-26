@@ -333,17 +333,18 @@ async function previewCreate(args: Record<string, unknown>) {
 }
 
 const proxyModes = new Map<string, ProxyMode>();
+const proxyKey = (args: Record<string, unknown>) => JSON.stringify([args.account, args.org]);
 
 export async function invokePreview(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
   const patchSandbox = (patch: Partial<SandboxView>) => setSandbox(String(args.id), patch);
   switch (command) {
     case "t3_proxy": {
-      const mode = proxyModes.get(String(args.org)) ?? "tested";
+      const mode = proxyModes.get(proxyKey(args)) ?? "tested";
       const proxy = mode === "experimental" || (mode === "tested" && state.t3 === "0.1.13");
       return { mode, fromEnv: false, proxy, reason: mode === "tested" && !proxy ? "unverified" : mode };
     }
     case "set_t3_proxy_mode":
-      proxyModes.set(String(args.org), args.mode as ProxyMode);
+      proxyModes.set(proxyKey(args), args.mode as ProxyMode);
       return undefined;
     case "get_state": return structuredClone(state);
     case "agent_status": return false;

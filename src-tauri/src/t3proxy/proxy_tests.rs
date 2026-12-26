@@ -2,6 +2,7 @@
 //! proxy, the release of an idle sandbox, what a sleeping sandbox answers or wakes for, and the
 //! proxy's DPoP session upstream (proofs checked as T3 checks them, renewal, refusal).
 
+use super::Gate;
 use super::auth::token_hash;
 use super::dpop::{self, Credential, DpopKey};
 use super::hub::{Hub, MemoryTokenStore, TokenStore};
@@ -777,18 +778,18 @@ async fn a_saved_bearer_session_starts_only_when_bearer_is_allowed() {
         token: UP_TOKEN.into(),
     };
     tokens.save("m_test", &bearer.to_stored()).unwrap();
-    let hub = |allow_bearer| {
+    let hub = |environment| {
         Hub::new(
             dir.path().to_path_buf(),
             control.clone(),
             tokens.clone(),
             tuning(Duration::from_secs(60)),
-            allow_bearer,
+            Gate::allows_saved_bearer(environment),
         )
     };
 
     // Paired with INSTAADE_T3_PROXY=any, started again with =1: not served, kept for `any`.
-    let strict = hub(false);
+    let strict = hub(Some(Gate::Tested));
     strict.start_saved().await;
     assert!(strict.runtime("m_test").await.is_none());
     assert!(
@@ -810,13 +811,18 @@ async fn a_saved_bearer_session_starts_only_when_bearer_is_allowed() {
     tokens
         .save("m_dpop", &paired(&dpop_t3, &dpop_url).await.to_stored())
         .unwrap();
-    let strict = hub(false);
+    let strict = hub(Some(Gate::Tested));
     strict.start_saved().await;
     assert!(strict.runtime("m_dpop").await.is_some());
     assert!(strict.runtime("m_test").await.is_none());
 
+    let unset = hub(None);
+    unset.start_saved().await;
+    assert!(unset.runtime("m_test").await.is_some());
+    save("m_test", free_port(), &upstream_url);
+
     // With =any the bearer session comes back too.
-    let any = hub(true);
+    let any = hub(Some(Gate::Any));
     any.start_saved().await;
     assert!(any.runtime("m_test").await.is_some());
 }
@@ -1636,7 +1642,6 @@ async fn a_t3_without_dpop_gets_a_bearer_session_only_when_allowed() {
     let (t3, upstream_url) = fake_t3(false).await;
     let control = FakeControl::new("running", true, t3.clone());
     let dir = tempfile::tempdir().unwrap();
-    // Without `INSTAADE_T3_PROXY=any`: a clear refusal, and nothing is issued.
     let (_api, client) = instabox_api(&upstream_url, None).await;
     let tokens = Arc::new(MemoryTokenStore::default());
     let hub = Hub::new(
@@ -1652,7 +1657,6 @@ async fn a_t3_without_dpop_gets_a_bearer_session_only_when_allowed() {
         .unwrap_err();
     assert!(e.to_string().contains("INSTAADE_T3_PROXY=any"), "{e}");
     assert_eq!(tokens.load("m_test").unwrap(), None);
-    // With it: the bearer session `t3 auth session issue` prints.
     let (_api, client) = instabox_api(&upstream_url, Some(&format!("{UP_TOKEN}\n"))).await;
     let hub = Hub::new(
         dir.path().to_path_buf(),
@@ -1669,4 +1673,66 @@ async fn a_t3_without_dpop_gets_a_bearer_session_only_when_allowed() {
         }
     );
     assert_eq!(count(&control.pairings_asked), 0);
+}
+
+#[tokio::test]
+async fn paired_proxy_reuses_only_its_existing_bearer_outside_experimental() {
+    let (t3, upstream_url) = fake_t3(false).await;
+    let (_api, client) = instabox_api(&upstream_url, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = Arc::new(MemoryTokenStore::default());
+    let hub = |environment| {
+        Hub::new(
+            dir.path().to_path_buf(),
+            FakeControl::new("running", true, t3.clone()),
+            tokens.clone(),
+            tuning(Duration::from_secs(60)),
+            Gate::allows_saved_bearer(environment),
+        )
+    };
+    let strict = hub(Some(Gate::Tested));
+    let hub = hub(None);
+    let bearer = Credential::Bearer {
+        token: UP_TOKEN.into(),
+    };
+    tokens.save("m_test", &bearer.to_stored()).unwrap();
+    assert!(hub.pair_link(&client, "m_test", "qa", false).await.is_err());
+    hub.pair_link(&client, "m_test", "qa", true).await.unwrap();
+    hub.runtime("m_test")
+        .await
+        .unwrap()
+        .update_record(|r| r.client_tokens.push(token_hash(CLIENT_TOKEN)));
+    hub.pair_link(&client, "m_test", "qa", false).await.unwrap();
+
+    let error = strict
+        .pair_link(&client, "m_test", "qa", false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("INSTAADE_T3_PROXY=any"),
+        "{error}"
+    );
+
+    let expired = Credential::Bearer {
+        token: "expired".into(),
+    };
+    tokens.save("m_test", &expired.to_stored()).unwrap();
+    let error = hub
+        .pair_link(&client, "m_test", "qa", false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+
+    let (modern, url) = fake_t3(true).await;
+    let dpop = paired(&modern, &url).await;
+    tokens.save("m_test", &dpop.to_stored()).unwrap();
+    let error = hub
+        .pair_link(&client, "m_test", "qa", false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("INSTAADE_T3_PROXY=any"),
+        "{error}"
+    );
+    assert_eq!(tokens.load("m_test").unwrap(), Some(dpop.to_stored()));
 }

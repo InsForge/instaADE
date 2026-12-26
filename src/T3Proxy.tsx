@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { setT3ProxyMode, t3Proxy, toErrorView } from "./api";
-import type { ProxyMode, T3ProxyView } from "./types";
+import { localAde } from "./ades";
+import type { AppState, ProxyMode, SandboxView, T3ProxyView } from "./types";
 
 interface Decision {
   key: string;
@@ -8,7 +9,7 @@ interface Decision {
   error?: string;
 }
 
-export function useT3Proxy(account: number, org: string | null, id: string | null, revision = "") {
+function useT3Proxy(account: number, org: string | null, id: string | null, revision = "") {
   const key = JSON.stringify([account, org, id, revision]);
   const [decision, setDecision] = useState<Decision>();
   useEffect(() => {
@@ -23,12 +24,19 @@ export function useT3Proxy(account: number, org: string | null, id: string | nul
   return decision?.key === key ? decision : undefined;
 }
 
-export function T3Pairing({ decision, desktop }: { decision?: Decision; desktop: string }) {
+export function useSandboxPairing(state: AppState, s: SandboxView, enabled: boolean) {
+  const desktop = localAde(state, "t3")?.version;
+  const decision = useT3Proxy(state.account, enabled ? state.orgId : null, s.id,
+    JSON.stringify([desktop, s.connected, !!state.t3Switch, state.progress?.machineId === s.id]));
+  return { desktop, decision, waitingForProxy: enabled && !decision?.view };
+}
+
+export function T3Pairing({ decision, desktop }: { decision?: Decision; desktop?: string | null }) {
   const view = decision?.view;
   if (!view) return <div className="group-row small muted" role="status">{decision?.error || "Checking T3 proxy…"}</div>;
   const reasons = {
-    tested: `Tested with T3 Code ${desktop}.`,
-    unverified: `T3 Code ${desktop} is unverified.`,
+    tested: desktop ? `Tested with T3 Code ${desktop}.` : "Tested T3 Code version.",
+    unverified: desktop ? `T3 Code ${desktop} is unverified.` : "Unknown T3 Code version.",
     unknown: "Unknown T3 Code version.",
     off: "Proxy off.",
     experimental: "Experimental mode allows unverified versions.",
