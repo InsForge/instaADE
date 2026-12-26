@@ -1,0 +1,8 @@
+[package]
+name = "t3-wire"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"

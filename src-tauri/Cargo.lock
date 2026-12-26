@@ -2159,6 +2159,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "t3-wire",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -4600,6 +4601,13 @@ dependencies = [
  "pkg-config",
  "toml 0.8.23",
  "version-compare",
+]
+
+[[package]]
+name = "t3-wire"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

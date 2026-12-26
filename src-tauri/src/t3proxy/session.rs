@@ -168,6 +168,9 @@ struct Session {
 /// `Some(reason)` closes the client socket so T3 Code reconnects.
 type Step = Result<Option<String>>;
 
+pub(super) use t3_wire::messages;
+use t3_wire::{chunk, exit_die, exit_success};
+
 pub(super) fn id_key(id: &Value) -> String {
     match id {
         Value::String(s) => s.clone(),
@@ -175,28 +178,8 @@ pub(super) fn id_key(id: &Value) -> String {
     }
 }
 
-fn exit_success(id: &Value, value: Value) -> Value {
-    json!({"_tag": "Exit", "requestId": id, "exit": {"_tag": "Success", "value": value}})
-}
-
-fn exit_die(id: &Value, message: &str) -> Value {
-    json!({"_tag": "Exit", "requestId": id, "exit": {"_tag": "Failure", "cause": [{"_tag": "Die", "defect": message}]}})
-}
-
 fn exit_interrupt(id: &Value) -> Value {
     json!({"_tag": "Exit", "requestId": id, "exit": {"_tag": "Failure", "cause": [{"_tag": "Interrupt", "fiberId": null}]}})
-}
-
-fn chunk(id: &Value, values: Vec<Value>) -> Value {
-    json!({"_tag": "Chunk", "requestId": id, "values": values})
-}
-
-/// Effect RPC accepts one message or an array of them per frame.
-pub(super) fn messages(text: &str) -> Result<Vec<Value>> {
-    Ok(match serde_json::from_str::<Value>(text)? {
-        Value::Array(items) => items,
-        one => vec![one],
-    })
 }
 
 impl Session {
