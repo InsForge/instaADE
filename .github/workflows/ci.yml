@@ -20,6 +20,12 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
+      - name: External jobs
+        working-directory: crates/managed
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
       - name: Rust checks
         working-directory: src-tauri
         run: |
