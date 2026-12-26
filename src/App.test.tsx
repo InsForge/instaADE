@@ -927,7 +927,10 @@ test("a stopped sandbox can retry a shrink at the minimum returned by InstaBox",
   await screen.findByText("At least 14 GiB required");
   fireEvent.change(disk, { target: { value: "14" } });
   await userEvent.click(screen.getByRole("button", { name: "Shrink disk" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Shrink disk" })).toBeNull());
   expect(calls("resize_disk").map(([, args]) => args.diskGiB)).toEqual([10, 14]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(calls("resize")).toHaveLength(0);
 });
 
 test("details: a resize starts at the current size and asks before the restart", async () => {
