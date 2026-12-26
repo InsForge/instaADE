@@ -585,22 +585,49 @@ test("without 30 min the default is the first choice that sleeps", async () => {
   expect((screen.getByLabelText("Auto sleep") as HTMLSelectElement).value).toBe("300");
 });
 
-test("My snapshot never creates a Standard sandbox and picks the first snapshot that arrives", async () => {
+test("My snapshot requires a new choice when the selected snapshot disappears", async () => {
+  const a = { id: "a", name: "Snapshot A" };
+  const b = { id: "b", name: "Snapshot B" };
   picked("t3");
-  show({ tier: "pro" });
+  show({ tier: "pro", snapshots: [a, b] });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
-  await userEvent.type(screen.getByLabelText("Name"), "dev-2");
   await userEvent.click(screen.getByRole("button", { name: "My snapshot" }));
-  expect(screen.getByRole("button", { name: "My snapshot" }).getAttribute("aria-pressed")).toBe("true");
+  const snapshot = screen.getByLabelText("Snapshot") as HTMLSelectElement;
   const create = screen.getByRole("button", { name: "Create sandbox" }) as HTMLButtonElement;
-  expect(create.disabled).toBe(false);
+  expect(snapshot.value).toBe("a");
+  await userEvent.selectOptions(snapshot, "b");
+  act(() => emit({ ...sample, tier: "pro", snapshots: [a] }));
+  await userEvent.type(screen.getByLabelText("Name"), "dev-2{Enter}");
+  fireEvent.submit(create.form!);
+  expect(invoke).not.toHaveBeenCalledWith("create_sandbox", expect.anything());
+  expect(create.disabled).toBe(true);
+  expect(snapshot.value).toBe("");
+  expect(screen.getByRole("alert").textContent).toMatch(/unavailable/i);
+  act(() => emit({ ...sample, tier: "pro", snapshots: [a, b] }));
+  expect(snapshot.value).toBe("");
+  await userEvent.selectOptions(snapshot, "a");
+  await userEvent.click(create);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "create_sandbox")).toEqual([
+    ["create_sandbox", expect.objectContaining({ snapshotId: "a" })],
+  ]);
+});
+
+test("My snapshot keeps the initial choice across reordering and allows Standard Linux after removal", async () => {
+  const other = { id: "s2", name: "snap-s2" };
+  picked("t3");
+  show({ tier: "pro", snapshots: [...sample.snapshots, other] });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  await userEvent.click(screen.getByRole("button", { name: "My snapshot" }));
+  act(() => emit({ ...sample, tier: "pro", snapshots: [other, ...sample.snapshots] }));
+  expect((screen.getByLabelText("Snapshot") as HTMLSelectElement).value).toBe("s1");
+  const create = screen.getByRole("button", { name: "Create sandbox" }) as HTMLButtonElement;
   act(() => emit({ ...sample, tier: "pro", snapshots: [] }));
   expect(create.disabled).toBe(true);
-  act(() => emit({ ...sample, tier: "pro", snapshots: [{ id: "s2", name: "snap-s2" }] }));
-  expect((screen.getByLabelText("Snapshot") as HTMLSelectElement).value).toBe("s2");
-  expect(create.disabled).toBe(false);
+  act(() => emit({ ...sample, tier: "pro", snapshots: [other] }));
+  expect(create.disabled).toBe(true);
+  await userEvent.click(screen.getByRole("button", { name: "Standard Linux" }));
   await userEvent.click(create);
-  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ snapshotId: "s2" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ snapshotId: undefined }));
 });
 
 test("My snapshot is off without snapshots", async () => {
