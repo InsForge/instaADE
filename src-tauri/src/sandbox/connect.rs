@@ -844,7 +844,7 @@ mod tests {
     }
 
     /// The start of the refresh exec's body: the setup without its version part.
-    const REFRESH: &str = r#""cmd":"set -eu\nprobe="#;
+    const REFRESH: &str = r#""cmd":"set -eu\nexec 9>>"#;
 
     async fn refresh_mock(server: &MockServer, answer: ResponseTemplate, times: u64) {
         Mock::given(method("POST"))

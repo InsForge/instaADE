@@ -148,9 +148,16 @@ pub const PAIRING: Pairing = Pairing {
     link: pairing_link,
 };
 
+const DESKTOP_GUARD: &str = r#"exec 9>>"$HOME/.instaade-t3.lock"
+flock -n 9 || { echo "T3 is busy, update deferred" >&2; exit 3; }
+if [ -e /etc/systemd/system/instaade-managed.service ]; then
+  echo "This sandbox already uses headless T3" >&2
+  exit 1
+fi
+"#;
+
 /// Downloads T3 `$v` to /opt/t3 when it is not there. The setup's first part.
-const INSTALL_TEMPLATE: &str = r##"v=__VERSION__
-name="t3-$v-linux-x64.tar.gz"
+const INSTALL_TEMPLATE: &str = r##"name="t3-$v-linux-x64.tar.gz"
 base="https://github.com/pingdotgg/t3code/releases/download/v$v"
 if [ ! -x "/opt/t3/$v/t3" ]; then
   tmp=$(mktemp -d)
@@ -317,8 +324,7 @@ pub fn setup_script(version: &str) -> String {
         return "echo 'invalid T3 version' >&2; exit 1".to_string();
     }
     format!(
-        "set -eu\n{}{}",
-        INSTALL_TEMPLATE.replace("__VERSION__", version),
+        "set -eu\nv={version}\n{DESKTOP_GUARD}{INSTALL_TEMPLATE}{}",
         service_script()
     )
 }
@@ -326,7 +332,7 @@ pub fn setup_script(version: &str) -> String {
 /// Script that brings the service of the T3 on the sandbox to this build's setup, at the
 /// version it has. It exits 3 when T3 is busy and a restart must wait.
 pub fn refresh_script() -> String {
-    format!("set -eu\n{}", service_script())
+    format!("set -eu\n{DESKTOP_GUARD}{}", service_script())
 }
 
 /// The code from the `Token: <code>` line of `t3 pair`.
@@ -462,7 +468,7 @@ mod tests {
     fn setup_script_checks_probe_before_link_change() {
         let s = setup_script("0.1.10");
         let probe = s.find("answer=$(python3 \"$new/t3-probe\"").unwrap();
-        let exit3 = s.find("exit 3").unwrap();
+        let exit3 = s.rfind("exit 3").unwrap();
         let link = s.find("ln -sfn").unwrap();
         assert!(probe < exit3 && exit3 < link);
         assert_eq!(SETUP_EXIT_BUSY, 3);
@@ -488,7 +494,11 @@ mod tests {
     fn the_refresh_is_the_setup_without_the_version() {
         let setup = setup_script("0.1.12");
         let refresh = refresh_script();
-        let body = refresh.strip_prefix("set -eu\n").unwrap();
+        let body = refresh
+            .strip_prefix("set -eu\n")
+            .unwrap()
+            .strip_prefix(DESKTOP_GUARD)
+            .unwrap();
         assert!(setup.starts_with("set -eu\nv=0.1.12\n"));
         assert!(setup.ends_with(body), "the setup ends with the refresh");
         // The refresh downloads nothing and keeps the version: `$v` is never set there.
@@ -563,7 +573,7 @@ mod tests {
         for c in &checks {
             assert!(at(c) < gate, "{c} comes before the busy check");
         }
-        let exit3 = at("exit 3");
+        let exit3 = s.rfind("exit 3").unwrap();
         for write in [
             "sudo install -d -m 0755 /usr/local/lib/instabox/activity.d",
             "sudo install -m 0755 \"$new/t3-probe\" \"$probe\"",
@@ -685,6 +695,38 @@ mod tests {
         assert!(s.contains("cat > \"$new/t3-probe\" <<'"));
         assert!(s.contains("answer=$(python3 \"$new/t3-probe\" 2>/dev/null"));
         assert!(s.contains(&format!(":{PORT}/")) && s.contains(&format!("--port {PORT} ")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_setup_and_refresh_refuse_a_managed_guest() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        std::os::unix::fs::symlink("/usr/bin/flock", dir.join("flock")).unwrap();
+        let unit = dir.join("instaade-managed.service");
+        for script in [setup_script("0.1.10"), refresh_script()] {
+            let script = script.replace(
+                "/etc/systemd/system/instaade-managed.service",
+                r#""$HOME/instaade-managed.service""#,
+            );
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .env_clear()
+                .env("HOME", dir)
+                .env("PATH", dir)
+                .arg("-c")
+                .arg(script);
+            let lock = std::fs::File::create(dir.join(".instaade-t3.lock")).unwrap();
+            lock.lock().unwrap();
+            let busy = command.output().unwrap();
+            assert_eq!(busy.status.code(), Some(3));
+            drop(lock);
+            std::fs::write(&unit, "").unwrap();
+            let managed = command.output().unwrap();
+            assert_eq!(managed.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&managed.stderr).contains("headless T3"));
+            std::fs::remove_file(&unit).unwrap();
+        }
     }
 
     #[cfg(unix)]

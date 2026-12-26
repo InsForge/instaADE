@@ -1,6 +1,7 @@
 node_modules/
 dist/
 src-tauri/target/
+crates/managed/target/
 src-tauri/gen/
 .superpowers/
 .claude/worktrees/
