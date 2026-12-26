@@ -112,6 +112,8 @@ Is your favorite ADE missing? Add it, or ask for it in an issue. See [CONTRIBUTI
 
 ## Development
 
+For the standalone Unix library and example, see [Guest integrations](crates/managed/README.md).
+
 For the code layout, adding an ADE, the checks to run before a pull request, preview builds and releases, see [DEVELOPMENT.md](DEVELOPMENT.md). Coding agents load the same guide through the `instabox-development` skill.
 
 ### Prerequisites

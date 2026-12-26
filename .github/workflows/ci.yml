@@ -26,6 +26,12 @@ jobs:
           cargo fmt --check
           cargo clippy -- -D warnings
           cargo test
+      - name: Guest integration checks
+        working-directory: crates/managed
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
   windows:
     runs-on: windows-latest
