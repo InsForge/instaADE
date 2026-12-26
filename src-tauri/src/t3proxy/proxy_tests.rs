@@ -738,11 +738,8 @@ async fn a_send_during_parking_resumes_the_same_machine() {
     assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
     eventually("suspend started", || count(&p.control.suspends) == 1).await;
     send(&mut ws, dispatch("send", "message.dispatch")).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), ws.next())
-            .await
-            .is_err()
-    );
+    send(&mut ws, json!({"_tag": "Ping"})).await;
+    assert_eq!(next(&mut ws).await, json!({"_tag": "Pong"}));
     assert_eq!(p.t3.commands.lock().unwrap().len(), 1);
     drop(gate);
     assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
@@ -752,6 +749,42 @@ async fn a_send_during_parking_resumes_the_same_machine() {
     .await;
     assert_eq!(p.t3.commands.lock().unwrap()[1]["commandId"], "send");
     assert_eq!(p.control.wakes(), 1);
+}
+
+#[tokio::test]
+async fn cached_reads_and_settle_stay_local_while_parking_after_release() {
+    let p = configured_proxy(
+        "running",
+        false,
+        Duration::from_millis(150),
+        3600,
+        Some(json!({"idleSeconds":300,"parkOnSettle":true})),
+    )
+    .await;
+    let gate = p.control.suspend_gate.lock().await;
+    eventually("connection released", || p.rt.released()).await;
+    let mut ws = t3_code(p.port).await;
+    p.rt.settled(p.rt.user_action());
+    eventually("suspend started", || count(&p.control.suspends) == 1).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    send(
+        &mut ws,
+        request("shell", "orchestration.subscribeShell", json!({})),
+    )
+    .await;
+    assert_eq!(
+        next(&mut ws).await["values"][0]["snapshot"]["snapshotSequence"],
+        5
+    );
+    drop(gate);
+    eventually("park confirmed", || !p.rt.released()).await;
+    assert_eq!(p.rt.power(), Power::Stopped);
+    assert_eq!(p.control.wakes(), 0);
+    assert_eq!(
+        p.rt.cache.lock().unwrap().deferred_commands[0]["commandId"],
+        "settle"
+    );
 }
 
 #[tokio::test]

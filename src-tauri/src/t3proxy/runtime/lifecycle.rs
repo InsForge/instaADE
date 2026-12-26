@@ -203,7 +203,9 @@ impl Runtime {
             cache.pending_park = Some(intent.clone());
             self.persist_cache(&cache)?;
         }
-        self.set_power(Power::Stopping);
+        if !self.released() {
+            self.set_power(Power::Stopping);
+        }
         let op = self
             .control
             .suspend(&self.id, &intent.key)

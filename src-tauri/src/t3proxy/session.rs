@@ -220,6 +220,9 @@ impl Session {
         let m = self.m.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
+            if m.power() != Power::Stopped {
+                drop(m.admission.read().await);
+            }
             let _ = tx.send(Internal::Settled(m.settled_power().await));
         });
     }
@@ -253,6 +256,16 @@ impl Session {
         before != self.held.len()
     }
 
+    fn admit(&mut self) -> Option<Admission> {
+        if let Ok(guard) = self.m.admission.clone().try_read_owned() {
+            return Some(Arc::new(guard));
+        }
+        self.drop_upstream();
+        self.phase = Phase::Settling;
+        self.settle();
+        None
+    }
+
     async fn on_request(&mut self, req: Value) -> Result<()> {
         let tag = req["tag"].as_str().unwrap_or_default().to_owned();
         log_debug!("rpc {tag} ({:?})", self.phase);
@@ -266,7 +279,10 @@ impl Session {
                 self.wake();
             }
             Phase::Live => {
-                let admission = Arc::new(self.m.admission.clone().read_owned().await);
+                let Some(admission) = self.admit() else {
+                    self.held.push(req);
+                    return Ok(());
+                };
                 if self.m.power() != Power::Running {
                     self.held.push(req);
                     self.release().await?;
@@ -612,7 +628,9 @@ impl Session {
                 self.connect_attempts = 0;
                 self.attach_upstream(*ws);
                 self.phase = Phase::Live;
-                let admission = Arc::new(self.m.admission.clone().read_owned().await);
+                let Some(admission) = self.admit() else {
+                    return Ok(None);
+                };
                 if self.m.power() != Power::Running {
                     return self.release().await;
                 }
