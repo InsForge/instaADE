@@ -40,6 +40,26 @@ pub async fn sign_out(core: Shared<'_>) -> Res<()> {
 }
 
 #[tauri::command]
+pub async fn t3_proxy(
+    core: Shared<'_>,
+    account: u64,
+    org: String,
+    id: Option<String>,
+) -> Res<crate::app::T3ProxyView> {
+    core.t3_proxy(account, &org, id.as_deref()).await
+}
+
+#[tauri::command]
+pub fn set_t3_proxy_mode(
+    core: Shared<'_>,
+    account: u64,
+    org: String,
+    mode: crate::t3proxy::Gate,
+) -> Res<()> {
+    core.inner().set_t3_proxy_mode(account, &org, mode)
+}
+
+#[tauri::command]
 pub fn switch_org(core: Shared<'_>, org_id: String) -> Res<()> {
     core.switch_org(&org_id)
 }

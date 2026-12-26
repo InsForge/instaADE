@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, ProxyMode, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -332,9 +332,19 @@ async function previewCreate(args: Record<string, unknown>) {
   emitPreview();
 }
 
+const proxyModes = new Map<string, ProxyMode>();
+
 export async function invokePreview(command: string, args: Record<string, unknown> = {}): Promise<unknown> {
   const patchSandbox = (patch: Partial<SandboxView>) => setSandbox(String(args.id), patch);
   switch (command) {
+    case "t3_proxy": {
+      const mode = proxyModes.get(String(args.org)) ?? "tested";
+      const proxy = mode === "experimental" || (mode === "tested" && state.t3 === "0.1.13");
+      return { mode, fromEnv: false, proxy, reason: mode === "tested" && !proxy ? "unverified" : mode };
+    }
+    case "set_t3_proxy_mode":
+      proxyModes.set(String(args.org), args.mode as ProxyMode);
+      return undefined;
     case "get_state": return structuredClone(state);
     case "agent_status": return false;
     // GitHub: a running sandbox checked for the first time is signed out.

@@ -1385,7 +1385,10 @@ async fn the_switch_guide_is_due_until_t3_code_pairs_or_it_is_finished() {
     let dir = tempfile::tempdir().unwrap();
     let first = hub(dir.path());
     assert_eq!(first.switch_guide("m_test").await, None, "no proxy yet");
-    first.pair_link(&client, "m_test", "qa").await.unwrap();
+    first
+        .pair_link(&client, "m_test", "qa", false)
+        .await
+        .unwrap();
     // Paired through the proxy, but T3 Code has not used it yet: due.
     let guide = first.switch_guide("m_test").await.unwrap();
     assert_eq!(guide.old_address, upstream_url);
@@ -1413,7 +1416,10 @@ async fn the_switch_guide_is_due_until_t3_code_pairs_or_it_is_finished() {
     // Finished or turned off: not due, and kept in the record for the next start.
     let dir = tempfile::tempdir().unwrap();
     let second = hub(dir.path());
-    second.pair_link(&client, "m_test", "qa").await.unwrap();
+    second
+        .pair_link(&client, "m_test", "qa", false)
+        .await
+        .unwrap();
     assert!(second.switch_guide("m_test").await.is_some());
     second.finish_switch_guide("m_test").await;
     assert_eq!(second.switch_guide("m_test").await, None);
@@ -1439,8 +1445,8 @@ async fn two_pairings_at_once_share_one_proxy() {
     // Pair again twice in a row: the second checks for a proxy before the first started one.
     *hub.pause_after_check.lock().unwrap() = Some(Duration::from_millis(300));
     let (a, b) = tokio::join!(
-        hub.pair_link(&client, "m_test", "qa"),
-        hub.pair_link(&client, "m_test", "qa"),
+        hub.pair_link(&client, "m_test", "qa", false),
+        hub.pair_link(&client, "m_test", "qa", false),
     );
     let port = |link: String| -> u16 {
         let pairing: String =
@@ -1471,7 +1477,7 @@ async fn a_new_sandboxs_port_is_listed_as_given_when_it_pairs() {
         tuning(Duration::from_secs(60)),
         false,
     );
-    hub.pair_link(&client, "m_test", "qa").await.unwrap();
+    hub.pair_link(&client, "m_test", "qa", false).await.unwrap();
     let port: u16 = hub
         .switch_guide("m_test")
         .await
@@ -1500,7 +1506,7 @@ async fn pairing_goes_through_the_proxy() {
         false,
     );
 
-    let link = hub.pair_link(&client, "m_test", "qa").await.unwrap();
+    let link = hub.pair_link(&client, "m_test", "qa", false).await.unwrap();
     // The upstream session is a DPoP one, kept with its key.
     let stored = Credential::parse(&tokens.load("m_test").unwrap().unwrap());
     assert!(stored.is_dpop());
@@ -1619,7 +1625,7 @@ async fn pairing_goes_through_the_proxy() {
     assert!(record.contains(&token_hash(&access)));
 
     // Open again: the same port and the same session.
-    let link2 = hub.pair_link(&client, "m_test", "qa").await.unwrap();
+    let link2 = hub.pair_link(&client, "m_test", "qa", false).await.unwrap();
     assert!(link2.contains(&format!("localhost%3A{port}%2Fpair")));
     assert_eq!(count(&t3.exchanges), 1);
     assert_eq!(count(&t3.bearer_seen), 0);
@@ -1640,7 +1646,10 @@ async fn a_t3_without_dpop_gets_a_bearer_session_only_when_allowed() {
         tuning(Duration::from_secs(60)),
         false,
     );
-    let e = hub.pair_link(&client, "m_test", "qa").await.unwrap_err();
+    let e = hub
+        .pair_link(&client, "m_test", "qa", false)
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("INSTAADE_T3_PROXY=any"), "{e}");
     assert_eq!(tokens.load("m_test").unwrap(), None);
     // With it: the bearer session `t3 auth session issue` prints.
@@ -1652,7 +1661,7 @@ async fn a_t3_without_dpop_gets_a_bearer_session_only_when_allowed() {
         tuning(Duration::from_secs(60)),
         true,
     );
-    hub.pair_link(&client, "m_test", "qa").await.unwrap();
+    hub.pair_link(&client, "m_test", "qa", true).await.unwrap();
     assert_eq!(
         Credential::parse(&tokens.load("m_test").unwrap().unwrap()),
         Credential::Bearer {
