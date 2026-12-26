@@ -151,6 +151,7 @@ pub fn preview(
     settings: &Settings,
     machines: &[Machine],
     now: u64,
+    observed_since: u64,
 ) -> Result<Vec<Report>, &'static str> {
     let policy = &settings.retention;
     if settings.schema_version != 1
@@ -173,12 +174,13 @@ pub fn preview(
         }
         let mut holds = Vec::new();
         let parked = machine.parked_at.unwrap_or_default();
+        let earliest = parked.max(observed_since);
         if machine.account_id.as_ref() != Some(&settings.account_id)
             || machine.org_id.as_ref() != Some(&settings.org_id)
         {
             holds.push("local ownership unconfirmed".into());
         }
-        if !fresh(machine.observed_at, parked, now) {
+        if !fresh(machine.observed_at, earliest, now) {
             holds.push("missing, stale or inconsistent local observation".into());
         }
         if machine.pending_operations != Some(false) {
@@ -207,7 +209,7 @@ pub fn preview(
             {
                 holds.push("provider does not confirm this sleep".into());
             }
-            if !fresh(provider.observed_at, parked, now) {
+            if !fresh(provider.observed_at, earliest, now) {
                 holds.push("missing, stale or inconsistent provider observation".into());
             }
         } else {
@@ -233,7 +235,7 @@ pub fn preview(
             holds.push("missing checkout proof".into());
         }
         if let Some(root) = &machine.root {
-            inspect(root, &mut HashSet::new(), "root", parked, now, &mut holds);
+            inspect(root, &mut HashSet::new(), "root", earliest, now, &mut holds);
         } else {
             holds.push("missing thread evidence".into());
         }
@@ -327,14 +329,19 @@ mod apply {
         settings: &Settings,
         machines: &[Machine],
         scope: &Scope,
-        original: bool,
+        fence_requested_at: Option<u64>,
     ) -> Result<()> {
-        let reports = preview(settings, machines, now()?)?;
+        let reports = preview(
+            settings,
+            machines,
+            now()?,
+            fence_requested_at.unwrap_or_default(),
+        )?;
         if !reports.iter().any(|r| {
             r.machine_id == scope.machine_id
                 && r.sleep_revision == Some(scope.sleep_revision)
                 && r.candidate
-                && (!original || r.report_id.as_ref() == Some(&scope.report_id))
+                && (fence_requested_at.is_some() || r.report_id.as_ref() == Some(&scope.report_id))
         }) {
             return Err("stale, held or mismatched retirement target".into());
         }
@@ -346,7 +353,7 @@ mod apply {
         if !policy.allow_apply {
             return Err("retention.allowApply is disabled".into());
         }
-        preview(settings, &[], now()?)?;
+        preview(settings, &[], now()?, 0)?;
         let dir = policy
             .state_dir
             .as_deref()
@@ -394,7 +401,7 @@ mod apply {
         };
         let original = if previous.is_none() {
             let machines: Vec<Machine> = serde_json::from_reader(io::stdin().lock())?;
-            check(settings, &machines, &scope, true)?;
+            check(settings, &machines, &scope, None)?;
             machines
         } else {
             vec![]
@@ -422,13 +429,13 @@ mod apply {
             if approved != scope || operator_id.trim().is_empty() {
                 return Err("missing or mismatched operator approval".into());
             }
-            if evidence.observed_at < Some(requested_at)
-                || evidence.provider.as_ref().and_then(|p| p.observed_at) < Some(requested_at)
-            {
-                return Err("adapter returned observations predating the fence request".into());
-            }
-            check(settings, &original, &scope, true)?;
-            check(settings, std::slice::from_ref(&*evidence), &scope, false)?;
+            check(settings, &original, &scope, None)?;
+            check(
+                settings,
+                std::slice::from_ref(&*evidence),
+                &scope,
+                Some(requested_at),
+            )?;
             let record = Record {
                 scope,
                 operator_id,
@@ -436,12 +443,12 @@ mod apply {
                 absence_confirmed_at: None,
             };
             persist(dir, &path, &record)?;
-            check(settings, &original, &record.scope, true)?;
+            check(settings, &original, &record.scope, None)?;
             check(
                 settings,
                 std::slice::from_ref(&*evidence),
                 &record.scope,
-                false,
+                Some(requested_at),
             )?;
             (record, "deleteAndConfirmAbsence")
         };

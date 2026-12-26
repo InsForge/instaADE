@@ -16,7 +16,7 @@ fn run() -> Result<()> {
     match args.as_slice() {
         [cmd, config] if cmd == "preview" => {
             let evidence: Vec<_> = serde_json::from_reader(io::stdin().lock())?;
-            let report = retire::preview(&settings(config)?, &evidence, now()?)?;
+            let report = retire::preview(&settings(config)?, &evidence, now()?, 0)?;
             println!("{}", serde_json::to_string(&report)?);
         }
         #[cfg(unix)]

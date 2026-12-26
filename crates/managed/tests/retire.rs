@@ -245,8 +245,16 @@ mod apply {
                     };
                     if let Some(evidence) = reply.get_mut("evidence") {
                         let time = machine("clock")["observedAt"].clone();
-                        evidence["observedAt"] = time.clone();
-                        evidence["provider"]["observedAt"] = time;
+                        for path in [
+                            "/observedAt",
+                            "/provider/observedAt",
+                            "/root/links/0/verifiedAt",
+                        ] {
+                            let timestamp = evidence.pointer_mut(path).unwrap();
+                            if *timestamp == "now" {
+                                *timestamp = time.clone();
+                            }
+                        }
                     }
                     writeln!(stream.get_mut(), "{reply}").unwrap();
                 }
@@ -274,8 +282,12 @@ mod apply {
         }
 
         fn approval(&self) -> Value {
+            let mut evidence = self.snapshot[0].clone();
+            evidence["observedAt"] = json!("now");
+            evidence["provider"]["observedAt"] = json!("now");
+            evidence["root"]["links"][0]["verifiedAt"] = json!("now");
             json!({"status":"approvedAndFenced","scope":self.scope,
-                "operatorId":"alex","evidence":self.snapshot[0]})
+                "operatorId":"alex","evidence":evidence})
         }
 
         fn record(&self) -> Value {
@@ -306,9 +318,11 @@ mod apply {
     #[test]
     fn refuses_resume_replacement_new_sleep_and_unscoped_or_unfenced_approval() {
         let case = Case::new();
-        let mut replacement = machine("m2");
-        replacement["root"] = case.snapshot[0]["root"].clone();
-        let mut reparked = machine("m1");
+        let mut replacement = case.approval()["evidence"].clone();
+        replacement["machineId"] = json!("m2");
+        replacement["provider"]["machineId"] = json!("m2");
+        replacement["checkout"]["machineId"] = json!("m2");
+        let mut reparked = case.approval()["evidence"].clone();
         for path in [
             "/sleepRevision",
             "/provider/revision",
@@ -337,6 +351,41 @@ mod apply {
                 requests,
                 [json!({"action":"authorizeAndFence","scope":case.scope})]
             );
+        }
+    }
+
+    #[test]
+    fn cached_observations_cannot_authorize_retirement_even_within_five_minutes() {
+        let case = Case::new();
+        let cached = json!(case.snapshot[0]["observedAt"].as_u64().unwrap() - 60);
+        let mut child = case.snapshot[0]["root"].clone();
+        child["links"][0]["id"] = json!("other#51");
+        child["links"][0]["verifiedAt"] = cached.clone();
+        for (path, value) in [
+            ("/observedAt", cached.clone()),
+            ("/provider/observedAt", cached.clone()),
+            ("/root/links/0/verifiedAt", cached),
+            ("/root/children", json!([child])),
+        ] {
+            let mut reply = case.approval();
+            *reply["evidence"].pointer_mut(path).unwrap() = value;
+            let (output, requests) = case.run(vec![reply]);
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{path}"
+            );
+            assert_eq!(
+                requests,
+                [json!({"action":"authorizeAndFence","scope":case.scope})],
+                "{path}"
+            );
+            assert!(!fs::read_dir(case.dir.path()).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "json")
+            }));
         }
     }
 
