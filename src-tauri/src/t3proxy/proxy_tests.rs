@@ -274,18 +274,12 @@ async fn up_shell(State(t3): State<Arc<FakeT3>>, headers: HeaderMap) -> Response
     if !t3.authorized("GET", "/api/orchestration/shell", &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    t3.shell_reads.fetch_add(1, Ordering::SeqCst);
+    let sequence = 5 + t3.shell_reads.fetch_add(1, Ordering::SeqCst);
     drop(t3.shell_gate.lock().await);
-    let (sequence, thread) = if t3.working.load(Ordering::SeqCst) {
-        (
-            4,
-            json!({"id":"t1","activeRunId":"r1","latestRunId":"r1","status":"running"}),
-        )
+    let thread = if t3.working.load(Ordering::SeqCst) {
+        json!({"id":"t1","activeRunId":"r1","latestRunId":"r1","status":"running"})
     } else {
-        (
-            5,
-            json!({"id":"t1","activeRunId":null,"latestRunId":"r1","status":"completed"}),
-        )
+        json!({"id":"t1","activeRunId":null,"latestRunId":"r1","status":"completed"})
     };
     Json(json!({"snapshotSequence": sequence, "threads": [thread]})).into_response()
 }
@@ -1671,11 +1665,12 @@ async fn a_t3_without_dpop_gets_a_bearer_session_only_when_allowed() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn the_proxy_reports_completion_and_stops_polling_on_release() {
+    use super::events::tests::receive;
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;
 
-    let p = proxy("running", true, Duration::from_secs(1)).await;
+    let p = proxy("running", true, Duration::from_millis(400)).await;
     p.t3.working.store(true, Ordering::SeqCst);
     let path = p._dir.path().join("sink");
     let listener = UnixListener::bind(&path).unwrap();
@@ -1693,25 +1688,21 @@ async fn the_proxy_reports_completion_and_stops_polling_on_release() {
     })
     .await;
     p.t3.working.store(false, Ordering::SeqCst);
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(&mut socket)
-        .read_line(&mut line)
-        .await
-        .unwrap();
-    let event: Value = serde_json::from_str(&line).unwrap();
+    let (event, first) = receive(&listener).await;
     assert_eq!(event["type"], "completed");
     assert_eq!(event["threadId"], "t1");
+    eventually("released", || {
+        p.rt.power() == Power::Stopped && p.rt.released()
+    })
+    .await;
+    let reads = count(&p.t3.shell_reads);
+    drop(first);
+    let (retry, mut socket) = receive(&listener).await;
+    assert_eq!(retry, event);
     socket
         .write_all(format!("{}\n", event["eventId"].as_str().unwrap()).as_bytes())
         .await
         .unwrap();
-    eventually("released", || p.rt.released()).await;
-    let reads = count(&p.t3.shell_reads);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(count(&p.t3.shell_reads), reads);
     assert_eq!(p.control.wakes(), 0);
 }

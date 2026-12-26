@@ -106,11 +106,10 @@ fn transitions(thread: &Value) -> Vec<(Kind, String)> {
             Some("user_input") if request["userOnly"] == true || !is_delegated(thread) => {
                 changes.push((Kind::NeedsInput, id.into()))
             }
-            Some("command" | "file-read" | "file-change" | "permission" | "mcp-elicitation")
-                if request["blocking"] != false =>
-            {
-                changes.push((Kind::Blocked, id.into()))
-            }
+            Some(
+                "approval" | "command" | "file-read" | "file-change" | "permission"
+                | "mcp-elicitation",
+            ) if request["blocking"] != false => changes.push((Kind::Blocked, id.into())),
             _ => {}
         }
     }
@@ -280,7 +279,7 @@ pub(super) async fn run(rt: &Runtime, interval: Duration) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
@@ -288,7 +287,7 @@ mod tests {
     use tokio::net::{UnixListener, UnixStream};
     use tokio::time::timeout;
 
-    async fn receive(listener: &UnixListener) -> (Value, UnixStream) {
+    pub async fn receive(listener: &UnixListener) -> (Value, UnixStream) {
         timeout(Duration::from_secs(3), async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut line = String::new();
@@ -375,7 +374,9 @@ mod tests {
             {"id":"child","lineage":{"relationshipToParent":"subagent"},"pendingRuntimeRequest":{"kind":"user_input","id":"parent-question"}},
             {"id":"remote","delegatedFrom":{"threadId":"parent","environmentId":"other"},"pendingRuntimeRequest":{"kind":"user_input","id":"remote-question"}},
             {"id":"a","lineage":{"relationshipToParent":"subagent"},"pendingRuntimeRequest":{"kind":"user_input","id":"q","userOnly":true}},
-            {"id":"b","pendingRuntimeRequest":{"kind":"command","id":"approval"}},
+            {"id":"b","pendingRuntimeRequest":{"kind":"command","id":"command"}},
+            {"id":"approval","pendingRuntimeRequest":{"kind":"approval","id":"p"}},
+            {"id":"optional","pendingRuntimeRequest":{"kind":"approval","id":"optional","blocking":false}},
             {"id":"c","pendingRuntimeRequest":{"kind":"auth_refresh","id":"internal"}}
         ]});
         update(dir, "m", "env", &sinks, Some(&shell)).await.unwrap();
@@ -390,22 +391,30 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let (result, question) = tokio::join!(update(dir, "m", "env", &sinks, None), async {
             let mut events = HashMap::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (event, mut socket) = receive(&listener).await;
                 let id = event["eventId"].as_str().unwrap();
                 let kind = event["type"].as_str().unwrap();
-                if kind == "needsInput" {
-                    assert_eq!(event["threadId"], "a");
-                }
-                let ack = if kind == "blocked" { id } else { "wrong" };
+                let thread = event["threadId"].as_str().unwrap();
+                let ack = match thread {
+                    "a" => {
+                        assert_eq!(kind, "needsInput");
+                        "wrong"
+                    }
+                    "b" | "approval" => {
+                        assert_eq!(kind, "blocked");
+                        id
+                    }
+                    _ => panic!("unexpected notification for {thread}"),
+                };
                 socket
                     .write_all(format!("{ack}\n").as_bytes())
                     .await
                     .unwrap();
-                events.insert(kind.to_owned(), id.to_owned());
+                events.insert(thread.to_owned(), id.to_owned());
             }
-            assert!(events.contains_key("blocked"));
-            events.remove("needsInput").unwrap()
+            assert!(events.contains_key("b") && events.contains_key("approval"));
+            events.remove("a").unwrap()
         });
         result.unwrap();
         let (result, ()) = tokio::join!(update(dir, "m", "env", &sinks, None), async {

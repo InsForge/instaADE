@@ -87,7 +87,7 @@ T3 Code keeps a WebSocket open to the sandbox's published port, and instabox cou
 
 ### Local workspace events
 
-On macOS and Linux, a local program can receive events from one sandbox's proxy. There are no sinks by default. Put `events.json` beside that sandbox's `record.json` in `t3-proxy/<machine-id>/` in the app configuration directory. Own the file yourself and make it writable only by you.
+On macOS and Linux, a local program can receive events from one sandbox's proxy. There are no sinks by default. Put `events.json` beside that sandbox's `record.json` in `t3-proxy/<sandbox-id>/` in the app configuration directory. Use the `id` from `record.json`, for example `m_example`. Own the file yourself and make it writable only by you.
 
 ```json
 {
@@ -114,7 +114,7 @@ Each connection carries one JSON line, for example
 {"schemaVersion":1,"eventId":"250fc0ed-ba35-430d-8fe1-98f8bfc5cd4c","sandboxId":"m_example","threadId":"t1","type":"failed"}
 ```
 
-Deduplicate by `eventId`. After recording the event, return that ID as plain text followed by a newline, even for duplicates. The two-second deadline covers connection, write and acknowledgment. The proxy saves transitions and pending deliveries together in `event-state.json` before sending. An acknowledgment removes that sink's pending entry. A restart before that save can repeat delivery with the same ID. Each cycle tries up to 16 deliveries, including retries while the sandbox sleeps. After 12 attempts the proxy drops the delivery and logs a warning.
+Deduplicate by `eventId`. After recording the event, return that ID as plain text followed by a newline, even for duplicates. The two-second deadline covers connection, write and acknowledgment. The proxy saves transitions and pending deliveries together in `event-state.json` before sending. If the proxy restarts before this first save, it may assign a new ID when it observes the transition again. Once saved, the ID stays the same on retries. After acknowledgment the proxy saves the removal of that sink's pending entry. A restart before that removal is saved can repeat delivery with the same ID. Each cycle tries up to 16 deliveries, including retries while the sandbox sleeps. After 12 attempts the proxy drops the delivery and logs a warning.
 
 ## cmux (macOS)
 
