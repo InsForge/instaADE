@@ -98,6 +98,16 @@ fn preview_never_contacts_provider_and_collects_independent_holds() {
 fn a_new_sleep_or_reopened_review_invalidates_previous_evidence() {
     let mut m = machine("web");
     assert_eq!(preview(json!([m]))[0]["candidate"], true);
+    let mut recent = m.clone();
+    recent["parkedAt"] = json!(m["observedAt"].as_u64().unwrap() - 10);
+    let mut waking = m.clone();
+    waking["provider"]["desiredState"] = json!("running");
+    let rows = preview(json!([recent]));
+    assert_eq!(rows[0]["holds"], json!(["minimum idle time unconfirmed"]));
+    assert_eq!(
+        preview(json!([waking]))[0]["holds"],
+        json!(["provider does not confirm this sleep"])
+    );
     m["provider"]["revision"] = json!(9);
     m["sleepRevision"] = json!(9);
     assert_eq!(
