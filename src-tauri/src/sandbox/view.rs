@@ -110,6 +110,10 @@ pub struct SandboxView {
     pub name: String,
     pub state: ViewState,
     pub size: String,
+    #[serde(rename = "diskGiB")]
+    pub disk_gib: Option<u32>,
+    #[serde(rename = "maxDiskGiB")]
+    pub max_disk_gib: Option<u32>,
     pub connected: bool,
     /// The ADEs the sandbox is marked with, in the order they were added.
     pub ades: Vec<Ade>,
@@ -195,6 +199,8 @@ pub fn view(m: &Machine, now: DateTime<Utc>) -> SandboxView {
         name: m.name.clone(),
         state,
         size: size_label(&m.spec),
+        disk_gib: m.spec.persistent_disk_gib,
+        max_disk_gib: None,
         connected: !marked_ades(&m.metadata).is_empty(),
         ades: marked_ades(&m.metadata),
         t3_version: None,
@@ -266,6 +272,7 @@ mod tests {
             revision: None,
             template: TemplateRef { id: "t".into() },
             spec: MachineSpec {
+                persistent_disk_gib: None,
                 vcpus: 4,
                 mem_mib: 8192,
             },
@@ -343,7 +350,13 @@ mod tests {
     #[test]
     fn size_label_format() {
         assert_eq!(view(&machine("running"), now()).size, "4 vCPU / 8 GB");
-        let s = |mem_mib| size_label(&MachineSpec { vcpus: 2, mem_mib });
+        let s = |mem_mib| {
+            size_label(&MachineSpec {
+                persistent_disk_gib: None,
+                vcpus: 2,
+                mem_mib,
+            })
+        };
         assert_eq!(s(4096), "2 vCPU / 4 GB");
         assert_eq!(s(1536), "2 vCPU / 1.5 GB");
     }
@@ -515,6 +528,7 @@ mod tests {
             id: "x".into(),
             os: os.map(Into::into),
             pool: pool.map(Into::into),
+            capabilities: Vec::new(),
             hidden: false,
             creatable: true,
             latest: true,
@@ -533,10 +547,12 @@ mod tests {
     fn size_choices_labels() {
         let c = size_choices(&[
             MachineSpec {
+                persistent_disk_gib: None,
                 vcpus: 2,
                 mem_mib: 4096,
             },
             MachineSpec {
+                persistent_disk_gib: None,
                 vcpus: 4,
                 mem_mib: 8192,
             },

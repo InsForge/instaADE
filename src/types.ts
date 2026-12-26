@@ -48,6 +48,8 @@ export interface SandboxView {
   name: string;
   state: ViewState;
   size: string;
+  diskGiB: number | null;
+  maxDiskGiB: number | null;
   /** T3 was paired with it from this computer. cmux, Orca, Paradev, Paseo, Herdr, Amp and Rex never set it. */
   connected: boolean;
   /** The ADEs set up on the sandbox (its mark), in the order they were added. */

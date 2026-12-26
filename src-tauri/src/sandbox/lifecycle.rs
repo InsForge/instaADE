@@ -81,6 +81,20 @@ pub async fn resize(
     patch_and_wait(client, id, &req).await
 }
 
+pub async fn resize_disk(client: &Client, id: &str, disk_gib: u32) -> Result<(), SandboxError> {
+    let req = UpdateMachineRequest {
+        persistent_disk_gib: Some(disk_gib),
+        ..Default::default()
+    };
+    match patch_and_wait(client, id, &req).await {
+        Err(SandboxError::Api(mut e)) if e.code == "grow_needs_stop" => {
+            e.message = "Stop the sandbox in InstaBox, then try growing the disk again. Pausing isn't enough.".into();
+            Err(SandboxError::Api(e))
+        }
+        result => result,
+    }
+}
+
 /// Sets the idle auto sleep in seconds (0 = off). A free sandbox is fixed at 30
 /// minutes, so any other value is refused here without a request.
 pub async fn set_auto_sleep(client: &Client, id: &str, seconds: i64) -> Result<(), SandboxError> {

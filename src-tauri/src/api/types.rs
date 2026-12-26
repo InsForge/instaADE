@@ -16,6 +16,12 @@ pub struct MachineSpec {
     pub vcpus: u32,
     #[serde(rename = "memMiB")]
     pub mem_mib: u32,
+    #[serde(
+        rename = "persistentDiskGiB",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub persistent_disk_gib: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -131,6 +137,8 @@ pub struct Org {
     #[serde(default)]
     pub personal: bool,
     #[serde(default)]
+    pub limits: UsageLimits,
+    #[serde(default)]
     pub allowed_specs: Vec<MachineSpec>,
 }
 
@@ -141,6 +149,8 @@ pub struct Template {
     pub os: Option<String>,
     #[serde(default)]
     pub pool: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -189,6 +199,8 @@ pub struct UpdateMachineRequest {
     pub vcpus: Option<u32>,
     #[serde(rename = "memMiB", skip_serializing_if = "Option::is_none")]
     pub mem_mib: Option<u32>,
+    #[serde(rename = "persistentDiskGiB", skip_serializing_if = "Option::is_none")]
+    pub persistent_disk_gib: Option<u32>,
     /// Replaces the whole map. Read, change, write.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, String>>,
@@ -317,6 +329,8 @@ impl DeviceStart {
 pub struct UsageLimits {
     #[serde(default)]
     pub max_machines: Option<i64>,
+    #[serde(rename = "maxDiskGiB", default)]
+    pub max_disk_gib: Option<u32>,
 }
 
 /// Answer to `GET /v1/usage`.

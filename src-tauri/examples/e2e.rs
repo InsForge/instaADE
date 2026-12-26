@@ -28,10 +28,12 @@ const PREFIX: &str = "bridge-e2e-";
 const ADE: Ade = Ade::T3;
 const DEFAULT_NAME: &str = "bridge-e2e-1";
 const START: MachineSpec = MachineSpec {
+    persistent_disk_gib: None,
     vcpus: 2,
     mem_mib: 4096,
 };
 const RESIZED: MachineSpec = MachineSpec {
+    persistent_disk_gib: None,
     vcpus: 4,
     mem_mib: 8192,
 };
@@ -302,7 +304,8 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
     c.check(
         name,
         m.state == "running"
-            && m.spec == START
+            && m.spec.vcpus == START.vcpus
+            && m.spec.mem_mib == START.mem_mib
             && m.auto_suspend_after_seconds == Some(START_SLEEP)
             && marked,
         t,
@@ -361,7 +364,7 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
     let m = c.must(name, t, client.machine(&id).await)?;
     c.record(
         name,
-        m.spec == RESIZED,
+        m.spec.vcpus == RESIZED.vcpus && m.spec.mem_mib == RESIZED.mem_mib,
         took,
         format!(
             "spec {}/{}, state {}",

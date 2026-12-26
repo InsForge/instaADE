@@ -181,6 +181,15 @@ pub async fn resize(core: Shared<'_>, id: String, vcpus: u32, memMiB: u32) -> Re
 }
 
 #[tauri::command]
+#[allow(non_snake_case)]
+pub async fn resize_disk(core: Shared<'_>, id: String, diskGiB: u32, currentGiB: u32) -> Res<()> {
+    core.inner()
+        .clone()
+        .resize_disk(&id, diskGiB, currentGiB)
+        .await
+}
+
+#[tauri::command]
 pub async fn set_auto_sleep(core: Shared<'_>, id: String, seconds: i64) -> Res<()> {
     core.inner().clone().set_auto_sleep(&id, seconds).await
 }

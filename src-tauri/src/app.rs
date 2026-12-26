@@ -759,6 +759,7 @@ pub fn effective_orgs(me: &Me, orgs: &[Org]) -> Vec<Org> {
             tier: o.tier.clone(),
             kind: o.kind.clone(),
             personal: o.kind == "personal",
+            limits: Default::default(),
             allowed_specs: Vec::new(),
         })
         .collect()
@@ -824,6 +825,44 @@ pub fn visible_machines<'a>(
         .collect()
 }
 
+fn disk_limit(d: &Data, m: &Machine) -> Option<u32> {
+    let current = m.spec.persistent_disk_gib?;
+    if m.free
+        || crate::orbs::role(&m.metadata).is_some()
+        || m.operation_id.is_some()
+        || !matches!(m.state.as_str(), "running" | "stopped")
+        || m.desired_state.as_ref().is_some_and(|s| s != &m.state)
+    {
+        return None;
+    }
+    let template = d
+        .templates
+        .iter()
+        .find(|t| t.id == m.template.id && is_linux_template(t))?;
+    let org = d.orgs.iter().find(|o| o.id == m.org_id);
+    let tier = org.map(|o| &o.tier).or_else(|| {
+        let own = d.me.as_ref()?.org.as_ref()?;
+        (own.id == m.org_id).then_some(&own.tier)
+    })?;
+    let default = match tier.as_str() {
+        "pro" => 200,
+        "builder" => 500,
+        "team" | "enterprise" => 1024,
+        _ => return None,
+    };
+    let limit = match org.and_then(|o| o.limits.max_disk_gib) {
+        Some(0) => 1024,
+        Some(n) => n.min(1024),
+        None => default,
+    };
+    let can_grow = template.capabilities.iter().any(|c| c == "root-grow");
+    match m.state.as_str() {
+        "running" if can_grow && current < limit => Some(limit),
+        "stopped" => Some(if can_grow { limit } else { current.min(limit) }),
+        _ => None,
+    }
+}
+
 /// The sandbox rows. `T3 Code connected` needs a connected, running sandbox and a
 /// running desktop app.
 pub fn sandbox_views(d: &Data, org_id: Option<&str>, now: DateTime<Utc>) -> Vec<SandboxView> {
@@ -831,6 +870,7 @@ pub fn sandbox_views(d: &Data, org_id: Option<&str>, now: DateTime<Utc>) -> Vec<
         .into_iter()
         .map(|m| {
             let mut v = view::view(m, now);
+            v.max_disk_gib = disk_limit(d, m);
             v.t3_version = d.ade_versions.get(&m.id).cloned();
             v.update_pending = d.update_pending.contains(&m.id);
             v.desktop_behind = d.desktop_behind.contains(&m.id);
@@ -2907,6 +2947,7 @@ impl Core {
             name: a.name,
             source: a.snapshot_id.map_or(Source::Standard, Source::Snapshot),
             spec: MachineSpec {
+                persistent_disk_gib: None,
                 vcpus: a.vcpus,
                 mem_mib: a.mem_mib,
             },
@@ -5290,6 +5331,36 @@ impl Core {
         .await
     }
 
+    pub async fn resize_disk(
+        self: &Arc<Self>,
+        id: &str,
+        disk_gib: u32,
+        current_gib: u32,
+    ) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        self.act(account, async {
+            let machine = client.machine(id).await?;
+            let allowed = self.read_in(account, |i| {
+                i.selects(&machine.org_id)
+                    && machine.id == id
+                    && machine.spec.persistent_disk_gib == Some(current_gib)
+                    && disk_gib != current_gib
+                    && (disk_gib > current_gib || machine.state == "stopped")
+                    && disk_limit(&i.data, &machine)
+                        .is_some_and(|max| (1..=max).contains(&disk_gib))
+            });
+            if allowed != Some(true) {
+                return Err(ErrorView::other(
+                    "Check the current disk size and sandbox status, then try again.",
+                ));
+            }
+            lifecycle::resize_disk(&client, id, disk_gib)
+                .await
+                .map_err(ErrorView::from)
+        })
+        .await
+    }
+
     pub async fn set_auto_sleep(self: &Arc<Self>, id: &str, seconds: i64) -> Res<()> {
         let (client, account) = self.signed_in()?;
         self.act(account, async {
@@ -5320,6 +5391,7 @@ impl Core {
                 .sizes
                 .iter()
                 .map(|s| crate::api::MachineSpec {
+                    persistent_disk_gib: None,
                     vcpus: s.vcpus,
                     mem_mib: s.mem_mib,
                 })
@@ -6307,6 +6379,7 @@ mod tests {
 
     fn spec(v: u32, m: u32) -> MachineSpec {
         MachineSpec {
+            persistent_disk_gib: None,
             vcpus: v,
             mem_mib: m,
         }
@@ -6337,6 +6410,7 @@ mod tests {
             tier: tier.into(),
             kind: if id == "org-me" { "personal" } else { "team" }.into(),
             personal: id == "org-me",
+            limits: Default::default(),
             allowed_specs: specs,
         }
     }
@@ -6346,6 +6420,7 @@ mod tests {
             id: id.into(),
             os: os.map(str::to_string),
             pool: pool.map(str::to_string),
+            capabilities: Vec::new(),
             hidden: false,
             creatable: true,
             latest: true,
@@ -6364,7 +6439,10 @@ mod tests {
             desired_state: None,
             revision: None,
             template: TemplateRef { id: tpl.into() },
-            spec: spec(4, 8192),
+            spec: MachineSpec {
+                persistent_disk_gib: Some(20),
+                ..spec(4, 8192)
+            },
             auto_suspend_after_seconds: Some(900),
             max_run_minutes: -1,
             run_started_at: None,
@@ -8258,6 +8336,124 @@ mod tests {
             "maxRunMinutes": -1, "runStartedAt": null, "cooldownUntil": null,
             "metadata": {}, "orgId": "o1", "free": false, "operationId": null
         })
+    }
+
+    #[tokio::test]
+    async fn resize_disk_only_patches_the_disk_and_reports_conflicts() {
+        use serde_json::json;
+        use wiremock::matchers::{body_json, header_exists, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        for (state, target, conflict) in [
+            ("running", 50, None),
+            ("stopped", 8, None),
+            (
+                "running",
+                50,
+                Some(("grow_needs_stop", "Can't grow online")),
+            ),
+            (
+                "stopped",
+                4,
+                Some(("disk_too_small", "Minimum size is 7 GiB")),
+            ),
+        ] {
+            let (server, base) = listing_server().await;
+            let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+            sign_in_as(&core, &base, 7);
+            core.update(|i| {
+                i.data.orgs = vec![org("o1", "pro", vec![])];
+                i.state.org_id = Some("o1".into());
+                i.data.templates = vec![
+                    serde_json::from_value(json!({
+                        "id": "agent-browser", "os": "linux", "capabilities": ["root-grow"]
+                    }))
+                    .unwrap(),
+                ];
+                i.rebuild();
+            });
+            let mut m = machine_json();
+            m["state"] = json!(state);
+            Mock::given(method("GET"))
+                .and(path("/v1/machines/m1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&m))
+                .mount(&server)
+                .await;
+            m["spec"]["persistentDiskGiB"] = json!(target);
+            let response = match conflict {
+                Some((code, message)) => ResponseTemplate::new(409).set_body_json(json!({
+                    "error": {"code": code, "message": message}
+                })),
+                None => ResponseTemplate::new(200).set_body_json(m),
+            };
+            Mock::given(method("PATCH"))
+                .and(path("/v1/machines/m1"))
+                .and(header_exists("Idempotency-Key"))
+                .and(body_json(json!({"persistentDiskGiB": target})))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = core.resize_disk("m1", target, 10).await;
+            if let Some((code, message)) = conflict {
+                let error = result.unwrap_err();
+                assert_eq!(error.code.as_deref(), Some(code));
+                assert!(error.message.contains(if code == "grow_needs_stop" {
+                    "Stop the sandbox"
+                } else {
+                    message
+                }));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_disk_rechecks_the_machine_before_patching() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = listing_server().await;
+        let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+        sign_in_as(&core, &base, 7);
+        core.update(|i| {
+            i.data = data();
+            i.state.org_id = Some("org-team".into());
+            i.data.templates[0].capabilities.push("root-grow".into());
+            i.data.orgs[1].limits.max_disk_gib = Some(60);
+            i.rebuild();
+        });
+        let sandbox = &core.state().sandboxes[0];
+        assert_eq!(sandbox.max_disk_gib, Some(60));
+        for (id, tpl, state, free, current, target) in [
+            ("b", "agent-browser", "running", false, 20, 10),
+            ("stale", "agent-browser", "stopped", false, 10, 15),
+            ("large", "agent-browser", "running", false, 20, 61),
+            ("fixed", "agent-browser", "running", true, 20, 30),
+            ("mac", "mac", "stopped", false, 20, 10),
+            ("paused", "agent-browser", "suspended", false, 20, 10),
+        ] {
+            let mut m = machine(id, "org-team", tpl, state, false);
+            m.free = free;
+            Mock::given(method("GET"))
+                .and(path(format!("/v1/machines/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(m))
+                .mount(&server)
+                .await;
+            assert_eq!(
+                core.resize_disk(id, target, current)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Other
+            );
+        }
+        assert!(
+            !requests(&server)
+                .await
+                .iter()
+                .any(|r| r.starts_with("PATCH"))
+        );
     }
 
     /// A mock API for one running sandbox `m1` that can pair; `delay` slows the pairing.

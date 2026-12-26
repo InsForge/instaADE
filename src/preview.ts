@@ -299,6 +299,7 @@ async function previewOrbsRemove() {
 
 // After the constants above: the sample state needs them.
 state = seededOrbs(state);
+state.sandboxes = state.sandboxes.map((s) => ({ ...s, maxDiskGiB: s.free ? null : 200 }));
 
 // ---- a fake create: as the API lists them, the new sandbox comes last ----
 
@@ -318,7 +319,7 @@ async function previewCreate(args: Record<string, unknown>) {
   await wait();
   const id = `preview-new-${++made}`;
   const size = `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB`;
-  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, connected: false, ades: [], t3Version: null };
+  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, maxDiskGiB: 200, connected: false, ades: [], t3Version: null };
   state = { ...state, sandboxes: [...state.sandboxes, sandbox as SandboxView] };
   step({ machineId: id });
   await wait();
@@ -419,6 +420,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
       if (repoStep) state = { ...state, github: state.github.map((g) => (g.sandboxId === args.id ? { ...g, commitsAs: null } : g)) };
       break;
     }
+    case "resize_disk": patchSandbox({ diskGiB: Number(args.diskGiB) }); break;
     case "resize": patchSandbox({ size: `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB` }); break;
     case "set_auto_sleep": {
       const choice = state.sleepChoices.find((c) => c.seconds === args.seconds);

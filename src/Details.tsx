@@ -7,6 +7,7 @@ import {
   pause,
   reinstallT3,
   resize,
+  resizeDisk,
   resume,
   setAutoSleep,
   sshCommand,
@@ -16,7 +17,7 @@ import {
 import type { Agent } from "./api";
 import { adeName, hasAde, localAde, onThisComputer, pairs, terminalApp } from "./ades";
 import type { Mode } from "./ades";
-import { AGENTS, agentKey, BUSY, copyText, isAsleep, isFree, openExternal, StateDot, stateLabel, thisComputer } from "./common";
+import { AGENTS, agentKey, BUSY, canResizeDisk, copyText, isAsleep, isFree, openExternal, StateDot, stateLabel, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
 import { Check, Copy, Plus, Terminal } from "./icons";
 import claudeLogo from "./assets/agents/claude-code.svg";
@@ -106,6 +107,49 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
 
 /** The SSH box: nothing asked yet, the login command, or why it could not be made. */
 type Ssh = { command: string } | { error: string } | null;
+
+function DiskSize({ id, current, max, running, run }: {
+  id: string;
+  current: number;
+  max: number;
+  running: boolean;
+  run: Run;
+}) {
+  const input = useId();
+  const [value, setValue] = useState(String(current));
+  const [saving, setSaving] = useState(false);
+  const target = Number(value);
+  const shrink = target < current;
+  const valid = Number.isInteger(target) && target >= 1 && target <= max && !(running && shrink);
+  let message = running ? "Grows live." : shrink ? "Shrinks at next start." : "Grows at next start.";
+  if (!shrink) message += " Extra storage may cost more.";
+  if (!valid) message = running && shrink && target >= 1
+    ? "Stop the sandbox in InstaBox to shrink the disk."
+    : `Enter a whole number from ${running ? current : 1} to ${max}.`;
+  const apply = async () => {
+    setSaving(true);
+    const ok = await run(() => resizeDisk(id, target, current));
+    if (ok) setValue(String(current));
+    setSaving(false);
+  };
+  return (
+    <>
+      <div className="group-row">
+        <label htmlFor={input}>Persistent disk (GiB)</label>
+        <input id={input} className="input disk-size" type="number" min={running ? current : 1} max={max}
+          value={value} disabled={saving} onChange={(e) => setValue(e.target.value)} />
+      </div>
+      {target !== current && (
+        <div className="group-row">
+          <span className="small" role="status">{saving ? "Updating disk…" : message}</span>
+          <button className="btn primary" disabled={!valid || saving} onClick={apply}>
+            {shrink ? "Shrink disk" : "Grow disk"}
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
 
 export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo, onDelete }: Props) {
   const free = isFree(s, state.tier);
@@ -230,6 +274,12 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                   </span>
                 </div>
               )}
+              {s.diskGiB != null && (canResizeDisk(s, state.tier) && s.maxDiskGiB != null ? (
+                <DiskSize key={`${s.diskGiB}-${s.state}-${s.maxDiskGiB}`} id={s.id} current={s.diskGiB}
+                  max={s.maxDiskGiB} running={running} run={run} />
+              ) : (
+                <div className="group-row"><span>Persistent disk</span><span>{s.diskGiB} GiB</span></div>
+              ))}
               {running && (
                 <div className="group-row">
                   <span>Pause now</span>

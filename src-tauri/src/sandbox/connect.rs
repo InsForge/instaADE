@@ -701,6 +701,7 @@ mod tests {
             name: "box".into(),
             source: Source::Standard,
             spec: MachineSpec {
+                persistent_disk_gib: None,
                 vcpus: 2,
                 mem_mib: 4096,
             },

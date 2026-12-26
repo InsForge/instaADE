@@ -54,6 +54,8 @@ const box: SandboxView = {
   name: "dev-1",
   state: "running",
   size: "4 vCPU / 8 GB",
+  diskGiB: 20,
+  maxDiskGiB: null,
   connected: true,
   ades: ["t3"],
   t3Version: "0.1.10",
@@ -896,6 +898,39 @@ test("a failed SSH command shows as an error", async () => {
   const err = await screen.findByText("machine_not_running");
   expect(err.getAttribute("role")).toBe("alert");
   expect(screen.queryByText("ssh dev-1@ssh.instabox.sh")).toBeNull();
+});
+
+test("resize disk opens Details and sends only a valid live increase", async () => {
+  show({ tier: "pro" }, [{ free: false, maxDiskGiB: 200 }]);
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  await userEvent.click(screen.getByRole("menuitem", { name: "Resize disk…" }));
+  const disk = screen.getByRole("spinbutton", { name: "Persistent disk (GiB)" });
+  for (const value of ["10", "20.5", "201", "200"]) {
+    fireEvent.change(disk, { target: { value } });
+    await userEvent.click(screen.getByRole("button", { name: /disk$/ }));
+  }
+  expect(calls("resize_disk")).toEqual([["resize_disk", { id: "a", currentGiB: 20, diskGiB: 200 }]]);
+  expect(calls("resize")).toHaveLength(0);
+});
+
+test("a stopped sandbox can retry a shrink at the minimum returned by InstaBox", async () => {
+  show({ tier: "pro" }, [{ free: false, state: "stopped", maxDiskGiB: 200 }], {
+    resize_disk: ({ diskGiB }) => {
+      if (diskGiB === 10) throw { kind: "api", code: "disk_too_small", message: "At least 14 GiB required" };
+    },
+  });
+  await userEvent.click(await screen.findByText("dev-1"));
+  const disk = screen.getByRole("spinbutton");
+  fireEvent.change(disk, { target: { value: "10" } });
+  await userEvent.click(screen.getByRole("button", { name: "Shrink disk" }));
+  await screen.findByText("At least 14 GiB required");
+  fireEvent.change(disk, { target: { value: "14" } });
+  await userEvent.click(screen.getByRole("button", { name: "Shrink disk" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Shrink disk" })).toBeNull());
+  expect(calls("resize_disk").map(([, args]) => args.diskGiB)).toEqual([10, 14]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(calls("resize")).toHaveLength(0);
 });
 
 test("details: a resize starts at the current size and asks before the restart", async () => {

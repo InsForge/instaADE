@@ -652,6 +652,9 @@ pre {
   font-size: 13px;
   outline: none;
 }
+.disk-size {
+  width: 82px;
+}
 .input::placeholder {
   color: #8a8a8a;
 }
