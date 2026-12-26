@@ -159,7 +159,7 @@ impl Default for Tuning {
     /// action after it, while the sandbox still runs, costs only a reconnect, not a resume.
     fn default() -> Self {
         Tuning {
-            idle_after: Duration::from_secs(90),
+            idle_after: t3_wire::QUIET,
             poll: Duration::from_secs(30),
             tick: Duration::from_secs(5),
             busy_recheck: Duration::from_secs(30),
@@ -1177,56 +1177,7 @@ fn trusted(capture: &Capture, revision: Option<i64>) -> bool {
         }
 }
 
-/// The chats in `shell` with an agent at work: a run in flight, or background work T3 waits
-/// on. A run stopped at a prompt only a person answers is not: nobody should pay while it
-/// waits. (The rules of t3boat's watchdog, read from the shell only.)
-pub fn working_threads(shell: &Value) -> usize {
-    const LIVE: &[&str] = &["queued", "preparing", "starting", "running", "waiting"];
-    let running = |t: &Value| {
-        !t["activeRunId"].is_null()
-            || !t["activityRunStatus"].is_null()
-            || t["status"].as_str().is_some_and(|s| LIVE.contains(&s))
-    };
-    // T3 lists a watched pull request as a task, awaited only while its checks run.
-    let holds = |task: &Value| {
-        !(task["taskId"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("pull-request-watch:"))
-            && task["awaited"] != true)
-    };
-    shell["threads"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|t| {
-            t["pendingBackgroundTasks"]
-                .as_array()
-                .is_some_and(|tasks| tasks.iter().any(holds))
-                || (running(t) && !waits_on_person(t))
-        })
-        .count()
-}
-
-/// The run stopped at a prompt only a person answers: an approval, or a question it cannot go
-/// on past.
-fn waits_on_person(thread: &Value) -> bool {
-    let request = &thread["pendingRuntimeRequest"];
-    if request.is_null() || request["blocking"] == false {
-        return false;
-    }
-    if matches!(
-        request["kind"].as_str(),
-        Some("auth_refresh" | "dynamic_tool_call")
-    ) {
-        return false;
-    }
-    if request["userOnly"] == true {
-        return false;
-    }
-    let delegated = thread["lineage"]["relationshipToParent"] == "subagent"
-        || !thread["delegatedFrom"].is_null();
-    !(delegated && request["kind"] == "user_input")
-}
+pub use t3_wire::working_threads;
 
 #[cfg(test)]
 mod tests {

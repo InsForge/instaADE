@@ -6,3 +6,4 @@ src-tauri/gen/
 .claude/worktrees/
 .DS_Store
 *.log
+/crates/*/target/
