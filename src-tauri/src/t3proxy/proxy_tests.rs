@@ -730,6 +730,24 @@ async fn a_terminal_build_prevents_parking_and_release_ends_the_probes() {
 }
 
 #[tokio::test]
+async fn a_send_during_the_park_probe_cancels_suspension() {
+    let p = parking_proxy().await;
+    let gate = p.t3.shell_gate.lock().await;
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    eventually("capture started", || count(&p.t3.shell_reads) > 0).await;
+    send(&mut ws, dispatch("send", "message.dispatch")).await;
+    send(&mut ws, json!({"_tag": "Ping"})).await;
+    assert_eq!(next(&mut ws).await, json!({"_tag": "Pong"}));
+    drop(gate);
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    assert_eq!(p.t3.commands.lock().unwrap()[1]["commandId"], "send");
+    assert_eq!(count(&p.control.suspends), 0);
+    assert_eq!(p.control.wakes(), 0);
+}
+
+#[tokio::test]
 async fn a_send_during_parking_resumes_the_same_machine() {
     let p = parking_proxy().await;
     let gate = p.control.suspend_gate.lock().await;

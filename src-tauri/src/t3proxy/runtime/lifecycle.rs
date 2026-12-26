@@ -70,6 +70,7 @@ impl Runtime {
     }
 
     pub(super) async fn maybe_park(&self, last: &mut Option<Instant>) {
+        let mark = self.activity();
         let delay = self.lifecycle.idle_seconds;
         if delay == 0
             || !(self.power() == Power::Running || self.released())
@@ -89,7 +90,7 @@ impl Runtime {
             return;
         };
         *last = Some(Instant::now());
-        if let Err(e) = self.park().await {
+        if let Err(e) = self.park(mark).await {
             log_debug!("{}: skipping park: {e:#}", self.id);
         }
     }
@@ -170,8 +171,7 @@ impl Runtime {
         self.set_power(Power::Stopped);
     }
 
-    async fn park(&self) -> Result<()> {
-        let mark = self.activity();
+    async fn park(&self, mark: (Instant, Instant)) -> Result<()> {
         let revision = self.running_revision().await?;
         ensure!(self.capture().await? == Captured::Done, "busy");
         self.check_terminals().await?;
@@ -203,6 +203,7 @@ impl Runtime {
             cache.pending_park = Some(intent.clone());
             self.persist_cache(&cache)?;
         }
+        ensure!(self.activity() == mark, "new activity");
         if !self.released() {
             self.set_power(Power::Stopping);
         }

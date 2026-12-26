@@ -280,6 +280,9 @@ impl Session {
             }
             Phase::Live => {
                 let Some(admission) = self.admit() else {
+                    if action {
+                        self.m.user_action();
+                    }
                     self.held.push(req);
                     return Ok(());
                 };
@@ -291,7 +294,12 @@ impl Session {
                 }
             }
             Phase::Asleep => self.on_asleep(req).await?,
-            Phase::Settling | Phase::Waking | Phase::Connecting => self.held.push(req),
+            Phase::Settling | Phase::Waking | Phase::Connecting => {
+                if action {
+                    self.m.user_action();
+                }
+                self.held.push(req);
+            }
         }
         Ok(())
     }
@@ -558,6 +566,7 @@ impl Session {
         if matches!(self.phase, Phase::Waking | Phase::Connecting) {
             return;
         }
+        self.m.user_action();
         self.phase = Phase::Waking;
         let m = self.m.clone();
         let tx = self.tx.clone();
