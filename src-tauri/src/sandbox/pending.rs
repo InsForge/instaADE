@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ pub struct View {
     pub name: String,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Scope {
     server: Vec<u8>,
     user: i64,
@@ -77,7 +78,22 @@ impl Entry {
 #[derive(Default)]
 pub struct Store {
     pub path: OnceLock<PathBuf>,
-    pub active: tokio::sync::Mutex<()>,
+    active: Mutex<HashSet<(Scope, String)>>,
+}
+
+pub(super) struct Active<'a> {
+    store: &'a Store,
+    key: (Scope, String),
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.store
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
 }
 
 fn unavailable() -> SandboxError {
@@ -99,6 +115,22 @@ pub struct Pending<'a> {
 }
 
 impl Pending<'_> {
+    pub(super) fn claim(&self, name: &str) -> Result<Active<'_>, SandboxError> {
+        let key = (self.scope.clone(), name.to_ascii_lowercase());
+        let mut active = self
+            .store
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(key.clone()) {
+            return Err(unresolved());
+        }
+        Ok(Active {
+            store: self.store,
+            key,
+        })
+    }
+
     fn read(&self) -> Result<Vec<Entry>, SandboxError> {
         let Some(path) = self.store.path.get() else {
             return if cfg!(test) {
@@ -153,10 +185,19 @@ impl Pending<'_> {
     }
 
     pub fn visible(&self) -> Result<Vec<Entry>, SandboxError> {
-        Ok(self
-            .read()?
+        let entries = self.read()?;
+        let active = self
+            .store
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(entries
             .into_iter()
-            .filter(|e| e.scope == self.scope && !e.dismissed)
+            .filter(|e| {
+                e.scope == self.scope
+                    && !e.dismissed
+                    && !active.contains(&(e.scope.clone(), e.body.name.to_ascii_lowercase()))
+            })
             .collect())
     }
 
@@ -215,8 +256,24 @@ impl Pending<'_> {
         })
     }
 
+    pub fn reconcile(&self, entry: &Entry) -> Result<(), SandboxError> {
+        let _active = self.claim(&entry.body.name)?;
+        if self
+            .find(&entry.body.name)?
+            .is_some_and(|e| e.id == entry.id && !e.dismissed)
+        {
+            self.finish(&entry.id)?;
+        }
+        Ok(())
+    }
+
     pub fn dismiss(&self, id: &str) -> Result<(), SandboxError> {
-        let _active = self.store.active.try_lock().map_err(|_| unresolved())?;
+        let entry = self
+            .visible()?
+            .into_iter()
+            .find(|e| e.id == id)
+            .ok_or_else(unresolved)?;
+        let _active = self.claim(&entry.body.name)?;
         self.edit(|entries| {
             let entry = entries
                 .iter_mut()

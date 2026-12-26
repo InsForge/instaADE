@@ -2877,9 +2877,6 @@ impl Core {
             gate: &gate,
             retry: None,
         };
-        let Ok(_active) = self.pending.active.try_lock() else {
-            return;
-        };
         let Ok(entries) = pending.visible() else {
             self.show_creates(account);
             return;
@@ -2891,7 +2888,7 @@ impl Core {
         }
         self.show_creates(account);
         for entry in entries {
-            let Some(id) = entry.operation else { continue };
+            let Some(id) = &entry.operation else { continue };
             if self
                 .read_in(account, |i| self.create_scope(i))
                 .flatten()
@@ -2900,8 +2897,8 @@ impl Core {
             {
                 break;
             }
-            if let Ok(op) = client.operation(&id).await
-                && op.id == id
+            if let Ok(op) = client.operation(id).await
+                && op.id == *id
                 && (op.r#type.is_empty() || op.r#type == "create")
                 && self
                     .read_in(account, |i| self.create_scope(i))
@@ -2916,7 +2913,7 @@ impl Core {
                                 m.id == op.machine_id && Some(&m.org_id) == i.state.org_id.as_ref()
                             })
                         }) == Some(true)))
-                && pending.finish(&entry.id).is_ok()
+                && pending.reconcile(&entry).is_ok()
             {
                 self.show_creates(account);
             }
@@ -9410,6 +9407,60 @@ mod tests {
         sign_in_as(&core, base, user);
         core.update(|i| i.rebuild());
         core
+    }
+
+    #[tokio::test]
+    async fn a_waiting_create_only_blocks_its_own_name() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (server, base) = create_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let core = restarted(&base, &dir.path().join("requests.json"), 7);
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .and(body_partial_json(serde_json::json!({"name":"building"})))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "id":"op2", "machineId":"m2", "type":"create", "state":"queued"
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let signal = waiting.clone();
+        Mock::given(method("GET"))
+            .and(path("/v1/operations/op2"))
+            .respond_with(move |_: &wiremock::Request| {
+                signal.notify_one();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id":"op2", "machineId":"m2", "type":"create", "state":"running"
+                }))
+            })
+            .mount(&server)
+            .await;
+        let building = || CreateArgs {
+            name: "building".into(),
+            ..interrupted_args()
+        };
+        let first = core.create_sandbox(building());
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("expected a pending operation, got {result:?}"),
+            _ = waiting.notified() => {}
+        }
+        core.create_sandbox(interrupted_args()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), core.create_sandbox(building()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            requests(&server)
+                .await
+                .iter()
+                .filter(|s| *s == "POST /v1/machines")
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]

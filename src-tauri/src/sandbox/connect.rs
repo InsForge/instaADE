@@ -144,7 +144,7 @@ pub async fn create(
     ade: Option<Ade>,
     progress: &impl Fn(Step),
 ) -> Result<String, SandboxError> {
-    let _active = pending.store.active.try_lock().map_err(|_| unresolved())?;
+    let _active = pending.claim(&req.name)?;
     progress(Step::Creating);
     let body = CreateMachineRequest {
         name: req.name.clone(),
