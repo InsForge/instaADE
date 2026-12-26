@@ -514,6 +514,7 @@ mod tests {
                 seconds: None,
                 label: "Default".into(),
             },
+            max_run_minutes: None,
             run_left_minutes: None,
             cooldown_minutes: None,
             update_pending: false,

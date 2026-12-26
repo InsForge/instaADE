@@ -529,6 +529,7 @@ async fn forward(State(m): M, req: Request) -> Response {
 
 /// Sends the request to the sandbox's server and streams its answer back, unbuffered.
 async fn relay(m: &Runtime, parts: Parts, body: Body, route: Relay) -> Response {
+    let _admission = m.admission.read().await;
     if m.power() != Power::Running
         && let Err(res) = wake(m, route.wake, &route.target).await
     {

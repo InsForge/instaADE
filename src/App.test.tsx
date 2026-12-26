@@ -59,6 +59,7 @@ const box: SandboxView = {
   t3Version: "0.1.10",
   free: true,
   autoSleep: { seconds: 1800, label: "After 30 min" },
+  maxRunMinutes: 480,
   runLeftMinutes: 80,
   cooldownMinutes: null,
   updatePending: false,
@@ -868,6 +869,7 @@ test("details show the T3 version against this Mac and the free plan line", asyn
   await userEvent.click(await screen.findByText("dev-1"));
   expect(within(screen.getByRole("region", { name: "Connected ADE" })).getByText("0.1.10")).toBeTruthy();
   expect(screen.getByText("Can run 1 h 20 m more")).toBeTruthy();
+  expect(screen.getByText("8 h")).toBeTruthy();
   expect(screen.getByText("Free plan")).toBeTruthy();
   // Delete sits at the end of the page, under the agents with their logos.
   const del = screen.getByRole("button", { name: "Delete sandbox" });

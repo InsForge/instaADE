@@ -100,6 +100,13 @@ impl Control for Instabox {
         })
     }
 
+    async fn suspend(&self, id: &str) -> Result<Machine, String> {
+        let client = (self.client)().ok_or("You are not signed in")?;
+        crate::sandbox::lifecycle::pause(&client, id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn wake(&self, id: &str) -> Result<(), String> {
         let client = (self.client)().ok_or("You are not signed in")?;
         crate::sandbox::ensure_running(&client, id)

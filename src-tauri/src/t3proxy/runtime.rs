@@ -5,11 +5,6 @@
 //!
 //! - Power comes from instabox: a read of the sandbox (`GET /v1/machines/{id}`), which
 //!   instabox does not count as use, every `Tuning::poll`.
-//! - A wake is `sandbox::ensure_running` (resume or start), then the T3 server answering. The
-//!   proxy wakes a sandbox only as instabox wakes one for any use (SSH, a public port request,
-//!   raw TCP): one that paused itself (`autoSuspendedAt`) resumes; one its owner paused or
-//!   stopped, or with a pause or stop on the way, stays offline (`Offline`) until its owner
-//!   resumes or starts it. InstaADE's Open in T3 Code is such a start (`ensure_awake_for_open`).
 //! - Upstream the proxy uses a DPoP session of its own (`dpop`): every request and WebSocket
 //!   upgrade gets a fresh proof, and the one-hour token is renewed before it runs out while the
 //!   proxy holds the sandbox, never while it is released or asleep (that request would wake it;
@@ -21,6 +16,8 @@
 //!   Every session closes its upstream socket then, so the instabox port lease ends and the
 //!   sandbox pauses after its own auto-sleep time. The next user action wakes it again (no
 //!   resume needed while it still runs).
+
+mod lifecycle;
 
 use super::assets;
 use super::auth::{self, Auth};
@@ -101,6 +98,7 @@ pub enum ControlError {
 pub trait Control: Send + Sync {
     /// The sandbox as instabox has it. A read: instabox does not count it as use.
     async fn machine(&self, id: &str) -> Result<Machine, ControlError>;
+    async fn suspend(&self, id: &str) -> Result<Machine, String>;
     /// Resumes or starts the sandbox and returns once it runs.
     async fn wake(&self, id: &str) -> Result<(), String>;
     /// A one-time T3 pairing credential, issued on the running sandbox
@@ -279,6 +277,9 @@ pub enum Captured {
 
 pub struct Runtime {
     id: String,
+    lifecycle: lifecycle::Lifecycle,
+    park_requested: AtomicBool,
+    pub(super) admission: Arc<tokio::sync::RwLock<()>>,
     dir: PathBuf,
     record: RwLock<Record>,
     upstream_auth: tokio::sync::Mutex<UpstreamAuth>,
@@ -318,6 +319,12 @@ impl Runtime {
             .expect("reqwest client builds");
         Runtime {
             id: record.id.clone(),
+            lifecycle: lifecycle::Lifecycle::load(&dir).unwrap_or_else(|e| {
+                log_warn!("{}: parking disabled: {e}", record.id);
+                Default::default()
+            }),
+            park_requested: AtomicBool::new(false),
+            admission: Arc::default(),
             dir,
             record: RwLock::new(record),
             upstream_auth: tokio::sync::Mutex::new(UpstreamAuth::new(credential)),
@@ -584,7 +591,15 @@ impl Runtime {
             state: m.state.clone(),
             desired: m.desired_state.clone(),
             revision: m.revision,
-            auto_suspended: m.auto_suspended_at.is_some(),
+            auto_suspended: m.auto_suspended_at.is_some()
+                || (m.state == "suspended"
+                    && self
+                        .cache
+                        .lock()
+                        .unwrap()
+                        .parked
+                        .as_ref()
+                        .is_some_and(|(id, rev)| id == &m.id && Some(*rev) == m.revision)),
         });
         // After `seen`: a session told of the change reads the refusal it describes.
         let offline = self.refusal().is_some();
@@ -596,10 +611,23 @@ impl Runtime {
     pub async fn refresh_power(&self) -> Result<Power> {
         match self.control.machine(&self.id).await {
             Ok(m) => {
+                anyhow::ensure!(m.id == self.id, "unexpected machine ID");
                 self.note(&m);
                 let p = power_of(&m.state, self.released());
-                if p == Power::Running && self.waking.try_lock().is_err() {
-                    // A wake waits for T3 to answer; it publishes Running once it does.
+                if p == Power::Running {
+                    let Ok(_wake) = self.waking.try_lock() else {
+                        return Ok(p);
+                    };
+                    let pending = {
+                        let cache = self.cache.lock().unwrap();
+                        let pending = !cache.deferred_commands.is_empty();
+                        self.set_power(if pending { Power::Starting } else { p });
+                        pending
+                    };
+                    if pending {
+                        self.flush_deferred_commands().await?;
+                        self.set_power(p);
+                    }
                     return Ok(p);
                 }
                 self.set_power(p);
@@ -682,7 +710,7 @@ impl Runtime {
         {
             *self.wake_failure.lock().unwrap() = None;
             // A message accepted while another caller's wake was finishing.
-            self.flush_deferred_commands().await;
+            self.flush_deferred_commands().await?;
             return Ok(());
         }
         // instabox's rule for any use, on a fresh read: a sandbox its owner paused or stopped
@@ -716,6 +744,7 @@ impl Runtime {
         self.set_power(Power::Starting);
         self.control.wake(&self.id).await.map_err(|e| anyhow!(e))?;
         if let Ok(m) = self.control.machine(&self.id).await {
+            anyhow::ensure!(m.id == self.id, "unexpected machine ID");
             self.note(&m);
         }
         // From here on the sandbox runs: whatever it slept with is history. A sleep the proxy
@@ -727,6 +756,7 @@ impl Runtime {
         self.wait_ready(started).await?;
         // Before Running is published: T3 Code reconnects then, and must find the messages
         // accepted while asleep ahead of anything it sends next.
+        self.flush_deferred_commands().await?;
         self.on_ready().await;
         *self.last_use.lock().unwrap() = Instant::now();
         self.set_power(Power::Running);
@@ -734,9 +764,7 @@ impl Runtime {
         Ok(())
     }
 
-    /// T3 answers after a wake: sends what waited for it and refreshes the session.
     async fn on_ready(&self) {
-        self.flush_deferred_commands().await;
         if let Err(e) = self.prime().await {
             log_warn!("refreshing {}'s session: {e:#}", self.id);
         }
@@ -779,48 +807,65 @@ impl Runtime {
         Ok(())
     }
 
-    /// Sends the messages accepted while asleep. Left queued until delivered: the run loop
-    /// retries a failed send, and the server dedupes them by `commandId`.
-    async fn flush_deferred_commands(&self) {
-        let commands = self.cache.lock().unwrap().deferred_commands.clone();
-        if commands.is_empty() {
-            return;
+    pub fn defer(&self, command: &Value) -> Result<bool> {
+        let mut cache = self.cache.lock().unwrap();
+        if self.power() != Power::Stopped {
+            return Ok(false);
         }
-        let requests = commands
+        let id = command["commandId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("missing command ID")?;
+        if let Some(existing) = cache
+            .deferred_commands
             .iter()
-            .map(|c| ("orchestration.dispatchCommand".to_owned(), c.clone()))
-            .collect();
-        let sent = match self.rpc_headers().await {
-            Ok(headers) => upstream::call_many(&self.upstream_url(), &headers, requests).await,
-            Err(e) => Err(e),
-        };
-        match sent {
-            Ok(results) => {
-                self.cache
-                    .lock()
-                    .unwrap()
-                    .deferred_commands
-                    .retain(|c| !commands.contains(c));
-                // T3 Code was told they were accepted: a refused one is only in the log.
-                for (command, result) in commands.iter().zip(results) {
-                    if let Err(e) = result {
-                        log_warn!("{}: a {} was refused: {e}", self.id, command["type"]);
-                    }
-                }
-            }
-            Err(e) => {
-                log_warn!("sending deferred commands to {}: {e:#}", self.id);
-                return;
-            }
+            .find(|c| c["commandId"] == id)
+        {
+            anyhow::ensure!(existing == command, "conflicting command ID");
+            return Ok(true);
         }
-        self.save_cache();
+        cache.deferred_commands.push(command.clone());
+        if let Err(e) = cache
+            .to_bytes()
+            .and_then(|b| super::store::write_private(&cache::cache_path(&self.dir), &b))
+        {
+            cache.deferred_commands.pop();
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    async fn flush_deferred_commands(&self) -> Result<()> {
+        loop {
+            let Some(command) = self
+                .cache
+                .lock()
+                .unwrap()
+                .deferred_commands
+                .first()
+                .cloned()
+            else {
+                return Ok(());
+            };
+            let headers = self.rpc_headers().await?;
+            let requests = vec![("orchestration.dispatchCommand".to_owned(), command)];
+            let mut replies = upstream::call_many(&self.upstream_url(), &headers, requests).await?;
+            if let Err(e) = replies.pop().context("missing command reply")? {
+                log_warn!("{}: deferred command refused: {e}", self.id);
+            }
+            self.cache.lock().unwrap().deferred_commands.remove(0);
+            self.save_cache();
+        }
     }
 
     /// Someone used the sandbox through the proxy: it is held, and recorded answers may be
     /// outdated.
-    pub fn user_action(&self) {
+    pub fn user_action(&self) -> Instant {
         self.cache.lock().unwrap().bump_epoch();
-        *self.last_use.lock().unwrap() = Instant::now();
+        let mut last = self.last_use.lock().unwrap();
+        self.park_requested.store(false, Ordering::SeqCst);
+        *last = Instant::now();
+        *last
     }
 
     /// An orchestration event passed: the sandbox's state is changing (an agent at work, most
@@ -1079,9 +1124,8 @@ impl Runtime {
 
     // ---- releasing an idle sandbox (new) ----
 
-    /// True once neither a user action nor an orchestration event came for `idle_after`.
-    fn idle(&self) -> bool {
-        let quiet = |at: &Mutex<Instant>| at.lock().unwrap().elapsed() >= self.tuning.idle_after;
+    fn idle(&self, delay: Duration) -> bool {
+        let quiet = |at: &Mutex<Instant>| at.lock().unwrap().elapsed() >= delay;
         quiet(&self.last_use) && quiet(&self.last_state_move)
     }
 
@@ -1098,7 +1142,7 @@ impl Runtime {
     /// orchestration event during the capture calls it off. `last_check`: when a capture last
     /// found an agent working.
     pub async fn maybe_release(&self, last_check: &mut Option<Instant>) {
-        if self.power() != Power::Running || self.released() || !self.idle() {
+        if self.power() != Power::Running || self.released() || !self.idle(self.tuning.idle_after) {
             return;
         }
         if last_check.is_some_and(|t| t.elapsed() < self.tuning.busy_recheck) {
@@ -1118,6 +1162,9 @@ impl Runtime {
         let Ok(_wake) = self.waking.try_lock() else {
             return;
         };
+        let Ok(_drained) = self.admission.try_write() else {
+            return;
+        };
         if self.activity() != mark || self.power() != Power::Running {
             return;
         }
@@ -1134,6 +1181,7 @@ impl Runtime {
     pub async fn run(self: Arc<Self>) {
         let mut last_poll: Option<Instant> = None;
         let mut last_check: Option<Instant> = None;
+        let mut last_park = None;
         loop {
             let settling = matches!(
                 self.power(),
@@ -1150,13 +1198,12 @@ impl Runtime {
                     log_debug!("reading {}: {e:#}", self.id);
                 }
             }
+            self.maybe_park(&mut last_park).await;
             match self.power() {
                 Power::Missing => return,
                 Power::Running => {
                     // Only while the proxy holds the sandbox: Running is never released.
                     self.renew_if_due().await;
-                    // Retries a send that failed during the wake.
-                    self.flush_deferred_commands().await;
                     self.maybe_release(&mut last_check).await;
                 }
                 _ => last_check = None,

@@ -1,0 +1,186 @@
+use super::{Captured, Power, Runtime};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct Lifecycle {
+    idle_seconds: u64,
+    pub(super) park_on_settle: bool,
+}
+
+impl Lifecycle {
+    pub(super) fn load(dir: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Settings {
+            lifecycle: Lifecycle,
+        }
+        let bytes = match std::fs::read(dir.join("settings.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            result => result?,
+        };
+        let settings: Settings = serde_json::from_slice(&bytes)?;
+        ensure!(
+            matches!(settings.lifecycle.idle_seconds, 0 | 60..=86400),
+            "lifecycle.idleSeconds must be 0 or 60–86400"
+        );
+        Ok(settings.lifecycle)
+    }
+}
+
+fn idle_shell(shell: &Value) -> bool {
+    ["threads", "archivedThreads"].iter().all(|key| {
+        shell[*key].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row["id"].as_str().is_some_and(|id| !id.is_empty())
+                    && matches!(
+                        row["status"].as_str(),
+                        Some(
+                            "idle"
+                                | "completed"
+                                | "interrupted"
+                                | "failed"
+                                | "cancelled"
+                                | "rolled_back"
+                        )
+                    )
+                    && row.get("activeRunId").is_some_and(Value::is_null)
+                    && row["activityRunStatus"].is_null()
+                    && row.get("pendingRuntimeRequest").is_some_and(Value::is_null)
+                    && row.get("blockedOnThreadWait").is_none_or(|v| v == false)
+                    && row
+                        .get("pendingBackgroundTasks")
+                        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            })
+        })
+    })
+}
+
+impl Runtime {
+    pub fn settled(&self, sent_at: Instant) {
+        let last = self.last_use.lock().unwrap();
+        if self.lifecycle.park_on_settle && *last == sent_at {
+            self.park_requested.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) async fn maybe_park(&self, last: &mut Option<Instant>) {
+        let delay = self.lifecycle.idle_seconds;
+        if delay == 0
+            || !(self.power() == Power::Running || self.released())
+            || !(self.park_requested.load(Ordering::SeqCst)
+                || self.idle(Duration::from_secs(delay)))
+            || last.is_some_and(|t| t.elapsed() < self.tuning.busy_recheck)
+        {
+            return;
+        }
+        let Ok(_drained) = self.admission.try_write() else {
+            return;
+        };
+        let Ok(_wake) = self.waking.try_lock() else {
+            return;
+        };
+        *last = Some(Instant::now());
+        if let Err(e) = self.park().await {
+            log_debug!("{}: skipping park: {e:#}", self.id);
+        }
+    }
+
+    async fn running_revision(&self) -> Result<i64> {
+        let machine = self
+            .control
+            .machine(&self.id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(
+            machine.id == self.id
+                && machine.state == "running"
+                && machine
+                    .desired_state
+                    .as_deref()
+                    .is_none_or(|s| s == "running")
+                && machine.operation_id.is_none(),
+            "machine is not ready"
+        );
+        let revision = machine.revision.context("missing revision")?;
+        self.note(&machine);
+        Ok(revision)
+    }
+
+    async fn park(&self) -> Result<()> {
+        let mark = self.activity();
+        let revision = self.running_revision().await?;
+        ensure!(self.capture().await? == Captured::Done, "busy");
+        let shell = self.shell_snapshot().await?;
+        ensure!(idle_shell(&shell), "unknown or busy workspace");
+        {
+            let cache = self.cache.lock().unwrap();
+            let capture = cache.capture.as_ref().context("missing capture")?;
+            ensure!(
+                cache.deferred_commands.is_empty()
+                    && shell["snapshotSequence"].as_u64() == Some(capture.sequence),
+                "workspace changed"
+            );
+        }
+        ensure!(
+            self.running_revision().await? == revision
+                && self.activity() == mark
+                && self.power() != Power::Missing,
+            "new activity"
+        );
+        let parked = self
+            .control
+            .suspend(&self.id)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let parked_revision = parked.revision.context("missing park revision")?;
+        ensure!(
+            parked.id == self.id
+                && parked.state == "suspended"
+                && revision.checked_add(1) == Some(parked_revision),
+            "unconfirmed suspension"
+        );
+        self.cache.lock().unwrap().parked = Some((self.id.clone(), parked_revision));
+        self.save_cache();
+        self.park_requested.store(false, Ordering::SeqCst);
+        self.released.store(false, Ordering::SeqCst);
+        self.note(&parked);
+        self.set_power(Power::Stopped);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn idle_parking_requires_a_valid_timeout_and_quiet_threads() {
+    use crate::t3proxy::proxy_tests::{configured_proxy, eventually};
+    for seconds in [0, 59, 86401, 60] {
+        let proxy = configured_proxy(
+            "running",
+            false,
+            Duration::from_secs(90),
+            3600,
+            Some(serde_json::json!({"idleSeconds":seconds})),
+        )
+        .await;
+        let rt = &proxy.rt;
+        assert_eq!(rt.settled_power().await, Power::Running);
+        let earlier = Instant::now() - Duration::from_secs(61);
+        *rt.last_use.lock().unwrap() = earlier;
+        rt.maybe_park(&mut None).await;
+        assert_eq!(rt.power(), Power::Running);
+        *rt.last_state_move.lock().unwrap() = earlier;
+        rt.maybe_park(&mut None).await;
+        if seconds == 60 {
+            eventually("idle timeout parked the sandbox", || {
+                rt.power() == Power::Stopped
+            })
+            .await;
+        } else {
+            assert_eq!(rt.power(), Power::Running);
+        }
+    }
+}

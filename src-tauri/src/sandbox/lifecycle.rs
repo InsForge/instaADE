@@ -15,14 +15,13 @@ const QUERY_TIMEOUT_SECS: u32 = 30;
 const STOP_TIMEOUT_SECS: u32 = 60;
 
 /// Suspends the sandbox and waits until it is suspended.
-pub async fn pause(client: &Client, id: &str) -> Result<(), SandboxError> {
+pub async fn pause(client: &Client, id: &str) -> Result<crate::api::Machine, SandboxError> {
     let key = new_key();
     let op = match retry_transient(|| client.action(id, Action::Suspend, &key)).await {
         Ok(op) => op,
         Err(e) => return Err(map_cooldown(client, id, e).await),
     };
-    wait_op(client, &op, WAKE_WAIT).await?;
-    Ok(())
+    wait_op(client, &op, WAKE_WAIT).await
 }
 
 /// Turns a 409 `machine_cooldown` into `Cooldown`, re-reading the machine so the

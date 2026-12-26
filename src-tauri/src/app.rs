@@ -5179,7 +5179,10 @@ impl Core {
     pub async fn pause(self: &Arc<Self>, id: &str) -> Res<()> {
         let (client, account) = self.signed_in()?;
         self.act(account, async {
-            lifecycle::pause(&client, id).await.map_err(ErrorView::from)
+            lifecycle::pause(&client, id)
+                .await
+                .map(|_| ())
+                .map_err(ErrorView::from)
         })
         .await
     }

@@ -71,6 +71,7 @@ pub(super) async fn socket(
     let Some(target) = authorized_target(&m, parts) else {
         return unauthorized();
     };
+    let _admission = m.admission.clone().read_owned().await;
     if m.power() != Power::Running
         && let Err(res) = wake(&m, wakes, &target).await
     {
