@@ -216,3 +216,39 @@ fn disabling_a_source_revokes_access_without_deleting_its_cards() {
     assert_eq!(page["cards"][0]["settled"], false);
     assert_eq!(page["cards"][0]["stale"], true);
 }
+
+#[test]
+fn show_opens_a_config_with_a_non_utf8_filename() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    configure(dir, &["ci"]);
+    let config = dir.join(OsStr::from_bytes(b"project-\xff.json"));
+    fs::rename(dir.join("config.json"), &config).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_instaade-mirrors"))
+        .arg("show")
+        .arg(config)
+        .arg("web")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["staleSources"], json!(["ci"]));
+}
+
+#[test]
+fn regressing_reports_confirm_presence_without_replacing_the_saved_card() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    configure(dir, &["ci"]);
+    let page = show(dir, "web", &[("ci", json!([job("web", 3, 2)]))]);
+    for report in [job("web", 2, 2), job("web", 4, 1)] {
+        assert_eq!(show(dir, "web", &[("ci", json!([report]))]), page);
+    }
+}

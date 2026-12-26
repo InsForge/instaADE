@@ -41,7 +41,7 @@ struct Source {
     max_age_seconds: NonZeroU64,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Observation {
     schema_version: u32,
@@ -56,7 +56,7 @@ struct Observation {
     disposition: Option<Disposition>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Disposition {
     Terminal,
@@ -240,12 +240,9 @@ pub fn show(path: &Path, project: &str) -> Result<View> {
                 settled: false,
             };
             let key = entry.key();
+            current.insert(key.clone(), source.max_age_seconds);
             if let Some(old) = store.jobs.get(&key) {
                 let prior = &old.observation;
-                if prior == &entry.observation {
-                    current.insert(key, source.max_age_seconds);
-                    continue;
-                }
                 if prior.disposition.is_some()
                     || entry.observation.cursor <= prior.cursor
                     || entry.observation.milestone < prior.milestone
@@ -254,7 +251,6 @@ pub fn show(path: &Path, project: &str) -> Result<View> {
                 }
                 entry.settled = old.settled && prior.milestone == entry.observation.milestone;
             }
-            current.insert(key.clone(), source.max_age_seconds);
             store.jobs.insert(key, entry);
             changed = true;
         }
