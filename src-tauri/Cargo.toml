@@ -43,6 +43,9 @@ bytes = "1"
 # DPoP proofs (base64url JWTs) for the proxy's session upstream.
 base64 = "0.22"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
 

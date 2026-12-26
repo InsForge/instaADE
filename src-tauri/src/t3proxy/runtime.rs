@@ -992,7 +992,7 @@ impl Runtime {
 
     /// The whole shell: no thread left out, so it holds every chat to store and serves every
     /// client.
-    async fn shell_snapshot(&self) -> Result<Value> {
+    pub(super) async fn shell_snapshot(&self) -> Result<Value> {
         Ok(self
             .orchestration_get(&["shell"], None)
             .await?
@@ -1132,6 +1132,16 @@ impl Runtime {
 
     /// Follows the sandbox's power and releases it when idle, until it is deleted.
     pub async fn run(self: Arc<Self>) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        tokio::select! {
+            _ = self.follow_power() => (),
+            _ = super::events::run(&self, self.tuning.tick) => (),
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        self.follow_power().await;
+    }
+
+    async fn follow_power(&self) {
         let mut last_poll: Option<Instant> = None;
         let mut last_check: Option<Instant> = None;
         loop {

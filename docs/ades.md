@@ -85,6 +85,37 @@ T3 Code keeps a WebSocket open to the sandbox's published port, and instabox cou
 - The proxy talks to T3 on the sandbox with a DPoP session of its own: a key for each sandbox, paired with `t3 auth pairing create` and kept in the keychain with its token. The token lasts an hour and is renewed while you use T3 Code. When T3 refuses it and a new pairing fails too, T3 Code shows an error until you use **Open in T3 Code** again. A T3 older than 0.1.11 has no DPoP: the proxy uses a bearer session with it only with `INSTAADE_T3_PROXY=any`. When InstaADE starts again without `any`, the proxy of a sandbox paired that way does not start; its session stays in the keychain for a later start with `any`.
 - T3 Code saves a sandbox under the id of its T3 server, and refuses a pairing link for an environment it saved under another address. So for a sandbox it already saved with its published port, **Open in T3 Code** and **Pair again** show a guide instead of the link: in T3 Code's Settings, under Environments, add the proxy as a route of that environment (**Routes**, **Add route**, then paste the pairing link the guide copies into **Host**), then remove the old route. The environment keeps its chats and settings. T3 Code tries every saved route each time it connects, so the old route must go. The guide shows for a sandbox InstaADE paired before whose proxy T3 Code never paired with. **Done** or **Don't show again** ends it for that sandbox, and so does T3 Code pairing with the proxy. The copied link works once, for 15 minutes, and leaves the clipboard a minute later. Copying works on macOS, Windows and Linux.
 
+### Local workspace events
+
+On macOS and Linux, a local program can receive events from one sandbox's proxy. There are no sinks by default. Put `events.json` beside that sandbox's `record.json` in `t3-proxy/<machine-id>/` in the app configuration directory. Own the file yourself and make it writable only by you.
+
+```json
+{
+  "schemaVersion": 1,
+  "events": {
+    "sinks": [
+      {
+        "id": "desktop",
+        "localSocket": "/Users/alex/.local/run/workspace.sock",
+        "types": ["completed", "failed", "blocked", "needsInput"]
+      }
+    ]
+  }
+}
+```
+
+Give each sink a unique nonempty ID, an absolute Unix stream socket path and at least one of the four types above. Put the listener in a private directory and set the socket mode to 0600. Both the socket and the listening process must belong to your user. The proxy checks settings each cycle. Removing a sink, changing its path or removing a type cancels matching queued deliveries. Remove the file to disable events and clear the local event state.
+
+The proxy reads the T3 shell about every five seconds while it holds a running sandbox. It can also use the final snapshot from release. It never requests a wake for events. The first snapshot and newly imported history are silent. Each thread counts separately, including children. A finished or failed run produces `completed` or `failed`. A blocking approval or a wait on another thread produces `blocked`, and a question produces `needsInput`. Changes between snapshots can be missed.
+
+Each connection carries one JSON line, for example
+
+```json
+{"schemaVersion":1,"eventId":"250fc0ed-ba35-430d-8fe1-98f8bfc5cd4c","sandboxId":"m_example","threadId":"t1","type":"failed"}
+```
+
+Deduplicate by `eventId`. After recording the event, return that ID as plain text followed by a newline, even for duplicates. The two-second deadline covers connection, write and acknowledgment. The proxy saves transitions and pending deliveries together in `event-state.json` before sending. An acknowledgment removes that sink's pending entry. A restart before that save can repeat delivery with the same ID. Each cycle tries up to 16 deliveries, including retries while the sandbox sleeps. After 12 attempts the proxy drops the delivery and logs a warning.
+
 ## cmux (macOS)
 
 cmux connects over SSH by itself and uploads its own remote part, at the version of the cmux app, so InstaADE installs nothing and no versions must match. On the sandbox it runs one command, `mkdir -p ~/.local/state && chmod go-w ~/.local ~/.local/state`, because cmux refuses a group-writable state directory. **Open in cmux** wakes the sandbox first, since the SSH gateway refuses a paused one and the link does not wake it. Then it opens a `cmux://ssh` link with the sandbox's [background token](#ssh-tokens). When the sandbox does not wake, InstaADE shows the error and opens nothing.

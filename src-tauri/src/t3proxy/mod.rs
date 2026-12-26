@@ -32,8 +32,12 @@ pub mod auth;
 pub mod cache;
 pub mod classify;
 pub mod dpop;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod events;
 pub mod hub;
 pub mod media;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod notify;
 #[cfg(test)]
 mod proxy_tests;
 pub mod runtime;
