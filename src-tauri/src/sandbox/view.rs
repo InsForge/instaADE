@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::ade::Ade;
-use crate::api::types::{Machine, MachineSpec, Me, Template};
+use crate::api::types::{Machine, MachineSpec, Me};
 
 /// The server's idle time when a machine sets none, and the free plan's fixed one.
 const DEFAULT_SLEEP_SECONDS: i64 = 1800;
@@ -208,11 +208,6 @@ pub fn view(m: &Machine, now: DateTime<Utc>) -> SandboxView {
     }
 }
 
-/// Linux sandboxes only: `os` is `linux` (or absent, as the API sent it before) and no `pool`.
-pub fn is_linux_template(t: &Template) -> bool {
-    t.os.as_deref().is_none_or(|os| os == "linux") && t.pool.is_none()
-}
-
 pub fn size_choices(specs: &[MachineSpec]) -> Vec<SizeChoice> {
     specs
         .iter()
@@ -250,7 +245,7 @@ pub fn sleep_choices(me: &Me, free: bool) -> Vec<SleepChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::types::TemplateRef;
+    use crate::api::{Template, TemplateRef, is_linux_template};
     use chrono::TimeZone;
 
     fn now() -> DateTime<Utc> {

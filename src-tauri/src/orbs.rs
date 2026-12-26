@@ -15,7 +15,7 @@ use crate::sandbox::{
 };
 
 /// The metadata key that gives a sandbox a role. A sandbox with a role is never an ADE's.
-pub const ROLE_KEY: &str = "instabox-role";
+pub use crate::api::ROLE_KEY;
 pub const ROLE_PROVIDER: &str = "amp-orb-provider";
 pub const ROLE_ORB: &str = "amp-orb";
 pub const PROVIDER_NAME: &str = "amp-orb-provider";
