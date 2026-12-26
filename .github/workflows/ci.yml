@@ -27,6 +27,13 @@ jobs:
           cargo clippy -- -D warnings
           cargo test
 
+      - name: Workspace links
+        working-directory: crates/managed
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
   windows:
     runs-on: windows-latest
     defaults:
