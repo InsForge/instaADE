@@ -1,5 +1,7 @@
 //! The app's saved settings, `settings.json` in the app config dir. For each instabox user it
 //! holds:
+//! - the T3 probe grace period in seconds for each workspace, stored as
+//!   `{"t3": {"probeGraceSeconds": {"<user id>": {"<workspace id>": 300}}}}`;
 //! - the sandboxes whose GitHub sign-in the user put off with Later, so the offer does not come
 //!   back after a restart: `{"githubLater": {"<user id>": ["<sandbox id>", ...]}}`;
 //! - the next steps of an SSH host ADE (Orca, Paseo) the user clicked Done on, so an Open does
@@ -365,8 +367,8 @@ impl SettingsStore for FileSettings {
     }
 }
 
-/// Settings in memory, for tests: the (user, sandbox) pairs of Later, and the (user, sandbox,
-/// ADE) triples of Done.
+/// In-memory settings for tests. Stores T3 probe grace in seconds by (user, workspace),
+/// Later by (user, sandbox) and Done by (user, sandbox, ADE).
 #[derive(Default)]
 pub struct MemorySettings {
     grace: Mutex<BTreeMap<(i64, String), u16>>,

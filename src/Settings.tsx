@@ -65,7 +65,8 @@ function ProbeGrace({ userId, orgId, workspace }: { userId: number; orgId: strin
         </div>
       </form>
       <p className="small muted" id="probe-grace-info">
-        Keep T3 marked busy after a SQLite error for 0–1800 seconds (default 300). Set 0 for immediate fallback. Applies on the next probe refresh.
+        Keep T3 marked busy after a SQLite error for 0–1800 seconds (default 300). Set 0 for immediate fallback.
+        The change takes effect at the next sandbox version check. Saving alone does not wake the sandbox or restart T3.
       </p>
       {error && <p role="alert" className="small">{error}</p>}
     </section>
