@@ -48,7 +48,11 @@ enum Phase {
     Live,
 }
 
+type Admission = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
 struct Forwarded {
+    _admission: Option<Admission>,
+    settle: Option<std::time::Instant>,
     id: Value,
     tag: String,
     key: String,
@@ -216,6 +220,9 @@ impl Session {
         let m = self.m.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
+            if m.power() != Power::Stopped {
+                drop(m.admission.read().await);
+            }
             let _ = tx.send(Internal::Settled(m.settled_power().await));
         });
     }
@@ -249,6 +256,16 @@ impl Session {
         before != self.held.len()
     }
 
+    fn admit(&mut self) -> Option<Admission> {
+        if let Ok(guard) = self.m.admission.clone().try_read_owned() {
+            return Some(Arc::new(guard));
+        }
+        self.drop_upstream();
+        self.phase = Phase::Settling;
+        self.settle();
+        None
+    }
+
     async fn on_request(&mut self, req: Value) -> Result<()> {
         let tag = req["tag"].as_str().unwrap_or_default().to_owned();
         log_debug!("rpc {tag} ({:?})", self.phase);
@@ -261,9 +278,28 @@ impl Session {
                 self.held.push(req);
                 self.wake();
             }
-            Phase::Live => self.forward(req),
+            Phase::Live => {
+                let Some(admission) = self.admit() else {
+                    if action {
+                        self.m.cancel_park();
+                    }
+                    self.held.push(req);
+                    return Ok(());
+                };
+                if self.m.power() != Power::Running {
+                    self.held.push(req);
+                    self.release().await?;
+                } else {
+                    self.forward(req, admission);
+                }
+            }
             Phase::Asleep => self.on_asleep(req).await?,
-            Phase::Settling | Phase::Waking | Phase::Connecting => self.held.push(req),
+            Phase::Settling | Phase::Waking | Phase::Connecting => {
+                if action {
+                    self.m.cancel_park();
+                }
+                self.held.push(req);
+            }
         }
         Ok(())
     }
@@ -350,15 +386,16 @@ impl Session {
         !self.cached.is_empty() || self.failed
     }
 
-    fn forward(&mut self, req: Value) {
+    fn forward(&mut self, req: Value, admission: Admission) {
         let tag = req["tag"].as_str().unwrap_or_default().to_owned();
         let payload = &req["payload"];
         let key = request_key(&tag, payload);
         let record = recorded_unary(&tag, payload);
         // Counted only when it reaches the sandbox: a call answered locally changes nothing.
-        if classify::is_user_action(&tag, payload) {
-            self.m.user_action();
-        }
+        let sent = classify::is_user_action(&tag, payload).then(|| self.m.user_action());
+        let settle = sent.filter(|_| {
+            tag == "orchestration.dispatchCommand" && payload["type"] == "thread.settle"
+        });
         if tag == "orchestration.subscribeThread"
             && let Some(flags) = ThreadFlags::from_payload(payload)
         {
@@ -368,6 +405,8 @@ impl Session {
         self.forwarded.insert(
             id_key(&req["id"]),
             Forwarded {
+                _admission: (!classify::is_subscription(&tag)).then_some(admission),
+                settle,
                 id: req["id"].clone(),
                 tag,
                 key,
@@ -425,6 +464,17 @@ impl Session {
             open(self);
             return Some(vec![chunk(id, items)]);
         }
+        if tag == "orchestration.dispatchCommand" && payload["type"] == "thread.settle" {
+            if payload["threadId"].as_str().is_none_or(str::is_empty) {
+                return Some(vec![exit_die(id, "missing thread ID")]);
+            }
+            let sequence = self.m.fresh_capture().map_or(0, |c| c.sequence);
+            return match self.m.defer(payload) {
+                Ok(true) => Some(vec![exit_success(id, json!({"sequence": sequence}))]),
+                Ok(false) => None,
+                Err(e) => Some(vec![exit_die(id, &e.to_string())]),
+            };
+        }
         // Everything else describes state, so it is only true if the sandbox slept the way the
         // proxy saw it: confirmed capture, nothing run since.
         let capture = self.m.fresh_capture()?;
@@ -480,13 +530,11 @@ impl Session {
                 if wakes && self.m.refusal().is_some() {
                     return None;
                 }
-                self.m
-                    .cache
-                    .lock()
-                    .unwrap()
-                    .deferred_commands
-                    .push(payload.clone());
-                self.m.save_cache();
+                match self.m.defer(payload) {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(e) => return Some(vec![exit_die(id, &e.to_string())]),
+                }
                 if wakes {
                     log_info!("waking {} for {kind}", self.m.id());
                     self.wake();
@@ -518,6 +566,7 @@ impl Session {
         if matches!(self.phase, Phase::Waking | Phase::Connecting) {
             return;
         }
+        self.m.cancel_park();
         self.phase = Phase::Waking;
         let m = self.m.clone();
         let tx = self.tx.clone();
@@ -588,12 +637,13 @@ impl Session {
                 self.connect_attempts = 0;
                 self.attach_upstream(*ws);
                 self.phase = Phase::Live;
-                let step = self.release_held()?;
-                // Released while this socket connected: let go again, or the lease would stay.
-                if step.is_none() && self.m.power() == Power::Stopped {
+                let Some(admission) = self.admit() else {
+                    return Ok(None);
+                };
+                if self.m.power() != Power::Running {
                     return self.release().await;
                 }
-                return Ok(step);
+                return self.release_held(admission);
             }
             Internal::Connected(Err(e)) => {
                 log_warn!("upstream connect for {}: {e:#}", self.m.id());
@@ -648,10 +698,11 @@ impl Session {
         Ok(())
     }
 
-    fn release_held(&mut self) -> Step {
+    fn release_held(&mut self, admission: Admission) -> Step {
         let held = std::mem::take(&mut self.held);
         if !self.resync_after_wake() {
-            held.into_iter().for_each(|r| self.forward(r));
+            held.into_iter()
+                .for_each(|r| self.forward(r, admission.clone()));
             return Ok(None);
         }
         // Streams answered from cache cannot turn live in place, and failed ones do not come
@@ -659,7 +710,7 @@ impl Session {
         // resubscribes against the live server.
         held.into_iter()
             .filter(|r| !classify::is_subscription(r["tag"].as_str().unwrap_or_default()))
-            .for_each(|r| self.forward(r));
+            .for_each(|r| self.forward(r, admission.clone()));
         if !self.calls_in_flight() {
             return Ok(Some("sandbox woke".into()));
         }
@@ -752,6 +803,9 @@ impl Session {
                     if let (Some(f), true, Some(value)) =
                         (self.forwarded.remove(&id), success, value)
                     {
+                        if let Some(sent) = f.settle {
+                            self.m.settled(sent);
+                        }
                         if f.tag == "server.getConfig" {
                             sanitize_server_config(value);
                         }

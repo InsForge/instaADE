@@ -60,6 +60,7 @@
         "seconds": 1800,
         "label": "After 30 min"
       },
+      "maxRunMinutes": 120,
       "runLeftMinutes": 100,
       "cooldownMinutes": null,
       "updatePending": false,
@@ -79,6 +80,7 @@
         "seconds": 900,
         "label": "After 15 min"
       },
+      "maxRunMinutes": null,
       "runLeftMinutes": null,
       "cooldownMinutes": null,
       "updatePending": true,
@@ -98,6 +100,7 @@
         "seconds": 900,
         "label": "After 15 min"
       },
+      "maxRunMinutes": null,
       "runLeftMinutes": null,
       "cooldownMinutes": null,
       "updatePending": false,
@@ -117,6 +120,7 @@
         "seconds": 900,
         "label": "After 15 min"
       },
+      "maxRunMinutes": null,
       "runLeftMinutes": null,
       "cooldownMinutes": null,
       "updatePending": false,

@@ -49,9 +49,12 @@ struct FakeT3 {
     dpop: bool,
     connections: AtomicUsize,
     open: AtomicUsize,
+    commands: Mutex<Vec<Value>>,
     tags: Mutex<Vec<String>>,
     queries: Mutex<Vec<String>>,
     /// The shell shows an agent at work.
+    terminal_busy: AtomicBool,
+    unknown: AtomicBool,
     working: AtomicBool,
     /// Lifetime of the DPoP tokens it issues, in seconds.
     expires_in: AtomicI64,
@@ -77,8 +80,11 @@ impl FakeT3 {
             dpop,
             connections: AtomicUsize::new(0),
             open: AtomicUsize::new(0),
+            commands: Mutex::default(),
             tags: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            terminal_busy: AtomicBool::new(false),
+            unknown: AtomicBool::new(false),
             working: AtomicBool::new(false),
             expires_in: AtomicI64::new(3600),
             pairings: Mutex::new(HashSet::new()),
@@ -276,12 +282,14 @@ async fn up_shell(State(t3): State<Arc<FakeT3>>, headers: HeaderMap) -> Response
     }
     t3.shell_reads.fetch_add(1, Ordering::SeqCst);
     drop(t3.shell_gate.lock().await);
-    let threads = if t3.working.load(Ordering::SeqCst) {
+    let threads = if t3.unknown.load(Ordering::SeqCst) {
+        json!([{"id":"t1"}])
+    } else if t3.working.load(Ordering::SeqCst) {
         json!([{"id": "t1", "activeRunId": "r1"}])
     } else {
-        json!([{"id": "t1", "activeRunId": null}])
+        json!([{"id": "t1", "status":"idle","pendingRuntimeRequest":null, "activeRunId": null, "pendingBackgroundTasks":[]}])
     };
-    Json(json!({"snapshotSequence": 5, "threads": threads})).into_response()
+    Json(json!({"snapshotSequence": 5, "threads": threads, "archivedThreads":[]})).into_response()
 }
 
 /// Counts a device hub stream as open until its body is dropped.
@@ -362,13 +370,18 @@ async fn up_ws(
                     continue;
                 }
                 let tag = msg["tag"].as_str().unwrap_or_default().to_owned();
+                if tag == "orchestration.dispatchCommand" {
+                    t3.commands.lock().unwrap().push(msg["payload"].clone());
+                }
                 t3.tags.lock().unwrap().push(tag.clone());
                 // A long call: still in flight when the test acts.
                 if tag == LONG_CALL {
                     continue;
                 }
                 let id = msg["id"].clone();
-                let reply = if tag.contains("subscribe") {
+                let reply = if tag == "subscribeTerminalMetadata" {
+                    json!({"_tag":"Chunk","requestId":id,"values":[{"type":"snapshot","terminals":[{"status":"running","hasRunningSubprocess":t3.terminal_busy.load(Ordering::SeqCst)}]}]})
+                } else if tag.contains("subscribe") {
                     json!({"_tag": "Chunk", "requestId": id, "values": [{"kind": "snapshot"}]})
                 } else {
                     json!({"_tag": "Exit", "requestId": id, "exit": {"_tag": "Success", "value": {"ok": tag}}})
@@ -404,6 +417,9 @@ async fn fake_t3(dpop: bool) -> (Arc<FakeT3>, String) {
 struct FakeControl {
     state: Mutex<String>,
     auto_suspended: bool,
+    lose_wait: AtomicBool,
+    suspends: AtomicUsize,
+    suspend_gate: tokio::sync::Mutex<()>,
     wakes: AtomicUsize,
     revision: AtomicI64,
     t3: Arc<FakeT3>,
@@ -420,6 +436,9 @@ impl FakeControl {
         Arc::new(FakeControl {
             state: Mutex::new(state.into()),
             auto_suspended,
+            lose_wait: AtomicBool::new(false),
+            suspends: AtomicUsize::new(0),
+            suspend_gate: Default::default(),
             wakes: AtomicUsize::new(0),
             revision: AtomicI64::new(1),
             t3,
@@ -453,7 +472,28 @@ impl Control for FakeControl {
         .unwrap())
     }
 
-    async fn wake(&self, _id: &str) -> Result<(), String> {
+    async fn suspend(&self, id: &str, _key: &str) -> Result<crate::api::Operation, String> {
+        assert_eq!(id, "m_test");
+        self.suspends.fetch_add(1, Ordering::SeqCst);
+        drop(self.suspend_gate.lock().await);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        *self.state.lock().unwrap() = "suspended".into();
+        Ok(serde_json::from_value(
+            json!({"id":"op1","machineId":id,"state":"queued","type":"suspend"}),
+        )
+        .unwrap())
+    }
+
+    async fn wait_suspend(&self, op: &crate::api::Operation) -> Result<Machine, String> {
+        assert_eq!(op.id, "op1");
+        if self.lose_wait.swap(false, Ordering::SeqCst) {
+            return Err("interrupted wait".into());
+        }
+        Ok(self.machine(&op.machine_id).await.unwrap())
+    }
+
+    async fn wake(&self, id: &str) -> Result<(), String> {
+        assert_eq!(id, "m_test");
         self.wakes.fetch_add(1, Ordering::SeqCst);
         self.revision.fetch_add(1, Ordering::SeqCst);
         *self.state.lock().unwrap() = "running".into();
@@ -499,10 +539,10 @@ async fn paired(t3: &FakeT3, base: &str) -> Credential {
     }
 }
 
-struct Proxy {
+pub(super) struct Proxy {
     t3: Arc<FakeT3>,
     control: Arc<FakeControl>,
-    rt: Arc<Runtime>,
+    pub(super) rt: Arc<Runtime>,
     tokens: Arc<MemoryTokenStore>,
     port: u16,
     _dir: tempfile::TempDir,
@@ -515,6 +555,16 @@ async fn proxy_with(
     auto_suspended: bool,
     idle_after: Duration,
     expires_in: i64,
+) -> Proxy {
+    configured_proxy(state, auto_suspended, idle_after, expires_in, None).await
+}
+
+pub(super) async fn configured_proxy(
+    state: &str,
+    auto_suspended: bool,
+    idle_after: Duration,
+    expires_in: i64,
+    lifecycle: Option<Value>,
 ) -> Proxy {
     let (t3, upstream_url) = fake_t3(true).await;
     t3.expires_in.store(expires_in, Ordering::SeqCst);
@@ -533,6 +583,13 @@ async fn proxy_with(
         switch_guide_done: false,
     };
     let tokens = Arc::new(MemoryTokenStore::default());
+    if let Some(lifecycle) = lifecycle {
+        super::store::write_private(
+            &dir.path().join("m_test/settings.json"),
+            json!({"lifecycle": lifecycle}).to_string().as_bytes(),
+        )
+        .unwrap();
+    }
     let rt = Arc::new(Runtime::new(
         dir.path().join("m_test"),
         record,
@@ -601,7 +658,7 @@ async fn next(ws: &mut Ws) -> Value {
         .expect("an answer within 10 s")
 }
 
-async fn eventually(what: &str, check: impl Fn() -> bool) {
+pub(super) async fn eventually(what: &str, check: impl Fn() -> bool) {
     for _ in 0..300 {
         if check() {
             return;
@@ -613,6 +670,211 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
 
 fn count(n: &AtomicUsize) -> usize {
     n.load(Ordering::SeqCst)
+}
+
+fn dispatch(id: &str, kind: &str) -> Value {
+    request(
+        id,
+        "orchestration.dispatchCommand",
+        json!({"type":kind, "commandId":id, "threadId":"t1"}),
+    )
+}
+
+async fn parking_proxy() -> Proxy {
+    configured_proxy(
+        "running",
+        false,
+        Duration::from_secs(90),
+        3600,
+        Some(json!({"idleSeconds":60,"parkOnSettle":true})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_interrupted_park_wait_is_reconciled_before_the_next_send() {
+    let p = parking_proxy().await;
+    p.control.lose_wait.store(true, Ordering::SeqCst);
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    eventually("park confirmed after interrupted wait", || {
+        p.rt.power() == Power::Stopped
+    })
+    .await;
+    send(&mut ws, dispatch("archive", "thread.archive")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    assert_eq!(p.control.wakes(), 1);
+    assert_eq!(count(&p.control.suspends), 1);
+}
+
+#[tokio::test]
+async fn a_terminal_build_prevents_parking_and_release_ends_the_probes() {
+    let p = configured_proxy(
+        "running",
+        false,
+        Duration::from_millis(400),
+        3600,
+        Some(json!({"idleSeconds":60,"parkOnSettle":true})),
+    )
+    .await;
+    p.t3.terminal_busy.store(true, Ordering::SeqCst);
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    eventually("proxy released", || p.rt.released()).await;
+    let reads = count(&p.t3.shell_reads);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(count(&p.t3.shell_reads), reads);
+    assert_eq!(count(&p.control.suspends), 0);
+}
+
+#[tokio::test]
+async fn a_send_during_the_park_probe_cancels_suspension() {
+    let p = parking_proxy().await;
+    let gate = p.t3.shell_gate.lock().await;
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    eventually("capture started", || count(&p.t3.shell_reads) > 0).await;
+    send(&mut ws, dispatch("send", "message.dispatch")).await;
+    send(&mut ws, json!({"_tag": "Ping"})).await;
+    assert_eq!(next(&mut ws).await, json!({"_tag": "Pong"}));
+    drop(gate);
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    assert_eq!(p.t3.commands.lock().unwrap()[1]["commandId"], "send");
+    assert_eq!(count(&p.control.suspends), 0);
+    assert_eq!(p.control.wakes(), 0);
+}
+
+#[tokio::test]
+async fn a_send_during_parking_resumes_the_same_machine() {
+    let p = parking_proxy().await;
+    let gate = p.control.suspend_gate.lock().await;
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    eventually("suspend started", || count(&p.control.suspends) == 1).await;
+    send(&mut ws, dispatch("send", "message.dispatch")).await;
+    send(&mut ws, json!({"_tag": "Ping"})).await;
+    assert_eq!(next(&mut ws).await, json!({"_tag": "Pong"}));
+    assert_eq!(p.t3.commands.lock().unwrap().len(), 1);
+    drop(gate);
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    eventually("message delivered", || {
+        p.t3.commands.lock().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(p.t3.commands.lock().unwrap()[1]["commandId"], "send");
+    assert_eq!(p.control.wakes(), 1);
+}
+
+#[tokio::test]
+async fn cached_reads_and_settle_stay_local_while_parking_after_release() {
+    let p = configured_proxy(
+        "running",
+        false,
+        Duration::from_millis(150),
+        3600,
+        Some(json!({"idleSeconds":300,"parkOnSettle":true})),
+    )
+    .await;
+    let gate = p.control.suspend_gate.lock().await;
+    eventually("connection released", || p.rt.released()).await;
+    let mut ws = t3_code(p.port).await;
+    p.rt.settled(p.rt.user_action());
+    eventually("suspend started", || count(&p.control.suspends) == 1).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    send(
+        &mut ws,
+        request("shell", "orchestration.subscribeShell", json!({})),
+    )
+    .await;
+    assert_eq!(
+        next(&mut ws).await["values"][0]["snapshot"]["snapshotSequence"],
+        5
+    );
+    drop(gate);
+    eventually("park confirmed", || !p.rt.released()).await;
+    assert_eq!(p.rt.power(), Power::Stopped);
+    assert_eq!(p.control.wakes(), 0);
+    assert_eq!(
+        p.rt.cache.lock().unwrap().deferred_commands[0]["commandId"],
+        "settle"
+    );
+}
+
+#[tokio::test]
+async fn forced_sleep_keeps_cached_reads_local_and_replays_settle_before_two_writers() {
+    let p = proxy("running", true, Duration::from_secs(90)).await;
+    assert_eq!(p.rt.settled_power().await, Power::Running);
+    p.rt.capture().await.unwrap();
+    *p.control.state.lock().unwrap() = "suspended".into();
+    p.control.revision.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(p.rt.refresh_power().await.unwrap(), Power::Stopped);
+    let response = reqwest::Client::new()
+        .get(format!(
+            "http://127.0.0.1:{}/api/orchestration/shell",
+            p.port
+        ))
+        .bearer_auth(CLIENT_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(response["snapshotSequence"], 5);
+    let mut a = t3_code(p.port).await;
+    let mut b = t3_code(p.port).await;
+    send(&mut a, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut a).await["exit"]["_tag"], "Success");
+    let saved = super::cache::Cache::load(&super::cache::cache_path(p.rt.dir()));
+    assert_eq!(saved.deferred_commands[0]["commandId"], "settle");
+    assert_eq!(p.control.wakes(), 0);
+    let gate = p.control.reads.lock().await;
+    tokio::join!(
+        send(&mut a, dispatch("a", "thread.archive")),
+        send(&mut b, dispatch("b", "thread.archive"))
+    );
+    drop(gate);
+    assert_eq!(next(&mut a).await["exit"]["_tag"], "Success");
+    assert_eq!(next(&mut b).await["exit"]["_tag"], "Success");
+    let commands = p.t3.commands.lock().unwrap();
+    assert_eq!(commands.len(), 3);
+    assert_eq!(commands[0]["commandId"], "settle");
+    assert_eq!(p.control.wakes(), 1);
+}
+
+#[tokio::test]
+async fn parking_waits_for_admitted_calls_and_rejects_unknown_activity() {
+    let p = parking_proxy().await;
+    let mut busy = t3_code(p.port).await;
+    send(&mut busy, request("long", LONG_CALL, json!({}))).await;
+    eventually("long call reached T3", || {
+        p.t3.tags.lock().unwrap().iter().any(|tag| tag == LONG_CALL)
+    })
+    .await;
+    p.t3.unknown.store(true, Ordering::SeqCst);
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(count(&p.t3.shell_reads), 0);
+    busy.close(None).await.unwrap();
+    eventually("unknown activity checked twice", || {
+        count(&p.t3.shell_reads) >= 3
+    })
+    .await;
+    assert_eq!(count(&p.control.suspends), 0);
+    p.t3.unknown.store(false, Ordering::SeqCst);
+    eventually("idle machine parked", || p.rt.power() == Power::Stopped).await;
+    let saved = super::cache::Cache::load(&super::cache::cache_path(p.rt.dir()));
+    assert_eq!(saved.parked, Some(("m_test".into(), 2)));
+    p.control.revision.store(4, Ordering::SeqCst);
+    assert!(p.rt.ensure_awake().await.is_err());
+    assert_eq!(p.control.wakes(), 0);
 }
 
 #[tokio::test]
@@ -1040,6 +1302,10 @@ async fn a_pause_by_its_owner_after_a_release_keeps_the_capture_and_says_what_to
     )
     .await;
     assert_eq!(next(&mut ws).await["requestId"], "1");
+    let diff = |id| request(id, "orchestration.getTurnDiff", json!({"threadId":"t1"}));
+    send(&mut ws, diff("before")).await;
+    let recorded = next(&mut ws).await;
+    assert_eq!(recorded["exit"]["_tag"], "Success");
     eventually("released", || p.rt.released()).await;
     let reads = p.control.reads.lock().await;
     *p.control.state.lock().unwrap() = "suspended".into();
@@ -1065,6 +1331,10 @@ async fn a_pause_by_its_owner_after_a_release_keeps_the_capture_and_says_what_to
         assert_eq!(answer["requestId"], id, "{tag}");
         assert_eq!(defect(&answer), Some(text.as_str()), "{tag}");
     }
+    send(&mut ws, dispatch("send", "message.dispatch")).await;
+    assert_eq!(defect(&next(&mut ws).await), Some(text.as_str()));
+    send(&mut ws, diff("after")).await;
+    assert_eq!(next(&mut ws).await["exit"], recorded["exit"]);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(p.control.wakes(), 0);
     assert_eq!(count(&p.t3.connections), 1);

@@ -189,6 +189,12 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                   ))}
                 </select>
               </div>
+              {s.maxRunMinutes != null && (
+                <div className="group-row">
+                  <span>Runtime limit</span>
+                  <span>{formatMinutes(s.maxRunMinutes)}</span>
+                </div>
+              )}
               <div className="group-row">
                 <label htmlFor={sizeId}>Size</label>
                 <select id={sizeId} className="select" value={newSize} disabled={free} onChange={(e) => setNewSize(e.target.value)}>
@@ -387,7 +393,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                   ? `Cooling down, ready in about ${s.cooldownMinutes} min`
                   : s.runLeftMinutes !== null
                     ? `Can run ${formatMinutes(s.runLeftMinutes)} more`
-                    : "Runs up to 8 h at a time"}
+                    : s.maxRunMinutes ? `Runs up to ${formatMinutes(s.maxRunMinutes)} at a time` : null}
               </span>
             </p>
           )}

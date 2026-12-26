@@ -116,6 +116,7 @@ pub struct SandboxView {
     pub t3_version: Option<String>,
     pub free: bool,
     pub auto_sleep: AutoSleep,
+    pub max_run_minutes: Option<i64>,
     pub run_left_minutes: Option<i64>,
     pub cooldown_minutes: Option<i64>,
     /// The sandbox could not be brought to the desktop T3 version (busy, ahead, or a failed sync).
@@ -200,6 +201,7 @@ pub fn view(m: &Machine, now: DateTime<Utc>) -> SandboxView {
         t3_version: None,
         free: m.free,
         auto_sleep,
+        max_run_minutes: (m.max_run_minutes > 0).then_some(m.max_run_minutes),
         run_left_minutes,
         cooldown_minutes,
         update_pending: false,

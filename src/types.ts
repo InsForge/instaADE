@@ -55,6 +55,7 @@ export interface SandboxView {
   t3Version: string | null;
   free: boolean;
   autoSleep: { seconds: number | null; label: string };
+  maxRunMinutes: number | null;
   runLeftMinutes: number | null;
   cooldownMinutes: number | null;
   /** The sandbox's T3 is behind the desktop's and the update was deferred or failed: offer [Update]. */
