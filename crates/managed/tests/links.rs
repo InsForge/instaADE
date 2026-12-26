@@ -54,8 +54,15 @@ fn reconnect_keeps_same_number_in_separate_repositories() {
     let right = dir.path().join("right.json");
     let (mut config, a) = workspace(&left, "one");
     let (_, b) = workspace(&right, "two");
-    assert!(invoke(&left, Some(&b)).is_err());
+    let mut wrong_repo = b.clone();
+    wrong_repo["scope"] = a["scope"].clone();
+    wrong_repo["observedAt"] = json!("2026-01-02T00:00:00Z");
+    assert!(invoke(&left, Some(&wrong_repo)).is_err());
+
+    config.as_object_mut().unwrap().remove("repositoryId");
+    fs::write(&left, config.to_string()).unwrap();
     invoke(&left, Some(&a)).unwrap();
+    assert!(invoke(&left, Some(&wrong_repo)).is_err());
     invoke(&right, Some(&b)).unwrap();
     for (path, item) in [(&left, a), (&right, b)] {
         let view = invoke(path, None).unwrap();
