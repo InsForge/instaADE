@@ -34,6 +34,8 @@ export const createSandbox = (a: {
 }) => invoke<void>("create_sandbox", a);
 /** Sets the ADE up on the sandbox, then opens it. What the user does next in the ADE, if anything, goes in state.nextSteps. */
 export const connectSandbox = (id: string, ade: AdeId) => invoke<void>("connect_sandbox", { id, ade });
+export const retryCreate = (id: string) => invoke<void>("retry_create", { id });
+export const dismissCreate = (id: string) => invoke<void>("dismiss_create", { id });
 export const dismissProgress = () => invoke<void>("dismiss_progress");
 /** The user switched the ADE the sandboxes open in: the back end drops the errors about the
  * ADE they left (an ADE action's error, a failed Install or Reconnect). Others stay. */

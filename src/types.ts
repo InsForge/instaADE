@@ -289,6 +289,7 @@ export interface AppState {
   /** The desktop T3 Code version. The same as T3's entry in ades. */
   t3: string | null;
   ades: AdeView[];
+  pendingCreates: { id: string; name: string }[];
   sandboxes: SandboxView[];
   sizes: SizeChoice[];
   sleepChoices: SleepChoice[];
