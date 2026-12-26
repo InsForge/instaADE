@@ -53,6 +53,7 @@ struct FakeT3 {
     tags: Mutex<Vec<String>>,
     queries: Mutex<Vec<String>>,
     /// The shell shows an agent at work.
+    terminal_busy: AtomicBool,
     unknown: AtomicBool,
     working: AtomicBool,
     /// Lifetime of the DPoP tokens it issues, in seconds.
@@ -82,6 +83,7 @@ impl FakeT3 {
             commands: Mutex::default(),
             tags: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            terminal_busy: AtomicBool::new(false),
             unknown: AtomicBool::new(false),
             working: AtomicBool::new(false),
             expires_in: AtomicI64::new(3600),
@@ -377,7 +379,9 @@ async fn up_ws(
                     continue;
                 }
                 let id = msg["id"].clone();
-                let reply = if tag.contains("subscribe") {
+                let reply = if tag == "subscribeTerminalMetadata" {
+                    json!({"_tag":"Chunk","requestId":id,"values":[{"type":"snapshot","terminals":[{"status":"running","hasRunningSubprocess":t3.terminal_busy.load(Ordering::SeqCst)}]}]})
+                } else if tag.contains("subscribe") {
                     json!({"_tag": "Chunk", "requestId": id, "values": [{"kind": "snapshot"}]})
                 } else {
                     json!({"_tag": "Exit", "requestId": id, "exit": {"_tag": "Success", "value": {"ok": tag}}})
@@ -413,6 +417,7 @@ async fn fake_t3(dpop: bool) -> (Arc<FakeT3>, String) {
 struct FakeControl {
     state: Mutex<String>,
     auto_suspended: bool,
+    lose_wait: AtomicBool,
     suspends: AtomicUsize,
     suspend_gate: tokio::sync::Mutex<()>,
     wakes: AtomicUsize,
@@ -431,6 +436,7 @@ impl FakeControl {
         Arc::new(FakeControl {
             state: Mutex::new(state.into()),
             auto_suspended,
+            lose_wait: AtomicBool::new(false),
             suspends: AtomicUsize::new(0),
             suspend_gate: Default::default(),
             wakes: AtomicUsize::new(0),
@@ -466,13 +472,24 @@ impl Control for FakeControl {
         .unwrap())
     }
 
-    async fn suspend(&self, id: &str) -> Result<Machine, String> {
+    async fn suspend(&self, id: &str, _key: &str) -> Result<crate::api::Operation, String> {
         assert_eq!(id, "m_test");
         self.suspends.fetch_add(1, Ordering::SeqCst);
         drop(self.suspend_gate.lock().await);
         self.revision.fetch_add(1, Ordering::SeqCst);
         *self.state.lock().unwrap() = "suspended".into();
-        Ok(self.machine(id).await.unwrap())
+        Ok(serde_json::from_value(
+            json!({"id":"op1","machineId":id,"state":"queued","type":"suspend"}),
+        )
+        .unwrap())
+    }
+
+    async fn wait_suspend(&self, op: &crate::api::Operation) -> Result<Machine, String> {
+        assert_eq!(op.id, "op1");
+        if self.lose_wait.swap(false, Ordering::SeqCst) {
+            return Err("interrupted wait".into());
+        }
+        Ok(self.machine(&op.machine_id).await.unwrap())
     }
 
     async fn wake(&self, id: &str) -> Result<(), String> {
@@ -672,6 +689,44 @@ async fn parking_proxy() -> Proxy {
         Some(json!({"idleSeconds":60,"parkOnSettle":true})),
     )
     .await
+}
+
+#[tokio::test]
+async fn an_interrupted_park_wait_is_reconciled_before_the_next_send() {
+    let p = parking_proxy().await;
+    p.control.lose_wait.store(true, Ordering::SeqCst);
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    eventually("park confirmed after interrupted wait", || {
+        p.rt.power() == Power::Stopped
+    })
+    .await;
+    send(&mut ws, dispatch("archive", "thread.archive")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    assert_eq!(p.control.wakes(), 1);
+    assert_eq!(count(&p.control.suspends), 1);
+}
+
+#[tokio::test]
+async fn a_terminal_build_prevents_parking_and_release_ends_the_probes() {
+    let p = configured_proxy(
+        "running",
+        false,
+        Duration::from_millis(400),
+        3600,
+        Some(json!({"idleSeconds":60,"parkOnSettle":true})),
+    )
+    .await;
+    p.t3.terminal_busy.store(true, Ordering::SeqCst);
+    let mut ws = t3_code(p.port).await;
+    send(&mut ws, dispatch("settle", "thread.settle")).await;
+    assert_eq!(next(&mut ws).await["exit"]["_tag"], "Success");
+    eventually("proxy released", || p.rt.released()).await;
+    let reads = count(&p.t3.shell_reads);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(count(&p.t3.shell_reads), reads);
+    assert_eq!(count(&p.control.suspends), 0);
 }
 
 #[tokio::test]

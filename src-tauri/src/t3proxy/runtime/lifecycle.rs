@@ -1,4 +1,5 @@
-use super::{Captured, Power, Runtime};
+use super::{Captured, Power, Runtime, cache::PendingPark, upstream};
+use crate::api::Machine;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -74,7 +75,10 @@ impl Runtime {
             || !(self.power() == Power::Running || self.released())
             || !(self.park_requested.load(Ordering::SeqCst)
                 || self.idle(Duration::from_secs(delay)))
-            || last.is_some_and(|t| t.elapsed() < self.tuning.busy_recheck)
+            || last.is_some_and(|t| {
+                t >= *self.last_use.lock().unwrap()
+                    && (self.released() || t.elapsed() < self.tuning.busy_recheck)
+            })
         {
             return;
         }
@@ -111,10 +115,66 @@ impl Runtime {
         Ok(revision)
     }
 
+    async fn check_terminals(&self) -> Result<()> {
+        let headers = self.rpc_headers().await?;
+        let (snapshot, _) = upstream::subscribe_until(
+            &self.upstream_url(),
+            &headers,
+            "subscribeTerminalMetadata",
+            serde_json::json!({}),
+            super::CAPTURE_BUDGET,
+            |event| Some(event.clone()),
+        )
+        .await?;
+        let snapshot = snapshot.context("no terminal snapshot")?;
+        ensure!(
+            snapshot["type"] == "snapshot"
+                && snapshot["terminals"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(|t| matches!(
+                        t["status"].as_str(),
+                        Some("running" | "exited")
+                    ) && t["hasRunningSubprocess"]
+                        == false)),
+            "unknown or busy terminal"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn recover_park(&self, machine: &Machine) {
+        let pending = self.cache.lock().unwrap().pending_park.clone();
+        if let Some(intent) = pending
+            && intent.id == machine.id
+            && intent.revision.checked_add(1) == machine.revision
+            && let Some(op) = intent.operation
+            && let Ok(Ok(result)) =
+                tokio::time::timeout(super::CAPTURE_BUDGET, self.control.wait_suspend(&op)).await
+            && result.id == machine.id
+            && result.state == "suspended"
+            && result.revision == machine.revision
+        {
+            self.confirm_park(&result);
+        }
+    }
+
+    fn confirm_park(&self, machine: &Machine) {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            cache.parked = machine.revision.map(|rev| (self.id.clone(), rev));
+            cache.pending_park = None;
+        }
+        self.save_cache();
+        self.park_requested.store(false, Ordering::SeqCst);
+        self.released.store(false, Ordering::SeqCst);
+        self.note(machine);
+        self.set_power(Power::Stopped);
+    }
+
     async fn park(&self) -> Result<()> {
         let mark = self.activity();
         let revision = self.running_revision().await?;
         ensure!(self.capture().await? == Captured::Done, "busy");
+        self.check_terminals().await?;
         let shell = self.shell_snapshot().await?;
         ensure!(idle_shell(&shell), "unknown or busy workspace");
         {
@@ -132,11 +192,37 @@ impl Runtime {
                 && self.power() != Power::Missing,
             "new activity"
         );
-        let parked = self
+        let mut intent = PendingPark {
+            id: self.id.clone(),
+            revision,
+            key: crate::sandbox::new_key(),
+            operation: None,
+        };
+        {
+            let mut cache = self.cache.lock().unwrap();
+            cache.pending_park = Some(intent.clone());
+            self.persist_cache(&cache)?;
+        }
+        self.set_power(Power::Stopping);
+        let op = self
             .control
-            .suspend(&self.id)
+            .suspend(&self.id, &intent.key)
             .await
             .map_err(anyhow::Error::msg)?;
+        ensure!(
+            !op.id.is_empty() && op.machine_id == self.id,
+            "unexpected suspend operation"
+        );
+        intent.operation = Some(op.clone());
+        self.cache.lock().unwrap().pending_park = Some(intent);
+        self.save_cache();
+        let parked = match self.control.wait_suspend(&op).await {
+            Ok(m) => m,
+            Err(e) => {
+                self.refresh_power().await?;
+                return Err(anyhow::anyhow!(e));
+            }
+        };
         let parked_revision = parked.revision.context("missing park revision")?;
         ensure!(
             parked.id == self.id
@@ -144,12 +230,7 @@ impl Runtime {
                 && revision.checked_add(1) == Some(parked_revision),
             "unconfirmed suspension"
         );
-        self.cache.lock().unwrap().parked = Some((self.id.clone(), parked_revision));
-        self.save_cache();
-        self.park_requested.store(false, Ordering::SeqCst);
-        self.released.store(false, Ordering::SeqCst);
-        self.note(&parked);
-        self.set_power(Power::Stopped);
+        self.confirm_park(&parked);
         Ok(())
     }
 }

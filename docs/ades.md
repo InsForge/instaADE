@@ -100,9 +100,9 @@ In the app config directory, create `t3-proxy/<machine-id>/settings.json` beside
 }
 ```
 
-Parking defaults to off (`idleSeconds` of 0). Set it to an integer from 60 to 86400 to enable it. Invalid settings leave parking off. With parking enabled, `parkOnSettle: true` requests an earlier pause when T3 accepts a thread settlement. Both paths wait for outstanding calls and check all threads again. Busy or unknown activity prevents a pause. The normal 90-second connection release still applies. **Power** shows the provider’s **Auto sleep** setting and any **Runtime limit** separately. Parking changes neither.
+Parking defaults to off (`idleSeconds` of 0). Set it to an integer from 60 to 86400 to enable it. Invalid settings leave parking off. With parking enabled, `parkOnSettle: true` requests an earlier pause when T3 accepts a thread settlement. Both paths wait for outstanding calls and check all threads and terminal subprocesses again. Busy or unknown activity prevents a pause. The normal 90-second connection release still applies. **Power** shows the provider’s **Auto sleep** setting and any **Runtime limit** separately. Parking changes neither.
 
-While asleep, cached reads and marking a thread settled stay local. Keep InstaADE’s data on this computer until the next wake, when the proxy sends saved commands in order before new writes. The proxy remembers the machine ID and revision it parked. A later manual pause or stop still requires an explicit resume or start.
+While asleep, cached reads and marking a thread settled stay local. Keep InstaADE’s data on this computer until the next wake, when the proxy sends saved commands in order before new writes. The proxy remembers the machine ID and revision it parked. A later manual pause or stop still requires an explicit resume or start. If InstaADE cannot confirm which operation paused the machine, use **Open in T3 Code** to resume it.
 
 ## cmux (macOS)
 

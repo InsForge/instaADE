@@ -98,7 +98,8 @@ pub enum ControlError {
 pub trait Control: Send + Sync {
     /// The sandbox as instabox has it. A read: instabox does not count it as use.
     async fn machine(&self, id: &str) -> Result<Machine, ControlError>;
-    async fn suspend(&self, id: &str) -> Result<Machine, String>;
+    async fn suspend(&self, id: &str, key: &str) -> Result<crate::api::Operation, String>;
+    async fn wait_suspend(&self, op: &crate::api::Operation) -> Result<Machine, String>;
     /// Resumes or starts the sandbox and returns once it runs.
     async fn wake(&self, id: &str) -> Result<(), String>;
     /// A one-time T3 pairing credential, issued on the running sandbox
@@ -571,16 +572,13 @@ impl Runtime {
         self.offline.subscribe()
     }
 
+    fn persist_cache(&self, cache: &Cache) -> Result<()> {
+        anyhow::ensure!(self.power() != Power::Missing, "sandbox no longer exists");
+        super::store::write_private(&cache::cache_path(&self.dir), &cache.to_bytes()?)
+    }
+
     pub fn save_cache(&self) {
-        let result = {
-            let cache = self.cache.lock().unwrap();
-            if self.power() == Power::Missing {
-                return;
-            }
-            cache
-                .to_bytes()
-                .and_then(|b| super::store::write_private(&cache::cache_path(&self.dir), &b))
-        };
+        let result = self.persist_cache(&self.cache.lock().unwrap());
         if let Err(e) = result {
             log_warn!("saving the cache of {}: {e:#}", self.id);
         }
@@ -612,6 +610,9 @@ impl Runtime {
         match self.control.machine(&self.id).await {
             Ok(m) => {
                 anyhow::ensure!(m.id == self.id, "unexpected machine ID");
+                if m.state == "suspended" {
+                    self.recover_park(&m).await;
+                }
                 self.note(&m);
                 let p = power_of(&m.state, self.released());
                 if p == Power::Running {
@@ -825,10 +826,7 @@ impl Runtime {
             return Ok(true);
         }
         cache.deferred_commands.push(command.clone());
-        if let Err(e) = cache
-            .to_bytes()
-            .and_then(|b| super::store::write_private(&cache::cache_path(&self.dir), &b))
-        {
+        if let Err(e) = self.persist_cache(&cache) {
             cache.deferred_commands.pop();
             return Err(e);
         }
@@ -1148,6 +1146,9 @@ impl Runtime {
         if last_check.is_some_and(|t| t.elapsed() < self.tuning.busy_recheck) {
             return;
         }
+        if self.admission.try_write().is_err() {
+            return;
+        }
         let mark = self.activity();
         match self.capture().await {
             Ok(Captured::Done) => {}
@@ -1163,6 +1164,7 @@ impl Runtime {
             return;
         };
         let Ok(_drained) = self.admission.try_write() else {
+            *last_check = Some(Instant::now());
             return;
         };
         if self.activity() != mark || self.power() != Power::Running {

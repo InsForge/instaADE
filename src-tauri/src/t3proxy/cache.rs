@@ -78,9 +78,19 @@ pub struct Answer {
     pub asked: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPark {
+    pub id: String,
+    pub revision: i64,
+    pub key: String,
+    pub operation: Option<crate::api::Operation>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Cache {
+    pub pending_park: Option<PendingPark>,
     pub parked: Option<(String, i64)>,
     pub descriptor: Option<Value>,
     pub auth_session: Option<serde_json::Map<String, Value>>,
