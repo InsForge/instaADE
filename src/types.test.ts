@@ -18,6 +18,8 @@ describe("AppState fixture", () => {
         "t3",
         "ades",
         "sandboxes",
+        "presetScope",
+        "presets",
         "sizes",
         "sleepChoices",
         "snapshots",

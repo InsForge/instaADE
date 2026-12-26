@@ -272,6 +272,7 @@ pub fn run() {
             commands::sign_in,
             commands::sign_out,
             commands::switch_org,
+            commands::save_preset,
             commands::create_sandbox,
             commands::connect_sandbox,
             commands::dismiss_progress,

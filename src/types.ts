@@ -65,6 +65,15 @@ export interface SandboxView {
   role: SandboxRole | null;
 }
 
+export interface Preset {
+  id: string;
+  name: string;
+  source: "standard" | { snapshotId: string };
+  vcpus: number;
+  memMiB: number;
+  autoSuspendAfterSeconds: number;
+}
+
 export interface SizeChoice {
   vcpus: number;
   memMiB: number;
@@ -290,6 +299,8 @@ export interface AppState {
   t3: string | null;
   ades: AdeView[];
   sandboxes: SandboxView[];
+  presetScope: string | null;
+  presets: Preset[];
   sizes: SizeChoice[];
   sleepChoices: SleepChoice[];
   snapshots: SnapshotView[];

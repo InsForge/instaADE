@@ -30,7 +30,7 @@ pub struct Error {
 }
 
 impl Error {
-    fn local(code: &str, message: impl Into<String>, retryable: bool) -> Self {
+    pub(crate) fn local(code: &str, message: impl Into<String>, retryable: bool) -> Self {
         Error {
             status: 0,
             code: code.to_string(),

@@ -124,6 +124,8 @@
       "role": null
     }
   ],
+  "presetScope": null,
+  "presets": [],
   "sizes": [
     {
       "vcpus": 2,
