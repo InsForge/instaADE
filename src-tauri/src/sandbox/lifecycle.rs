@@ -41,6 +41,7 @@ async fn map_cooldown(client: &Client, id: &str, e: crate::api::Error) -> Sandbo
 pub async fn resume(
     client: &Client,
     ade: Ade,
+    grace: u16,
     id: &str,
     desktop_version: &str,
 ) -> Result<Option<SyncOutcome>, SandboxError> {
@@ -48,7 +49,9 @@ pub async fn resume(
     if !marked_ades(&machine.metadata).contains(&ade) {
         return Ok(None);
     }
-    sync(client, ade, id, desktop_version).await.map(Some)
+    sync(client, ade, grace, id, desktop_version)
+        .await
+        .map(Some)
 }
 
 /// Deletes the sandbox and waits for the operation. The client sends X-Confirm-Delete.
@@ -132,17 +135,20 @@ async fn run(
 pub async fn reinstall(
     client: &Client,
     ade: Ade,
+    grace: u16,
     id: &str,
     desktop_version: &str,
 ) -> Result<(), SandboxError> {
-    let (Some(version_script), Some(probe), Some(stop)) =
-        (ade.version_script(), ade.probe(), ade.stop_script())
-    else {
+    let (Some(version_script), Some(probe), Some(stop)) = (
+        ade.sandbox_version_script(grace),
+        ade.probe(),
+        ade.stop_script(),
+    ) else {
         return Err(SandboxError::NoReinstall(ade));
     };
     ensure_running(client, id).await?;
     // Never move a sandbox to an older version, so this stops before the probe, stop and setup.
-    let found = run(client, id, version_script, QUERY_TIMEOUT_SECS).await?;
+    let found = run(client, id, &version_script, QUERY_TIMEOUT_SECS).await?;
     if let (Ok(desktop), Some(Ok(remote))) = (
         semver::Version::parse(desktop_version),
         ade.parse_version(&found.stdout)
@@ -493,7 +499,7 @@ mod tests {
         .await;
         let current = format!("0.1.11\n{}\n", crate::ade::t3::setup_line());
         exec_mock(&server, VERSION, &current, "", 0, 1).await;
-        let d = resume(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = resume(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(
@@ -515,7 +521,7 @@ mod tests {
         exec_mock(&server, VERSION, "0.1.11\n", "", 0, 1).await;
         exec_mock(&server, r#""cmd":"set -eu\nprobe="#, "", "", 0, 1).await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
-        let d = resume(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = resume(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(
@@ -529,7 +535,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_machine(&server, "running", false, serde_json::json!({})).await;
         exec_mock(&server, "", "", "", 0, 0).await;
-        let d = resume(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = resume(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(d, None);
@@ -542,7 +548,7 @@ mod tests {
         mount_machine(&server, "running", false, md).await;
         let current = format!("0.1.11\n{}\n", crate::ade::t3::setup_line());
         exec_mock(&server, VERSION, &current, "", 0, 1).await;
-        let d = resume(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = resume(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert!(d.is_some(), "synced: the mark holds t3");
@@ -554,7 +560,7 @@ mod tests {
         let md = serde_json::json!({"instabox-bridge": "cmux", "instabox-ades": "cmux"});
         mount_machine(&server, "running", false, md).await;
         exec_mock(&server, "", "", "", 0, 0).await;
-        let d = resume(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = resume(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(d, None);
@@ -563,7 +569,7 @@ mod tests {
     #[tokio::test]
     async fn cmux_has_nothing_to_reinstall_and_makes_no_request() {
         let server = MockServer::start().await;
-        let e = reinstall(&client(&server), Ade::Cmux, "m1", "0.64.25")
+        let e = reinstall(&client(&server), Ade::Cmux, 300, "m1", "0.64.25")
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::NoReinstall(Ade::Cmux));
@@ -590,7 +596,7 @@ mod tests {
         .await;
         exec_mock(&server, STOP, "", "", 0, 0).await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
-        let e = reinstall(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = reinstall(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::AdeBusy(Ade::T3));
@@ -604,7 +610,7 @@ mod tests {
         exec_mock(&server, PROBE, "garbage", "", 0, 1).await;
         exec_mock(&server, STOP, "", "", 0, 0).await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
-        let e = reinstall(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = reinstall(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::AdeBusy(Ade::T3));
@@ -623,7 +629,7 @@ mod tests {
     #[tokio::test]
     async fn reinstall_stops_then_runs_setup_in_order() {
         let server = reinstall_server(0, "").await;
-        reinstall(&client(&server), Ade::T3, "m1", "0.1.11")
+        reinstall(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         let bodies: Vec<String> = server
@@ -650,7 +656,7 @@ mod tests {
         exec_mock(&server, PROBE, "", "", 0, 0).await;
         exec_mock(&server, STOP, "", "", 0, 0).await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
-        let e = reinstall(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = reinstall(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::NewerThanDesktop(Ade::T3));
@@ -664,7 +670,7 @@ mod tests {
     #[tokio::test]
     async fn reinstall_setup_busy_exit_is_t3_busy() {
         let server = reinstall_server(3, "busy").await;
-        let e = reinstall(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = reinstall(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::AdeBusy(Ade::T3));
@@ -686,7 +692,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let e = reinstall(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = reinstall(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         assert_eq!(
@@ -705,7 +711,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let server = reinstall_server(1, &stderr).await;
-        let e = reinstall(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = reinstall(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         let SandboxError::Setup {

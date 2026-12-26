@@ -37,7 +37,7 @@ use crate::sandbox::view::{
     self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template,
 };
 use crate::sandbox::{self, SandboxError, connect, lifecycle};
-use crate::settings::SettingsStore;
+use crate::settings::{DEFAULT_T3_GRACE, SettingsStore};
 use crate::ssh::{self, Kind, SshTokenStore};
 use crate::ssh_config;
 use crate::t3proxy;
@@ -530,6 +530,7 @@ pub struct AppState {
     /// the UI shows neither the sign-in nor the list. Any account change ends it too.
     pub starting: bool,
     pub login: Option<String>,
+    pub user_id: Option<i64>,
     /// The code to match on the sign-in page, while a sign-in waits.
     pub sign_in_code: Option<String>,
     pub orgs: Vec<OrgView>,
@@ -994,6 +995,7 @@ impl AppState {
             .map(|o| o.tier.clone())
             .unwrap_or_default();
         self.login = Some(me.login.clone());
+        self.user_id = Some(me.user_id);
         self.orgs = orgs
             .iter()
             .map(|o| OrgView {
@@ -2732,7 +2734,14 @@ impl Core {
             return;
         };
         for id in &job.ids {
-            let r = sandbox::sync::sync(&client, job.ade, id, &job.version).await;
+            let r = sandbox::sync::sync(
+                &client,
+                job.ade,
+                self.t3_grace_for(job.account, id),
+                id,
+                &job.version,
+            )
+            .await;
             self.record_sync(id, &job.version, r.as_ref().ok(), job.account);
         }
     }
@@ -2828,6 +2837,55 @@ impl Core {
             Some(Changed { error: Some(e), .. }) => Err(ErrorView::other(e)),
             _ => Ok(()),
         }
+    }
+
+    fn t3_settings(&self, user: i64, org: &str) -> Res<(&dyn SettingsStore, u64)> {
+        let (_, account, current) =
+            self.signed_in_with(|i| i.state.user_id == Some(user) && i.selects(org))?;
+        if !current {
+            return Err(account_changed());
+        }
+        let store = self
+            .settings
+            .get()
+            .ok_or_else(|| ErrorView::other("Settings unavailable"))?;
+        Ok((store.as_ref(), account))
+    }
+
+    pub fn get_t3_probe_grace(&self, user: i64, org: &str) -> Res<u16> {
+        let (store, _) = self.t3_settings(user, org)?;
+        store.t3_probe_grace(user, org).map_err(ErrorView::other)
+    }
+
+    pub fn set_t3_probe_grace(self: &Arc<Self>, user: i64, org: &str, seconds: u16) -> Res<()> {
+        let (store, account) = self.t3_settings(user, org)?;
+        store
+            .set_t3_probe_grace(user, org, seconds, &self.gate(account))
+            .map_err(ErrorView::other)?;
+        self.read_in(account, |_| ()).ok_or_else(account_changed)
+    }
+
+    pub fn t3_grace_for_org(&self, account: u64, org: &str) -> u16 {
+        let user = self
+            .read_in(account, |i| i.data.me.as_ref().map(|me| me.user_id))
+            .flatten();
+        let (Some(user), Some(store)) = (user, self.settings.get()) else {
+            return DEFAULT_T3_GRACE;
+        };
+        store.t3_probe_grace(user, org).unwrap_or(DEFAULT_T3_GRACE)
+    }
+
+    pub fn t3_grace_for(&self, account: u64, id: &str) -> u16 {
+        let org = self
+            .read_in(account, |i| {
+                i.data
+                    .machines
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.org_id.clone())
+            })
+            .flatten();
+        org.map_or(DEFAULT_T3_GRACE, |org| self.t3_grace_for_org(account, &org))
     }
 
     pub fn switch_org(&self, org_id: &str) -> Res<()> {
@@ -2930,7 +2988,17 @@ impl Core {
             let out = self.finish_create(r, id, account).await;
             return self.unless_deleted(account, id, out);
         };
-        let r = connect::create_and_connect(&client, ade, &req, &version, &progress).await;
+        let r = connect::create_and_connect(
+            &client,
+            ade,
+            req.org_id
+                .as_deref()
+                .map_or(DEFAULT_T3_GRACE, |org| self.t3_grace_for_org(account, org)),
+            &req,
+            &version,
+            &progress,
+        )
+        .await;
         let id = made.get().map(String::as_str);
         let out = self
             .finish_connect(ade, id, r, &version, account, in_app)
@@ -2983,8 +3051,15 @@ impl Core {
             Some(ade),
             account,
         );
-        let r =
-            connect::connect_existing(&client, ade, id, &version, self.progress_cb(account)).await;
+        let r = connect::connect_existing(
+            &client,
+            ade,
+            self.t3_grace_for(account, id),
+            id,
+            &version,
+            self.progress_cb(account),
+        )
+        .await;
         self.finish_connect(ade, Some(id), r, &version, account, in_app)
             .await
     }
@@ -3156,7 +3231,14 @@ impl Core {
                 .await
                 .map_err(ErrorView::from)?;
             if let Some(v) = &version {
-                let (out, pairing) = sandbox::sync::sync_before_pairing(&client, ade, id, v).await;
+                let (out, pairing) = sandbox::sync::sync_before_pairing(
+                    &client,
+                    ade,
+                    self.t3_grace_for(account, id),
+                    id,
+                    v,
+                )
+                .await;
                 self.record_sync(id, v, out.as_ref().ok(), account);
                 // A sandbox whose old setup would refuse this pairing is not paired: T3 Code
                 // would only show "credential invalid".
@@ -4307,9 +4389,14 @@ impl Core {
                 // T3 Code pairs with the sandbox's local proxy. The proxy pairs with
                 // T3 there with DPoP, which needs the current setup just as T3 Code would: the
                 // same sync first, the same errors.
-                connect::ready_for_pairing_again(&client, ade, id, desktop.as_deref(), |v, out| {
-                    self.record_sync(id, v, out, account)
-                })
+                connect::ready_for_pairing_again(
+                    &client,
+                    ade,
+                    self.t3_grace_for(account, id),
+                    id,
+                    desktop.as_deref(),
+                    |v, out| self.record_sync(id, v, out, account),
+                )
                 .await
                 .map_err(ErrorView::from)?;
                 let link = self.proxy_pair_link(&hub, &client, id, account).await?;
@@ -4318,9 +4405,14 @@ impl Core {
                 }
                 link
             } else {
-                let link = connect::pair_again(&client, ade, id, desktop.as_deref(), |v, out| {
-                    self.record_sync(id, v, out, account)
-                })
+                let link = connect::pair_again(
+                    &client,
+                    ade,
+                    self.t3_grace_for(account, id),
+                    id,
+                    desktop.as_deref(),
+                    |v, out| self.record_sync(id, v, out, account),
+                )
                 .await
                 .map_err(ErrorView::from)?;
                 self.t3_paired_directly(ade, id).await;
@@ -5199,7 +5291,7 @@ impl Core {
         let r = async {
             match &sync {
                 Some((ade, v)) => {
-                    let o = lifecycle::resume(&client, *ade, id, v)
+                    let o = lifecycle::resume(&client, *ade, self.t3_grace_for(account, id), id, v)
                         .await
                         .map_err(ErrorView::from)?;
                     if let Some(o) = o {
@@ -5571,7 +5663,7 @@ impl Core {
         let r = async {
             let ade = self.ade_for(id, ade)?;
             let v = self.desktop_version(ade).await?;
-            lifecycle::reinstall(&client, ade, id, &v)
+            lifecycle::reinstall(&client, ade, self.t3_grace_for(account, id), id, &v)
                 .await
                 .map_err(ErrorView::from)?;
             self.record_version(id, &v, account);
@@ -6562,6 +6654,7 @@ mod tests {
             "signedIn",
             "starting",
             "login",
+            "userId",
             "signInCode",
             "orgs",
             "orgId",
@@ -6910,6 +7003,50 @@ mod tests {
             .await;
         let base = Url::parse(&server.uri()).unwrap();
         (server, base)
+    }
+
+    #[test]
+    fn t3_grace_follows_the_machine_workspace_and_rejects_stale_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"future":1,"t3":{"other":true}}"#).unwrap();
+        let core = core_with(Arc::new(MemoryConnectedStore::default()));
+        let store = Arc::new(crate::settings::FileSettings::new(file.clone()));
+        core.set_settings(store.clone());
+        let base = Url::parse("http://127.0.0.1:9/").unwrap();
+        sign_in_as(&core, &base, 7);
+        core.update(|i| {
+            i.data = data();
+            i.rebuild();
+        });
+        let account = core.account();
+        assert_eq!(core.get_t3_probe_grace(7, "org-me").unwrap(), 300);
+        core.set_t3_probe_grace(7, "org-me", 0).unwrap();
+        core.switch_org("org-team").unwrap();
+        assert!(core.set_t3_probe_grace(7, "org-me", 45).is_err());
+        assert!(core.set_t3_probe_grace(8, "org-team", 45).is_err());
+        core.set_t3_probe_grace(7, "org-team", 1800).unwrap();
+        assert!(core.set_t3_probe_grace(7, "org-team", 1801).is_err());
+        assert_eq!(core.t3_grace_for(account, "a"), 0);
+        assert_eq!(core.t3_grace_for(account, "b"), 1800);
+        sign_in_as(&core, &base, 8);
+        core.update(|i| i.rebuild());
+        assert_eq!(core.get_t3_probe_grace(8, "org-me").unwrap(), 300);
+        core.set_t3_probe_grace(8, "org-me", 60).unwrap();
+        assert_eq!(core.t3_grace_for_org(account, "org-me"), 300);
+        store
+            .set_t3_probe_grace(7, "org-me", 90, &core.gate(account))
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "future":1, "t3":{"other":true,"probeGraceSeconds":{
+                    "7":{"org-me":0, "org-team":1800}, "8":{"org-me":60}
+                }}
+            })
+        );
     }
 
     fn sign_in_as(core: &Arc<Core>, base: &Url, user_id: i64) {

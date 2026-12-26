@@ -145,6 +145,7 @@ let state: AppState = {
   ]) as SandboxView[],
 };
 if (!newUser) state = { ...state, sandboxes: [...state.sandboxes, ...filler(state.sandboxes.length)] };
+const probeGrace = new Map<string, number>();
 const listeners = new Set<(s: AppState) => void>();
 /** The ADE the switcher picks, as the app last said (`set_screen`); null: No ADE. */
 let picked: AdeId | null = null;
@@ -336,6 +337,20 @@ export async function invokePreview(command: string, args: Record<string, unknow
   const patchSandbox = (patch: Partial<SandboxView>) => setSandbox(String(args.id), patch);
   switch (command) {
     case "get_state": return structuredClone(state);
+    case "get_t3_probe_grace":
+    case "set_t3_probe_grace": {
+      if (!state.signedIn || state.userId == null || !state.orgId || args.userId !== state.userId || args.orgId !== state.orgId) {
+        throw { kind: "other", message: "The active workspace changed." };
+      }
+      const key = `${state.userId}:${state.orgId}`;
+      if (command === "get_t3_probe_grace") return probeGrace.get(key) ?? 300;
+      const seconds = args.seconds;
+      if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 0 || seconds > 1800) {
+        throw { kind: "other", message: "Enter 0–1800 whole seconds." };
+      }
+      probeGrace.set(key, seconds);
+      return undefined;
+    }
     case "agent_status": return false;
     // GitHub: a running sandbox checked for the first time is signed out.
     case "github_status": {

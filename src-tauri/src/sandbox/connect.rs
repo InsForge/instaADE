@@ -127,12 +127,13 @@ async fn check_free_limit(client: &Client, org_id: Option<&str>) -> Result<(), S
 pub async fn create_and_connect(
     client: &Client,
     ade: Ade,
+    grace: u16,
     req: &NewSandbox,
     desktop_version: &str,
     progress: impl Fn(Step),
 ) -> Result<Connected, SandboxError> {
     let id = create(client, req, &progress).await?;
-    install_and_pair(client, ade, &id, desktop_version, &progress).await
+    install_and_pair(client, ade, grace, &id, desktop_version, &progress).await
 }
 
 /// Creates a sandbox with no ADE and waits until it runs. Returns its id.
@@ -169,6 +170,7 @@ pub async fn create(
 pub async fn connect_existing(
     client: &Client,
     ade: Ade,
+    grace: u16,
     machine_id: &str,
     desktop_version: &str,
     progress: impl Fn(Step),
@@ -177,7 +179,7 @@ pub async fn connect_existing(
         progress(Step::Waking);
     }
     ensure_running(client, machine_id).await?;
-    install_and_pair(client, ade, machine_id, desktop_version, &progress).await
+    install_and_pair(client, ade, grace, machine_id, desktop_version, &progress).await
 }
 
 /// Writes `ade` into the sandbox's mark, next to any ADE already there.
@@ -196,6 +198,7 @@ async fn mark_connected(client: &Client, ade: Ade, id: &str) -> Result<(), Sandb
 async fn install_and_pair(
     client: &Client,
     ade: Ade,
+    grace: u16,
     id: &str,
     desktop_version: &str,
     progress: &impl Fn(Step),
@@ -217,13 +220,13 @@ async fn install_and_pair(
         return install(client, ade, id, desktop_version, progress).await;
     }
     // Never move a sandbox to an older version: when it is ahead of the desktop, only pair.
-    let found = match ade.version_script() {
+    let found = match ade.sandbox_version_script(grace) {
         Some(script) => {
             client
                 .exec(
                     id,
                     &ExecRequest {
-                        cmd: script.to_string(),
+                        cmd: script,
                         timeout_seconds: Some(30),
                         ..Default::default()
                     },
@@ -535,11 +538,12 @@ pub async fn pair_link(client: &Client, ade: Ade, id: &str) -> Result<String, Sa
 pub async fn pair_again(
     client: &Client,
     ade: Ade,
+    grace: u16,
     id: &str,
     desktop: Option<&str>,
     synced: impl FnOnce(&str, Option<&SyncOutcome>),
 ) -> Result<String, SandboxError> {
-    ready_for_pairing_again(client, ade, id, desktop, synced).await?;
+    ready_for_pairing_again(client, ade, grace, id, desktop, synced).await?;
     pair_link(client, ade, id).await
 }
 
@@ -548,13 +552,14 @@ pub async fn pair_again(
 pub async fn ready_for_pairing_again(
     client: &Client,
     ade: Ade,
+    grace: u16,
     id: &str,
     desktop: Option<&str>,
     synced: impl FnOnce(&str, Option<&SyncOutcome>),
 ) -> Result<(), SandboxError> {
     ensure_running(client, id).await?;
     if let Some(v) = desktop
-        && let Some((out, pairing)) = sync_if_pairing_needs_it(client, ade, id, v).await
+        && let Some((out, pairing)) = sync_if_pairing_needs_it(client, ade, grace, id, v).await
     {
         synced(v, out.as_ref().ok());
         pairing?;
@@ -739,7 +744,7 @@ mod tests {
         .await;
         tail(&server, ok_setup(), serde_json::json!({})).await;
         let steps = Mutex::new(Vec::new());
-        let out = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |s| {
+        let out = create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |s| {
             steps.lock().unwrap().push(s)
         })
         .await
@@ -864,7 +869,7 @@ mod tests {
         let current = format!("t3 v99.0.0\n{}\n", crate::ade::t3::setup_line());
         running_with_remote(&server, &current, ok_setup(), 0).await;
         refresh_mock(&server, ok_setup(), 0).await;
-        let out = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |_| {})
+        let out = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |_| {})
             .await
             .unwrap();
         assert!(out.link.unwrap().starts_with("t3code://pair?pairingUrl="));
@@ -877,7 +882,7 @@ mod tests {
         let server = MockServer::start().await;
         running_with_remote(&server, "t3 v99.0.0\n", ok_setup(), 0).await;
         refresh_mock(&server, ok_setup(), 1).await;
-        let out = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |_| {})
+        let out = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |_| {})
             .await
             .unwrap();
         assert!(out.link.unwrap().starts_with("t3code://pair?pairingUrl="));
@@ -914,7 +919,7 @@ mod tests {
         )
         .await;
         let steps = Mutex::new(Vec::new());
-        let e = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |s| {
+        let e = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |s| {
             steps.lock().unwrap().push(s)
         })
         .await
@@ -944,7 +949,7 @@ mod tests {
         let server = MockServer::start().await;
         running_with_remote(&server, "t3 v99.0.0\n", ok_setup(), 0).await;
         refresh_mock(&server, exec_answer(1, "boom", false), 1).await;
-        let e = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |_| {})
+        let e = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |_| {})
             .await
             .unwrap_err();
         assert_eq!(
@@ -963,7 +968,7 @@ mod tests {
     async fn older_remote_t3_runs_setup() {
         let server = MockServer::start().await;
         running_with_remote(&server, "t3 v9.0.0\n", ok_setup(), 1).await;
-        let out = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |_| {})
+        let out = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |_| {})
             .await
             .unwrap();
         assert_eq!(
@@ -986,7 +991,7 @@ mod tests {
         let current = format!("t3 v9.0.0\n{}\n", crate::ade::t3::setup_line());
         running_with_remote(&server, &current, exec_answer(3, "busy", false), 1).await;
         let steps = Mutex::new(Vec::new());
-        let out = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |s| {
+        let out = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |s| {
             steps.lock().unwrap().push(s)
         })
         .await
@@ -1043,7 +1048,7 @@ mod tests {
     async fn a_busy_t3_at_the_desktop_version_whose_old_setup_refuses_dpop_is_not_paired() {
         let server = MockServer::start().await;
         running_with_old_setup(&server, "t3 v0.1.12\n", "0.1.12", 3).await;
-        let e = connect_existing(&client(&server), Ade::T3, "m1", "0.1.12", |_| {})
+        let e = connect_existing(&client(&server), Ade::T3, 300, "m1", "0.1.12", |_| {})
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::AdeBusy(Ade::T3));
@@ -1056,7 +1061,7 @@ mod tests {
         for (found, update_pending) in [("t3 v0.1.10\n", true), ("t3 v0.1.12\n", false)] {
             let server = MockServer::start().await;
             running_with_old_setup(&server, found, "0.1.10", 3).await;
-            let out = connect_existing(&client(&server), Ade::T3, "m1", "0.1.10", |_| {})
+            let out = connect_existing(&client(&server), Ade::T3, 300, "m1", "0.1.10", |_| {})
                 .await
                 .unwrap();
             assert!(out.link.unwrap().starts_with("t3code://pair?pairingUrl="));
@@ -1073,7 +1078,7 @@ mod tests {
         for answer in [3, 1] {
             let server = MockServer::start().await;
             running_with_old_setup(&server, "t3 v0.1.12\n", "0.1.10", answer).await;
-            let out = connect_existing(&client(&server), Ade::T3, "m1", "0.1.10", |_| {})
+            let out = connect_existing(&client(&server), Ade::T3, 300, "m1", "0.1.10", |_| {})
                 .await
                 .unwrap();
             assert!(out.link.unwrap().starts_with("t3code://pair?pairingUrl="));
@@ -1098,7 +1103,7 @@ mod tests {
         // The setup a sandbox that is not ahead always got: its failure stops the connect.
         let server = MockServer::start().await;
         running_with_old_setup(&server, "t3 v0.1.10\n", "0.1.10", 1).await;
-        let e = connect_existing(&client(&server), Ade::T3, "m1", "0.1.10", |_| {})
+        let e = connect_existing(&client(&server), Ade::T3, 300, "m1", "0.1.10", |_| {})
             .await
             .unwrap_err();
         assert_eq!(
@@ -1115,7 +1120,7 @@ mod tests {
     async fn a_timed_out_setup_says_so() {
         let server = MockServer::start().await;
         running_with_remote(&server, "", exec_answer(124, "", true), 1).await;
-        let e = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |_| {})
+        let e = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |_| {})
             .await
             .unwrap_err();
         assert_eq!(
@@ -1168,9 +1173,14 @@ mod tests {
         Vec<String>,
     ) {
         let synced = Mutex::new(None);
-        let r = pair_again(&client(server), Ade::T3, "m1", Some(desktop), |v, out| {
-            *synced.lock().unwrap() = Some((v.to_string(), out.map(|o| o.decision)))
-        })
+        let r = pair_again(
+            &client(server),
+            Ade::T3,
+            300,
+            "m1",
+            Some(desktop),
+            |v, out| *synced.lock().unwrap() = Some((v.to_string(), out.map(|o| o.decision))),
+        )
         .await;
         let execs = server
             .received_requests()
@@ -1244,7 +1254,7 @@ mod tests {
         let server = MockServer::start().await;
         running_with_remote(&server, "t3 v9.9.9\n", ok_setup(), 0).await;
         // No desktop version known: nothing to check, so no version script either.
-        let link = pair_again(&client(&server), Ade::T3, "m1", None, |_, _| {
+        let link = pair_again(&client(&server), Ade::T3, 300, "m1", None, |_, _| {
             panic!("synced")
         })
         .await
@@ -1283,7 +1293,7 @@ mod tests {
         )
         .await;
         tail(&server, ok_setup(), serde_json::json!({})).await;
-        let out = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |_| {})
+        let out = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |_| {})
             .await
             .unwrap();
         assert_eq!(out.machine_id, "m1");
@@ -1316,7 +1326,7 @@ mod tests {
             serde_json::json!({}),
         )
         .await;
-        let e = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
+        let e = create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |_| {})
             .await
             .unwrap_err();
         match e {
@@ -1355,7 +1365,7 @@ mod tests {
             serde_json::json!({}),
         )
         .await;
-        let e = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
+        let e = create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |_| {})
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::AdeBusy(Ade::T3));
@@ -1383,7 +1393,7 @@ mod tests {
             )),
         )
         .await;
-        let e = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
+        let e = create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |_| {})
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::FreeLimit);
@@ -1421,7 +1431,7 @@ mod tests {
         )
         .await;
         tail(&server, ok_setup(), serde_json::json!({})).await;
-        create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
+        create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |_| {})
             .await
             .unwrap();
     }
@@ -1450,7 +1460,7 @@ mod tests {
             ),
         )
         .await;
-        let e = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |_| {})
+        let e = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |_| {})
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::Cooldown { minutes: 7 });
@@ -1480,7 +1490,7 @@ mod tests {
             ),
         )
         .await;
-        let e = connect_existing(&client(&server), Ade::T3, "m1", "9.9.9", |_| {})
+        let e = connect_existing(&client(&server), Ade::T3, 300, "m1", "9.9.9", |_| {})
             .await
             .unwrap_err();
         assert_eq!(e, SandboxError::Cooldown { minutes: 2 });
@@ -1498,7 +1508,7 @@ mod tests {
         )
         .await;
         tail(&server, ok_setup(), serde_json::json!({"a": "1"})).await;
-        create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
+        create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |_| {})
             .await
             .unwrap();
         let reqs = server.received_requests().await.unwrap();
@@ -1525,7 +1535,7 @@ mod tests {
         tail(&server, ok_setup(), serde_json::json!({})).await;
         let mut r = req();
         r.source = Source::Snapshot("snap1".into());
-        create_and_connect(&client(&server), Ade::T3, &r, "9.9.9", |_| {})
+        create_and_connect(&client(&server), Ade::T3, 300, &r, "9.9.9", |_| {})
             .await
             .unwrap();
         let reqs = server.received_requests().await.unwrap();
@@ -1586,7 +1596,7 @@ mod tests {
         )
         .await;
         tail(&server, ok_setup(), serde_json::json!({})).await;
-        create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
+        create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |_| {})
             .await
             .unwrap();
         let reqs = server.received_requests().await.unwrap();
@@ -1618,7 +1628,7 @@ mod tests {
         )
         .await;
         let seen = Mutex::new(Vec::new());
-        let _ = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |s| {
+        let _ = create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |s| {
             if let Step::Created(id) = &s {
                 seen.lock().unwrap().push(id.clone());
             }
@@ -1665,7 +1675,7 @@ mod tests {
         )
         .await;
         let steps = Mutex::new(Vec::new());
-        let out = connect_existing(&client(&server), Ade::Cmux, "m1", "0.64.25", |s| {
+        let out = connect_existing(&client(&server), Ade::Cmux, 300, "m1", "0.64.25", |s| {
             steps.lock().unwrap().push(s)
         })
         .await
@@ -1710,7 +1720,7 @@ mod tests {
     async fn a_failed_cmux_prep_leaves_no_mark() {
         let server = MockServer::start().await;
         running_for_prep(&server, serde_json::json!({}), 1).await;
-        let e = connect_existing(&client(&server), Ade::Cmux, "m1", "0.64.25", |_| {})
+        let e = connect_existing(&client(&server), Ade::Cmux, 300, "m1", "0.64.25", |_| {})
             .await
             .unwrap_err();
         assert_eq!(
@@ -1763,7 +1773,7 @@ mod tests {
         )
         .await;
         let steps = Mutex::new(Vec::new());
-        let out = connect_existing(&client(&server), Ade::Paseo, "m1", "0.17.4", |s| {
+        let out = connect_existing(&client(&server), Ade::Paseo, 300, "m1", "0.17.4", |s| {
             steps.lock().unwrap().push(s)
         })
         .await
@@ -1826,7 +1836,7 @@ mod tests {
         ] {
             let server = MockServer::start().await;
             running_for_paseo(&server, serde_json::json!({}), answer).await;
-            let e = connect_existing(&client(&server), Ade::Paseo, "m1", "0.17.4", |_| {})
+            let e = connect_existing(&client(&server), Ade::Paseo, 300, "m1", "0.17.4", |_| {})
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -1883,9 +1893,14 @@ mod tests {
         )
         .await;
         let steps = Mutex::new(Vec::new());
-        let out = connect_existing(&client(&server), Ade::Herdr, "m1", "OpenSSH 10.3p1", |s| {
-            steps.lock().unwrap().push(s)
-        })
+        let out = connect_existing(
+            &client(&server),
+            Ade::Herdr,
+            300,
+            "m1",
+            "OpenSSH 10.3p1",
+            |s| steps.lock().unwrap().push(s),
+        )
         .await
         .unwrap();
         // No link: the app opens a terminal. No version: it follows no desktop app.
@@ -1938,9 +1953,16 @@ mod tests {
         ] {
             let server = MockServer::start().await;
             running_for_herdr(&server, serde_json::json!({}), answer).await;
-            let e = connect_existing(&client(&server), Ade::Herdr, "m1", "OpenSSH 10.3p1", |_| {})
-                .await
-                .unwrap_err();
+            let e = connect_existing(
+                &client(&server),
+                Ade::Herdr,
+                300,
+                "m1",
+                "OpenSSH 10.3p1",
+                |_| {},
+            )
+            .await
+            .unwrap_err();
             assert_eq!(
                 e,
                 SandboxError::Setup {
@@ -1999,9 +2021,14 @@ mod tests {
         )
         .await;
         let steps = Mutex::new(Vec::new());
-        let out = connect_existing(&client(&server), Ade::Amp, "m1", "OpenSSH 10.3p1", |s| {
-            steps.lock().unwrap().push(s)
-        })
+        let out = connect_existing(
+            &client(&server),
+            Ade::Amp,
+            300,
+            "m1",
+            "OpenSSH 10.3p1",
+            |s| steps.lock().unwrap().push(s),
+        )
         .await
         .unwrap();
         // As for Herdr: no link, since the app opens a terminal, and no version.
@@ -2057,9 +2084,16 @@ mod tests {
         ] {
             let server = MockServer::start().await;
             running_for_amp(&server, serde_json::json!({}), answer).await;
-            let e = connect_existing(&client(&server), Ade::Amp, "m1", "OpenSSH 10.3p1", |_| {})
-                .await
-                .unwrap_err();
+            let e = connect_existing(
+                &client(&server),
+                Ade::Amp,
+                300,
+                "m1",
+                "OpenSSH 10.3p1",
+                |_| {},
+            )
+            .await
+            .unwrap_err();
             assert_eq!(
                 e,
                 SandboxError::Setup {
@@ -2121,7 +2155,7 @@ mod tests {
         )
         .await;
         let steps = Mutex::new(Vec::new());
-        let out = connect_existing(&client(&server), Ade::Paradev, "m1", "2.0.11", |s| {
+        let out = connect_existing(&client(&server), Ade::Paradev, 300, "m1", "2.0.11", |s| {
             steps.lock().unwrap().push(s)
         })
         .await
@@ -2167,7 +2201,7 @@ mod tests {
         ] {
             let server = MockServer::start().await;
             running_for_host(&server, serde_json::json!({}), stdout, 0).await;
-            let out = connect_existing(&client(&server), Ade::Paradev, "m1", "2.0.11", |_| {})
+            let out = connect_existing(&client(&server), Ade::Paradev, 300, "m1", "2.0.11", |_| {})
                 .await
                 .unwrap();
             assert_eq!(
@@ -2184,7 +2218,7 @@ mod tests {
     async fn a_failed_paradev_check_or_a_running_host_without_machine_id_marks_nothing() {
         let server = MockServer::start().await;
         running_for_host(&server, serde_json::json!({}), "", 2).await;
-        let e = connect_existing(&client(&server), Ade::Paradev, "m1", "2.0.11", |_| {})
+        let e = connect_existing(&client(&server), Ade::Paradev, 300, "m1", "2.0.11", |_| {})
             .await
             .unwrap_err();
         assert_eq!(
@@ -2204,7 +2238,7 @@ mod tests {
             0,
         )
         .await;
-        let e = connect_existing(&client(&server), Ade::Paradev, "m1", "2.0.11", |_| {})
+        let e = connect_existing(&client(&server), Ade::Paradev, 300, "m1", "2.0.11", |_| {})
             .await
             .unwrap_err();
         assert_eq!(
@@ -2338,7 +2372,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let e = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
+        let e = create_and_connect(&client(&server), Ade::T3, 300, &req(), "9.9.9", |_| {})
             .await
             .unwrap_err();
         assert!(matches!(e, SandboxError::Api(_)));

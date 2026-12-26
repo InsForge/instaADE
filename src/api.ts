@@ -23,6 +23,9 @@ export const onState = (cb: (s: AppState) => void) =>
 export const signIn = (provider: "github" | "google") => invoke<void>("sign_in", { provider });
 export const signOut = () => invoke<void>("sign_out");
 export const switchOrg = (orgId: string) => invoke<void>("switch_org", { orgId });
+export const getT3ProbeGrace = (userId: number, orgId: string) => invoke<number>("get_t3_probe_grace", { userId, orgId });
+export const setT3ProbeGrace = (userId: number, orgId: string, seconds: number) =>
+  invoke<void>("set_t3_probe_grace", { userId, orgId, seconds });
 export const createSandbox = (a: {
   name: string;
   snapshotId?: string;

@@ -282,6 +282,7 @@ export interface AppState {
    * neither the sign-in nor the list shows. */
   starting: boolean;
   login: string | null;
+  userId: number | null;
   signInCode: string | null;
   orgs: OrgView[];
   orgId: string | null;
