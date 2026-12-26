@@ -18,6 +18,7 @@ import {
   connectSandbox,
   createSandbox,
   deleteSandbox,
+  dismissCreate,
   dismissNextStep,
   getState,
   githubCancel,
@@ -164,6 +165,21 @@ test("preview: a fake GitHub sign-in shows a sample code, then a sample account 
     expect((await github(id))?.later).toBe(true);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+test("preview blocks case variants of an unconfirmed name even after dismissal", async () => {
+  window.history.replaceState(null, "", "/?pendingCreate=1");
+  try {
+    const [pending] = (await getState()).pendingCreates;
+    const request = { name: "Analytics", vcpus: 4, memMiB: 8192 };
+    const error = { kind: "other", message: "Creation is still unconfirmed for this name." };
+    await expect(createSandbox(request)).rejects.toEqual(error);
+    await dismissCreate(pending.id);
+    expect((await getState()).pendingCreates).toEqual([]);
+    await expect(createSandbox(request)).rejects.toEqual(error);
+  } finally {
+    window.history.replaceState(null, "", "/");
   }
 });
 

@@ -393,7 +393,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "pause": patchSandbox({ state: "paused" }); break;
     case "resume": patchSandbox({ state: "running" }); break;
     case "create_sandbox":
-      if (pending && state.orgId === fixture.orgId && args.name === pending.name) {
+      if (pending && state.orgId === fixture.orgId && String(args.name).toLowerCase() === pending.name.toLowerCase()) {
         throw { kind: "other", message: "Creation is still unconfirmed for this name." };
       }
       return previewCreate(args);

@@ -2907,17 +2907,26 @@ impl Core {
             let resolved = match op.state.as_str() {
                 "failed" => true,
                 "succeeded" if !op.machine_id.is_empty() => {
-                    let listed = self.read_in(account, |i| {
-                        i.data.machines.iter().any(|m| {
-                            m.id == op.machine_id && Some(&m.org_id) == i.state.org_id.as_ref()
-                        })
-                    }) == Some(true);
-                    listed
-                        || (op.machine.is_none()
-                            && client
-                                .machine(&op.machine_id)
-                                .await
-                                .is_err_and(|e| e.status == 404))
+                    let matches = |m: &Machine| {
+                        m.id == op.machine_id
+                            && entry
+                                .body
+                                .org_id
+                                .as_ref()
+                                .is_none_or(|org| m.org_id == *org)
+                    };
+                    let listed = self.read_in(account, |i| i.data.machines.iter().any(matches))
+                        == Some(true);
+                    if listed || op.machine.as_ref().is_some_and(matches) {
+                        true
+                    } else if op.machine.is_none() {
+                        match client.machine(&op.machine_id).await {
+                            Ok(machine) => matches(&machine),
+                            Err(e) => e.status == 404,
+                        }
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             };
@@ -2963,7 +2972,11 @@ impl Core {
             auto_suspend_after_seconds: e.body.auto_suspend_after_seconds,
             ade: e.ade,
         };
-        self.create_sandbox_now(args, Some(id)).await
+        let result = self.create_sandbox_now(args, Some(id)).await;
+        if e.ade.is_some() {
+            self.note_ade_error(account, &result);
+        }
+        result
     }
 
     pub fn switch_org(&self, org_id: &str) -> Res<()> {
@@ -9647,6 +9660,85 @@ mod tests {
                 .collect();
             assert_eq!(keys.len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn switching_ade_clears_an_app_error_from_retrying_a_create() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (server, base) = create_server().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .respond_with(ResponseTemplate::new(202))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let launch = |here| {
+            let app = cmux_core(&base, Arc::new(MemorySshStore::default()), here);
+            app.core
+                .pending
+                .path
+                .set(dir.path().join("requests.json"))
+                .unwrap();
+            app.core.update(|i| {
+                i.rebuild();
+                i.state.set_desktop(Ade::Cmux, Some("0.64.25".into()));
+            });
+            app
+        };
+        let first = launch(CmuxHere::Real);
+        first
+            .core
+            .create_sandbox(CreateArgs {
+                ade: Some(Ade::Cmux),
+                ..interrupted_args()
+            })
+            .await
+            .unwrap_err();
+        let id = first.core.state().pending_creates[0].id.clone();
+        drop(first);
+
+        let retry = launch(CmuxHere::Missing);
+        let err = retry.core.retry_create(&id).await.unwrap_err();
+        assert_eq!(err.message, Ade::Cmux.missing());
+        assert_eq!(retry.core.state().error, Some(err));
+        retry.core.ade_switched();
+        assert_eq!(retry.core.state().error, None);
+    }
+
+    #[tokio::test]
+    async fn a_known_create_recovers_without_an_organization_on_older_servers() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (server, base) = create_server().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/operations/op1"))
+            .respond_with(ResponseTemplate::new(200))
+            .with_priority(1)
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let launch = || {
+            let core = restarted(&base, &dir.path().join("requests.json"), 7);
+            core.update(|i| {
+                i.data.me.as_mut().unwrap().org = None;
+                i.rebuild();
+            });
+            assert!(core.state().org_id.is_none());
+            core
+        };
+        let first = launch();
+        first.create_sandbox(interrupted_args()).await.unwrap_err();
+        assert_eq!(first.state().pending_creates.len(), 1);
+        drop(first);
+        let owner = launch();
+        owner.refresh(false).await;
+        assert_eq!(owner.state().sandboxes[0].id, "m1");
+        assert!(owner.state().pending_creates.is_empty());
     }
 
     #[tokio::test]

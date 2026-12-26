@@ -132,10 +132,9 @@ pub fn run() {
                     .unwrap_or_default()
                     .join("settings.json"),
             )));
-            let _ = core
-                .pending
-                .path
-                .set(handle.path().app_config_dir()?.join("pending-creates.json"));
+            if let Ok(dir) = handle.path().app_config_dir() {
+                let _ = core.pending.path.set(dir.join("pending-creates.json"));
+            }
             let release = !cfg!(debug_assertions);
             // On macOS 13 and later, a LaunchAgent an older build wrote becomes the app's own
             // login item.
