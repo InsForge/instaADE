@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    io::ErrorKind,
     num::NonZeroU32,
     os::unix::net::SocketAddr,
     path::PathBuf,
@@ -10,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::UnixStream,
-    time::{Instant, timeout},
+    time::{Instant, timeout_at},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -148,7 +149,6 @@ impl Router {
         project_id: &str,
         caller: &str,
     ) -> Result<(), Error> {
-        self.revoke(allocation_id);
         if [allocation_id, project_id, caller]
             .iter()
             .any(|s| s.trim().is_empty())
@@ -228,19 +228,29 @@ impl Router {
         }))
         .map_err(|_| Error::InvalidRequest)?;
         frame.push(b'\n');
-        let socket = timeout(Duration::from_secs(2), async {
+        let deadline = (Instant::now() + Duration::from_secs(2)).min(grant.expires);
+        let delivery = timeout_at(deadline, async {
             let socket = UnixStream::connect(&route.local_socket).await?;
-            socket.writable().await?;
-            Ok::<_, std::io::Error>(socket)
+            let mut remaining = frame.as_slice();
+            while !remaining.is_empty() {
+                socket.writable().await?;
+                if Instant::now() >= deadline {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                match socket.try_write(remaining) {
+                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
         })
-        .await
-        .map_err(|_| Error::Unavailable)?
-        .map_err(|_| Error::Unavailable)?;
-        if Instant::now() >= grant.expires {
-            return Err(Error::Denied);
-        }
-        if socket.try_write(&frame).ok() != Some(frame.len()) {
-            return Err(Error::Unavailable);
+        .await;
+        match delivery {
+            Ok(Ok(())) => {}
+            _ if Instant::now() >= grant.expires => return Err(Error::Denied),
+            _ => return Err(Error::Unavailable),
         }
         route.deliveries.push_back(Instant::now());
         Ok(())

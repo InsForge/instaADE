@@ -143,3 +143,33 @@ fn settings_fail_closed_before_issuing_grants() {
         ));
     }
 }
+
+#[tokio::test]
+async fn rejected_rotation_preserves_the_active_grant() {
+    let (_dir, listener, mut router) = adapter();
+    let grant = router.grant("slot", "build", ReportProgress, TTL).unwrap();
+    assert_eq!(router.rotate("slot", "mobile", " "), Err(Error::Denied));
+    router.forward("worker", &grant, PROGRESS).await.unwrap();
+    assert_eq!(delivery(&listener)["context"]["projectId"], "web");
+}
+
+#[tokio::test]
+async fn backpressure_preserves_the_complete_frame_and_charges_once() {
+    let (_dir, listener, mut router) = adapter();
+    let caller = "x".repeat(2 * 1024 * 1024);
+    router.rotate("slot", "web", &caller).unwrap();
+    let grant = router.grant("slot", "build", ReportProgress, TTL).unwrap();
+    listener.set_nonblocking(false).unwrap();
+    let reader = std::thread::spawn(move || delivery(&listener));
+    router.forward(&caller, &grant, PROGRESS).await.unwrap();
+    let frame = reader.join().unwrap();
+    assert_eq!(
+        frame["context"]["caller"].as_str().unwrap().len(),
+        caller.len()
+    );
+    assert_eq!(frame["request"]["message"], "building");
+    assert_eq!(
+        router.forward(&caller, &grant, PROGRESS).await,
+        Err(Error::RateLimited)
+    );
+}
