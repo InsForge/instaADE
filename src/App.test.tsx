@@ -313,9 +313,9 @@ test("the menu of a running, connected sandbox", async () => {
   expect(document.activeElement?.textContent).toBe("Pair again");
 });
 
-test("the T3 menu waits for the route before Enter can open the sandbox", async () => {
+test.each(["org-me", null])("the T3 menu waits for the route before Enter can open the sandbox (workspace %s)", async (orgId) => {
   let finish!: (value: unknown) => void;
-  show({}, [{}], { t3_proxy: () => new Promise((resolve) => { finish = resolve; }) });
+  show({ orgId }, [{}], { t3_proxy: () => new Promise((resolve) => { finish = resolve; }) });
   await screen.findByText("dev-1");
   await openMenu("dev-1");
   const menu = within(screen.getByRole("menu"));
@@ -324,6 +324,8 @@ test("the T3 menu waits for the route before Enter can open the sandbox", async 
   expect((menu.getByRole("menuitem", { name: "Pair again" }) as HTMLButtonElement).disabled).toBe(true);
   await userEvent.keyboard("{Enter}");
   expect(calls("pause")).toHaveLength(0);
+  expect(calls("open_in_t3")).toHaveLength(0);
+  expect(invoke).toHaveBeenCalledWith("t3_proxy", { account: 1, org: orgId, id: "a" });
   await act(async () => finish({ proxy: true, reason: "paired", mode: "tested", fromEnv: false }));
   expect(menu.getByText(/already uses this local address/)).toBeTruthy();
   expect(document.activeElement).toBe(open);
