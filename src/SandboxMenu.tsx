@@ -3,6 +3,7 @@ import type { KeyboardEvent, ReactNode } from "react";
 import { openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
+import { T3Pairing, useSandboxPairing } from "./T3Proxy";
 import { threadUrl } from "./AmpOrbs";
 import { BUSY, copyText, isAsleep, isFree, openExternal } from "./common";
 import type { Run } from "./common";
@@ -47,6 +48,14 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
   const focused = useRef(false);
+  // Plain Instabox has no ADE actions. T3 pairs from this computer: Pair again and Reinstall
+  // need that pairing; cmux has neither.
+  // Amp runs the sandboxes of Amp orbs: no ADE, power, size, auto sleep or delete here.
+  const ade = mode === "instabox" || s.role ? null : mode;
+  const thread = s.role === "ampOrb" ? threadUrl(s.name) : null;
+  const has = !!ade && hasAde(s, ade);
+  const paired = !!ade && pairs(ade) && has && s.connected;
+  const { desktop, decision, waitingForProxy } = useSandboxPairing(state, s, ade === "t3");
 
   const close = (refocus: boolean) => {
     onClose();
@@ -77,14 +86,16 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
     }
     const right = Math.max(EDGE, c.right - a.right - container.clientLeft);
     setPos((p) => (p && p.top === top && p.right === right ? p : { top, right }));
-  }, [anchor, container, sub, confirmDelete]);
+  }, [anchor, container, sub, confirmDelete, decision]);
 
   useEffect(() => {
-    if (pos && !focused.current) {
+    if (!pos) return;
+    if (!focused.current) {
       focused.current = true;
-      items()[0]?.focus();
+      ref.current?.focus();
     }
-  }, [pos]);
+    if (!waitingForProxy && document.activeElement === ref.current) items()[0]?.focus();
+  }, [pos, waitingForProxy]);
 
   useEffect(() => {
     const down = (e: Event) => {
@@ -128,13 +139,6 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
 
   const busy = BUSY.includes(s.state);
   const free = isFree(s, state.tier);
-  // Plain Instabox has no ADE actions. T3 pairs from this computer: Pair again and Reinstall
-  // need that pairing; cmux has neither.
-  // Amp runs the sandboxes of Amp orbs: no ADE, power, size, auto sleep or delete here.
-  const ade = mode === "instabox" || s.role ? null : mode;
-  const thread = s.role === "ampOrb" ? threadUrl(s.name) : null;
-  const has = !!ade && hasAde(s, ade);
-  const paired = !!ade && pairs(ade) && has && s.connected;
   const copySsh = () => {
     close(true);
     // The command is asked for only now: each new one may mint a 30-day token.
@@ -161,14 +165,16 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
     <div
       ref={ref}
       role="menu"
+      tabIndex={-1}
       aria-label={`${s.name} actions`}
       className="menu"
       style={pos ? { top: pos.top, right: pos.right } : { top: 0, right: EDGE, visibility: "hidden" }}
       onKeyDown={onKeyDown}
     >
+      {ade === "t3" && <T3Pairing decision={decision} desktop={desktop} />}
       {ade && (
         <Item
-          disabled={busy}
+          disabled={busy || waitingForProxy}
           onClick={() => {
             close(true);
             (has ? onOpen : onConnect)(s.id, ade);
@@ -177,7 +183,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           {has ? "Open in" : "Install"} {adeName(state, ade)}
         </Item>
       )}
-      {paired && <Item onClick={() => act(() => pairAgain(s.id))}>Pair again</Item>}
+      {paired && <Item disabled={waitingForProxy} onClick={() => act(() => pairAgain(s.id))}>Pair again</Item>}
       {s.role === "ampOrbProvider" && (
         <Item
           onClick={() => {

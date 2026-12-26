@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 
 use crate::ade::Ade;
 use crate::gate::{Gate, guarded};
+use crate::t3proxy::Gate as ProxyMode;
 
 const GITHUB_LATER: &str = "githubLater";
 const STEPS_DONE: &str = "stepsDone";
@@ -24,6 +25,14 @@ const STEPS_DONE: &str = "stepsDone";
 /// Every write goes through the caller's gate, right when it happens: a change of a flow whose
 /// account has changed since is not written, and that is not an error.
 pub trait SettingsStore: Send + Sync {
+    fn proxy_mode(&self, user: i64, org: &str) -> Result<ProxyMode, String>;
+    fn set_proxy_mode(
+        &self,
+        user: i64,
+        org: &str,
+        mode: ProxyMode,
+        gate: &dyn Gate,
+    ) -> Result<(), String>;
     /// Keeps that `user` put off the GitHub sign-in on sandbox `id`.
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String>;
     /// Drops the entries of `user` whose sandbox `listed` (the whole machine list) does not
@@ -228,6 +237,45 @@ impl FileSettings {
 }
 
 impl SettingsStore for FileSettings {
+    fn proxy_mode(&self, user: i64, org: &str) -> Result<ProxyMode, String> {
+        let _lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.read()?;
+        let mut entries = &map;
+        for key in ["t3", "proxyMode", &user.to_string()] {
+            let Some(value) = entries.get(key) else {
+                return Ok(ProxyMode::Tested);
+            };
+            entries = value
+                .as_object()
+                .ok_or_else(|| self.unreadable("invalid T3 proxy settings"))?;
+        }
+        entries.get(org).map_or(Ok(ProxyMode::Tested), |value| {
+            serde_json::from_value(value.clone())
+                .map_err(|_| self.unreadable("invalid T3 proxy mode"))
+        })
+    }
+
+    fn set_proxy_mode(
+        &self,
+        user: i64,
+        org: &str,
+        mode: ProxyMode,
+        gate: &dyn Gate,
+    ) -> Result<(), String> {
+        self.edit(gate, |map| {
+            let mut entries = map;
+            for key in ["t3", "proxyMode", &user.to_string()] {
+                entries = entries
+                    .entry(key)
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .ok_or_else(|| self.unreadable("invalid T3 proxy settings"))?;
+            }
+            entries.insert(org.into(), serde_json::json!(mode));
+            Ok((true, ()))
+        })
+    }
+
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
         self.change(gate, |later| {
             let added = later
@@ -307,11 +355,38 @@ impl SettingsStore for FileSettings {
 /// ADE) triples of Done.
 #[derive(Default)]
 pub struct MemorySettings {
+    proxy: Mutex<BTreeMap<(i64, String), ProxyMode>>,
     later: Mutex<HashSet<(i64, String)>>,
     done: Mutex<HashSet<(i64, String, Ade)>>,
 }
 
 impl SettingsStore for MemorySettings {
+    fn proxy_mode(&self, user: i64, org: &str) -> Result<ProxyMode, String> {
+        Ok(self
+            .proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(user, org.into()))
+            .copied()
+            .unwrap_or(ProxyMode::Tested))
+    }
+
+    fn set_proxy_mode(
+        &self,
+        user: i64,
+        org: &str,
+        mode: ProxyMode,
+        gate: &dyn Gate,
+    ) -> Result<(), String> {
+        guarded(gate, || {
+            self.proxy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((user, org.into()), mode);
+        });
+        Ok(())
+    }
+
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
         guarded(gate, || {
             self.later
@@ -559,6 +634,27 @@ mod tests {
                 .is_empty()
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn proxy_changes_are_scoped_and_only_committed_while_signed_in() {
+        let (_dir, path) = file();
+        let store = FileSettings::new(path.clone());
+        store.add_github_later(7, "m1", &Open).unwrap();
+        store
+            .set_proxy_mode(7, "team", ProxyMode::Any, &Open)
+            .unwrap();
+        store
+            .set_proxy_mode(8, "team", ProxyMode::Off, &Open)
+            .unwrap();
+        store
+            .set_proxy_mode(7, "team", ProxyMode::Off, &Closed)
+            .unwrap();
+        let again = FileSettings::new(path.clone());
+        assert_eq!(again.proxy_mode(7, "team").unwrap(), ProxyMode::Any);
+        assert_eq!(again.proxy_mode(8, "team").unwrap(), ProxyMode::Off);
+        assert_eq!(again.proxy_mode(7, "personal").unwrap(), ProxyMode::Tested);
+        assert_eq!(saved(&path)["githubLater"]["7"], serde_json::json!(["m1"]));
     }
 
     #[test]

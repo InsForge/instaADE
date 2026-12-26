@@ -21,6 +21,7 @@ import App from "./App";
 
 /** Typed literal: tsc checks every nested field against AppState. */
 const sample: AppState = {
+  account: 1,
   signedIn: true,
   starting: false,
   login: "alex",
@@ -77,6 +78,7 @@ function show(over: Partial<AppState>, sandboxes: Partial<SandboxView>[] = [], a
   invoke.mockImplementation((cmd: string, args: Record<string, unknown>) => {
     if (answers[cmd]) return Promise.resolve().then(() => answers[cmd](args));
     if (cmd === "get_state") return Promise.resolve(state);
+    if (cmd === "t3_proxy") return Promise.resolve({ mode: "tested", fromEnv: false, proxy: false, reason: "unverified" });
     if (cmd === "agent_status") return Promise.resolve(false);
     if (cmd === "ssh_command") return Promise.resolve("ssh dev-1@ssh.instabox.sh");
     return Promise.resolve();
@@ -309,6 +311,39 @@ test("the menu of a running, connected sandbox", async () => {
   expect(document.activeElement?.textContent).toBe("Open in T3 Code");
   await userEvent.keyboard("{ArrowDown}");
   expect(document.activeElement?.textContent).toBe("Pair again");
+});
+
+test.each(["org-me", null])("the T3 menu waits for the route before Enter can open the sandbox (workspace %s)", async (orgId) => {
+  let finish!: (value: unknown) => void;
+  show({ orgId }, [{}], { t3_proxy: () => new Promise((resolve) => { finish = resolve; }) });
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  const menu = within(screen.getByRole("menu"));
+  const open = menu.getByRole("menuitem", { name: "Open in T3 Code" }) as HTMLButtonElement;
+  expect(open.disabled).toBe(true);
+  expect((menu.getByRole("menuitem", { name: "Pair again" }) as HTMLButtonElement).disabled).toBe(true);
+  await userEvent.keyboard("{Enter}");
+  expect(calls("pause")).toHaveLength(0);
+  expect(calls("open_in_t3")).toHaveLength(0);
+  expect(invoke).toHaveBeenCalledWith("t3_proxy", { account: 1, org: orgId, id: "a" });
+  await act(async () => finish({ proxy: true, reason: "paired", mode: "tested", fromEnv: false }));
+  expect(menu.getByText(/already uses this local address/)).toBeTruthy();
+  expect(document.activeElement).toBe(open);
+  await userEvent.keyboard("{Enter}");
+  expect(invoke).toHaveBeenCalledWith("open_in_t3", { id: "a", ade: "t3" });
+});
+
+test("a failed T3 menu check blocks pairing but leaves Pause available", async () => {
+  show({}, [{}], { t3_proxy: () => { throw { kind: "other", message: "Route unavailable" }; } });
+  await screen.findByText("dev-1");
+  await openMenu("dev-1");
+  const menu = within(screen.getByRole("menu"));
+  expect(menu.getByText("Route unavailable")).toBeTruthy();
+  for (const name of ["Open in T3 Code", "Pair again"]) {
+    expect((menu.getByRole("menuitem", { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  await userEvent.click(menu.getByRole("menuitem", { name: "Pause" }));
+  expect(invoke).toHaveBeenCalledWith("pause", { id: "a" });
 });
 
 test("the menu of a paused sandbox without T3", async () => {
@@ -987,6 +1022,44 @@ test("details check agent status once for a running sandbox, never for a paused 
   expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
   expect(calls("agent_status").length).toBe(2);
   expect(calls("github_status").length).toBe(1);
+});
+
+test("Details replaces a stale T3 decision when the desktop changes", async () => {
+  let finish!: (value: unknown) => void;
+  const waiting = new Promise((resolve) => { finish = resolve; });
+  let first = true;
+  const { state } = show({}, [{}], {
+    t3_proxy: () => {
+      if (!first) return { proxy: true, reason: "paired", mode: "tested", fromEnv: false };
+      first = false;
+      return waiting;
+    },
+  });
+  await userEvent.click(await screen.findByText("dev-1"));
+  await screen.findByText("Checking T3 proxy…");
+  expect((screen.getByRole("button", { name: "Pair again" }) as HTMLButtonElement).disabled).toBe(true);
+  act(() => emit({ ...state, t3: "0.1.14", ades: [{ ...t3Ade, version: "0.1.14" }] }));
+  await screen.findByText("T3 pairing · Local proxy");
+  await act(async () => finish({ proxy: false, reason: "unverified", mode: "tested", fromEnv: false }));
+  expect(screen.getByText(/already uses this local address/)).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Pair again" }));
+  expect(invoke).toHaveBeenCalledWith("pair_again", { id: "a", ade: "t3" });
+});
+
+test("Settings saves T3 mode for this workspace and shows an environment override", async () => {
+  const { state } = show({}, [{}], {
+    t3_proxy: ({ org }) => org === "org-me"
+      ? { proxy: false, reason: "unverified", mode: "tested", fromEnv: false }
+      : { proxy: false, reason: "off", mode: "off", fromEnv: true },
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  const select = await screen.findByRole("combobox", { name: "T3 proxy for new pairings" });
+  await userEvent.selectOptions(select, "experimental");
+  expect(invoke).toHaveBeenCalledWith("set_t3_proxy_mode", { account: 1, org: "org-me", mode: "experimental" });
+  act(() => emit({ ...state, orgId: "org-team" }));
+  await screen.findByText(/INSTAADE_T3_PROXY sets off mode/);
+  const forced = screen.getByRole("combobox", { name: "T3 proxy for new pairings" }) as HTMLSelectElement;
+  expect([forced.value, forced.disabled]).toEqual(["off", true]);
 });
 
 test("details: Pause, Pair again and a confirmed delete", async () => {
@@ -2740,11 +2813,20 @@ test("details offer Open only for an ADE whose app is on this computer", async (
 });
 
 test("details without T3 Code on this computer say so instead of Open", async () => {
-  show(noT3, [{ ades: ["t3"] }]);
+  let finish!: (value: unknown) => void;
+  show(noT3, [{ ades: ["t3"] }], {
+    t3_proxy: () => new Promise((resolve) => { finish = resolve; }),
+  });
   await userEvent.click(await screen.findByText("dev-1"));
   const section = screen.getByRole("region", { name: "Connected ADE" });
   expect(within(section).queryByRole("button", { name: "Open in T3 Code" })).toBeNull();
   expect(within(section).getByText("Not installed on this Mac")).toBeTruthy();
+  const pair = screen.getByRole("button", { name: "Pair again" }) as HTMLButtonElement;
+  expect(pair.disabled).toBe(true);
+  await act(async () => finish({ proxy: false, reason: "unknown", mode: "tested", fromEnv: false }));
+  expect(within(section).getByText(/Unknown T3 Code version/)).toBeTruthy();
+  await userEvent.click(pair);
+  expect(invoke).toHaveBeenCalledWith("pair_again", { id: "a", ade: "t3" });
 });
 
 // ---- the old app ----

@@ -276,7 +276,17 @@ export interface OrbsView {
   status: ProviderStatus | null;
 }
 
+export type ProxyMode = "tested" | "off" | "experimental";
+
+export interface T3ProxyView {
+  mode: ProxyMode;
+  fromEnv: boolean;
+  proxy: boolean;
+  reason: "tested" | "unverified" | "unknown" | "off" | "experimental" | "paired";
+}
+
 export interface AppState {
+  account: number;
   signedIn: boolean;
   /** From launch until the back end has read the saved sign-in: signedIn is not known yet, so
    * neither the sign-in nor the list shows. */

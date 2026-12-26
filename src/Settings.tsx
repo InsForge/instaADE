@@ -5,6 +5,7 @@ import { AdeBadge, COMING_SOON, terminalApp } from "./ades";
 import { cap, thisComputer } from "./common";
 import type { Run } from "./common";
 import type { AppState } from "./types";
+import T3Proxy from "./T3Proxy";
 import UpdatesSection from "./UpdatesSection";
 
 /** One line on Amp orbs in the selected workspace. */
@@ -75,6 +76,7 @@ export default function Settings({ state, run, onOrbs }: { state: AppState; run:
                 </li>
               ))}
             </ul>
+            {state.orgId && <T3Proxy key={JSON.stringify([state.account, state.orgId])} account={state.account} org={state.orgId} />}
             <div className="group-row plain">
               <label htmlFor="login-switch">Start at login</label>
               <button

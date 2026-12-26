@@ -1,6 +1,6 @@
 import { invoke as nativeInvoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AdeId, AppState, ErrorView, GitHubRepo } from "./types";
+import type { AdeId, AppState, ErrorView, GitHubRepo, ProxyMode, T3ProxyView } from "./types";
 
 /** `bun run dev` in a browser: sample data from preview.ts, never the native app. */
 export const isBrowserPreview = import.meta.env.DEV && !isTauri();
@@ -52,6 +52,8 @@ export const hidePopover = () => invoke<void>("hide_popover");
 /** Tells the back end which next steps the screen shows: all (the list), a sandbox's own (its details), or none, each only in the
  * ADE the switcher picks (`ade`; null: No ADE) or the one it came in. Only those hold the popover. */
 export const setScreen = (list: boolean, sandbox: string | null, ade: AdeId | null) => invoke<void>("set_screen", { list, sandbox, ade });
+export const t3Proxy = (account: number, org: string | null, id: string | null) => invoke<T3ProxyView>("t3_proxy", { account, org, id });
+export const setT3ProxyMode = (account: number, org: string, mode: ProxyMode) => invoke<void>("set_t3_proxy_mode", { account, org, mode });
 export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "t3" });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });

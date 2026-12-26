@@ -1016,6 +1016,10 @@ pre.banner-text {
   border-radius: 8px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
 }
+.menu > .group-row {
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+}
 .menu-item {
   display: flex;
   align-items: center;
