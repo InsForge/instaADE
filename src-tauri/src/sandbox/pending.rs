@@ -185,6 +185,14 @@ impl Pending<'_> {
     }
 
     pub fn visible(&self) -> Result<Vec<Entry>, SandboxError> {
+        Ok(self
+            .recoverable()?
+            .into_iter()
+            .filter(|e| !e.dismissed)
+            .collect())
+    }
+
+    pub fn recoverable(&self) -> Result<Vec<Entry>, SandboxError> {
         let entries = self.read()?;
         let active = self
             .store
@@ -195,7 +203,7 @@ impl Pending<'_> {
             .into_iter()
             .filter(|e| {
                 e.scope == self.scope
-                    && !e.dismissed
+                    && (!e.dismissed || e.operation.is_some())
                     && !active.contains(&(e.scope.clone(), e.body.name.to_ascii_lowercase()))
             })
             .collect())
@@ -260,7 +268,7 @@ impl Pending<'_> {
         let _active = self.claim(&entry.body.name)?;
         if self
             .find(&entry.body.name)?
-            .is_some_and(|e| e.id == entry.id && !e.dismissed)
+            .is_some_and(|e| e.id == entry.id && e.dismissed == entry.dismissed)
         {
             self.finish(&entry.id)?;
         }

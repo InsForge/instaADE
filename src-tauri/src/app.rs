@@ -2877,7 +2877,7 @@ impl Core {
             gate: &gate,
             retry: None,
         };
-        let Ok(entries) = pending.visible() else {
+        let Ok(entries) = pending.recoverable() else {
             self.show_creates(account);
             return;
         };
@@ -2887,34 +2887,41 @@ impl Core {
             return;
         }
         self.show_creates(account);
-        for entry in entries {
-            let Some(id) = &entry.operation else { continue };
-            if self
-                .read_in(account, |i| self.create_scope(i))
+        let current = || {
+            self.read_in(account, |i| self.create_scope(i))
                 .flatten()
                 .as_ref()
-                != Some(&pending.scope)
-            {
+                == Some(&pending.scope)
+        };
+        for entry in entries {
+            let Some(id) = &entry.operation else { continue };
+            if !current() {
                 break;
             }
-            if let Ok(op) = client.operation(id).await
-                && op.id == *id
-                && (op.r#type.is_empty() || op.r#type == "create")
-                && self
-                    .read_in(account, |i| self.create_scope(i))
-                    .flatten()
-                    .as_ref()
-                    == Some(&pending.scope)
-                && (op.state == "failed"
-                    || (op.state == "succeeded"
-                        && !op.machine_id.is_empty()
-                        && self.read_in(account, |i| {
-                            i.data.machines.iter().any(|m| {
-                                m.id == op.machine_id && Some(&m.org_id) == i.state.org_id.as_ref()
-                            })
-                        }) == Some(true)))
-                && pending.reconcile(&entry).is_ok()
-            {
+            let Ok(op) = client.operation(id).await else {
+                continue;
+            };
+            if op.id != *id || (!op.r#type.is_empty() && op.r#type != "create") || !current() {
+                continue;
+            }
+            let resolved = match op.state.as_str() {
+                "failed" => true,
+                "succeeded" if !op.machine_id.is_empty() => {
+                    let listed = self.read_in(account, |i| {
+                        i.data.machines.iter().any(|m| {
+                            m.id == op.machine_id && Some(&m.org_id) == i.state.org_id.as_ref()
+                        })
+                    }) == Some(true);
+                    listed
+                        || (op.machine.is_none()
+                            && client
+                                .machine(&op.machine_id)
+                                .await
+                                .is_err_and(|e| e.status == 404))
+                }
+                _ => false,
+            };
+            if resolved && current() && pending.reconcile(&entry).is_ok() {
                 self.show_creates(account);
             }
         }
@@ -9561,6 +9568,85 @@ mod tests {
             1
         );
         assert!(!calls.iter().any(|s| s.starts_with("DELETE")));
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_create_of_a_deleted_machine_releases_its_name_after_restart() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        for dismiss in [false, true] {
+            let (server, base) = create_server().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("requests.json");
+            Mock::given(method("GET"))
+                .and(path("/v1/machines"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"machines":[]})),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/operations/op1"))
+                .respond_with(ResponseTemplate::new(200))
+                .with_priority(1)
+                .up_to_n_times(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/operations/op1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id":"op1","type":"create","state":"succeeded","machineId":"m1"
+                })))
+                .with_priority(2)
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/operations/op1"))
+                .respond_with(ResponseTemplate::new(404))
+                .with_priority(3)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/machines/m1"))
+                .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                    "error":{"code":"machine_not_found","message":"machine not found"}
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let first = restarted(&base, &file, 7);
+            first.create_sandbox(interrupted_args()).await.unwrap_err();
+            let id = first.state().pending_creates[0].id.clone();
+            if dismiss {
+                first.dismiss_create(&id).unwrap();
+            }
+            drop(first);
+            let owner = restarted(&base, &file, 7);
+            if dismiss {
+                owner.refresh(false).await;
+            } else {
+                owner.retry_create(&id).await.unwrap_err();
+            }
+            assert!(owner.state().pending_creates.is_empty());
+            assert_eq!(
+                requests(&server)
+                    .await
+                    .iter()
+                    .filter(|s| *s == "POST /v1/machines")
+                    .count(),
+                1
+            );
+            owner.create_sandbox(interrupted_args()).await.unwrap_err();
+            let requests = server.received_requests().await.unwrap();
+            let keys: HashSet<_> = requests
+                .iter()
+                .filter(|r| r.method == "POST" && r.url.path() == "/v1/machines")
+                .map(|r| &r.headers["Idempotency-Key"])
+                .collect();
+            assert_eq!(keys.len(), 2);
+        }
     }
 
     #[tokio::test]

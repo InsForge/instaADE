@@ -240,7 +240,15 @@ pub async fn create(
     if op.state == "failed" {
         pending.finish(&entry.id)?;
     }
-    let machine = wait_op(client, &op, CREATE_WAIT).await?;
+    let result = wait_op(client, &op, CREATE_WAIT).await;
+    if op.state == "succeeded"
+        && !op.machine_id.is_empty()
+        && op.machine.is_none()
+        && matches!(&result, Err(SandboxError::Api(e)) if e.status == 404)
+    {
+        pending.finish(&entry.id)?;
+    }
+    let machine = result?;
     if machine.id.is_empty()
         || (!op.machine_id.is_empty() && machine.id != op.machine_id)
         || req
