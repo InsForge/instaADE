@@ -18,12 +18,32 @@ use serde_json::{Map, Value};
 use crate::ade::Ade;
 use crate::gate::{Gate, guarded};
 
+pub const DEFAULT_T3_GRACE: u16 = 300;
+const MAX_T3_GRACE: u16 = 1800;
+
+fn validate_grace(seconds: u16) -> Result<(), String> {
+    if seconds > MAX_T3_GRACE {
+        return Err(format!(
+            "T3 probe grace must be between 0 and {MAX_T3_GRACE} seconds."
+        ));
+    }
+    Ok(())
+}
+
 const GITHUB_LATER: &str = "githubLater";
 const STEPS_DONE: &str = "stepsDone";
 
 /// Every write goes through the caller's gate, right when it happens: a change of a flow whose
 /// account has changed since is not written, and that is not an error.
 pub trait SettingsStore: Send + Sync {
+    fn t3_probe_grace(&self, user: i64, org: &str) -> Result<u16, String>;
+    fn set_t3_probe_grace(
+        &self,
+        user: i64,
+        org: &str,
+        seconds: u16,
+        gate: &dyn Gate,
+    ) -> Result<(), String>;
     /// Keeps that `user` put off the GitHub sign-in on sandbox `id`.
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String>;
     /// Drops the entries of `user` whose sandbox `listed` (the whole machine list) does not
@@ -228,6 +248,48 @@ impl FileSettings {
 }
 
 impl SettingsStore for FileSettings {
+    fn t3_probe_grace(&self, user: i64, org: &str) -> Result<u16, String> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.read()?;
+        let mut entries = &map;
+        for key in ["t3", "probeGraceSeconds", &user.to_string()] {
+            let Some(value) = entries.get(key) else {
+                return Ok(DEFAULT_T3_GRACE);
+            };
+            entries = value
+                .as_object()
+                .ok_or_else(|| self.unreadable("invalid T3 settings"))?;
+        }
+        let Some(value) = entries.get(org) else {
+            return Ok(DEFAULT_T3_GRACE);
+        };
+        let seconds = serde_json::from_value::<u16>(value.clone())
+            .map_err(|e| self.unreadable(&e.to_string()))?;
+        validate_grace(seconds)?;
+        Ok(seconds)
+    }
+
+    fn set_t3_probe_grace(
+        &self,
+        user: i64,
+        org: &str,
+        seconds: u16,
+        gate: &dyn Gate,
+    ) -> Result<(), String> {
+        validate_grace(seconds)?;
+        self.edit(gate, |mut entries| {
+            for key in ["t3", "probeGraceSeconds", &user.to_string()] {
+                entries = entries
+                    .entry(key)
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .ok_or_else(|| self.unreadable("invalid T3 settings"))?;
+            }
+            entries.insert(org.into(), seconds.into());
+            Ok((true, ()))
+        })
+    }
+
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
         self.change(gate, |later| {
             let added = later
@@ -307,11 +369,37 @@ impl SettingsStore for FileSettings {
 /// ADE) triples of Done.
 #[derive(Default)]
 pub struct MemorySettings {
+    grace: Mutex<BTreeMap<(i64, String), u16>>,
     later: Mutex<HashSet<(i64, String)>>,
     done: Mutex<HashSet<(i64, String, Ade)>>,
 }
 
 impl SettingsStore for MemorySettings {
+    fn t3_probe_grace(&self, user: i64, org: &str) -> Result<u16, String> {
+        let grace = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(grace
+            .get(&(user, org.into()))
+            .copied()
+            .unwrap_or(DEFAULT_T3_GRACE))
+    }
+
+    fn set_t3_probe_grace(
+        &self,
+        user: i64,
+        org: &str,
+        seconds: u16,
+        gate: &dyn Gate,
+    ) -> Result<(), String> {
+        validate_grace(seconds)?;
+        guarded(gate, || {
+            self.grace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((user, org.into()), seconds);
+        });
+        Ok(())
+    }
+
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
         guarded(gate, || {
             self.later

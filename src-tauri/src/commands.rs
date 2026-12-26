@@ -40,6 +40,16 @@ pub async fn sign_out(core: Shared<'_>) -> Res<()> {
 }
 
 #[tauri::command]
+pub fn get_t3_probe_grace(core: Shared<'_>, user_id: i64, org_id: String) -> Res<u16> {
+    core.get_t3_probe_grace(user_id, &org_id)
+}
+
+#[tauri::command]
+pub fn set_t3_probe_grace(core: Shared<'_>, user_id: i64, org_id: String, seconds: u16) -> Res<()> {
+    core.set_t3_probe_grace(user_id, &org_id, seconds)
+}
+
+#[tauri::command]
 pub fn switch_org(core: Shared<'_>, org_id: String) -> Res<()> {
     core.switch_org(&org_id)
 }

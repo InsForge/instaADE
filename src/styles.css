@@ -1731,6 +1731,7 @@ ul.group {
 .account-name, .account-email { overflow-wrap: anywhere; }
 .account-email { color: var(--muted); font-size: 12px; }
 .account-sign-out { align-self: flex-start; flex-shrink: 0; margin-left: auto; }
+#probe-grace { width: 80px; }
 .settings-ade-label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .settings-ade-label .ade-logo { flex-shrink: 0; }
 

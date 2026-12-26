@@ -98,10 +98,11 @@ pub(crate) async fn refresh(
 pub async fn sync(
     client: &Client,
     ade: Ade,
+    grace: u16,
     machine_id: &str,
     desktop_version: &str,
 ) -> Result<SyncOutcome, SandboxError> {
-    sync_before_pairing(client, ade, machine_id, desktop_version)
+    sync_before_pairing(client, ade, grace, machine_id, desktop_version)
         .await
         .0
 }
@@ -114,13 +115,14 @@ pub async fn sync(
 pub async fn sync_before_pairing(
     client: &Client,
     ade: Ade,
+    grace: u16,
     machine_id: &str,
     desktop_version: &str,
 ) -> (Result<SyncOutcome, SandboxError>, Result<(), SandboxError>) {
-    let (Some(version_script), Some(_)) = (ade.version_script(), ade.probe()) else {
+    let (Some(version_script), Some(_)) = (ade.sandbox_version_script(grace), ade.probe()) else {
         return (Ok(nothing_installed()), Ok(()));
     };
-    let found = match run(client, machine_id, version_script, QUERY_TIMEOUT_SECS).await {
+    let found = match run(client, machine_id, &version_script, QUERY_TIMEOUT_SECS).await {
         Ok(out) => out.stdout,
         Err(e) => return (Err(e), Ok(())),
     };
@@ -133,11 +135,12 @@ pub async fn sync_before_pairing(
 pub async fn sync_if_pairing_needs_it(
     client: &Client,
     ade: Ade,
+    grace: u16,
     machine_id: &str,
     desktop_version: &str,
 ) -> Option<(Result<SyncOutcome, SandboxError>, Result<(), SandboxError>)> {
-    let script = ade.version_script()?;
-    let found = run(client, machine_id, script, QUERY_TIMEOUT_SECS)
+    let script = ade.sandbox_version_script(grace)?;
+    let found = run(client, machine_id, &script, QUERY_TIMEOUT_SECS)
         .await
         .ok()?
         .stdout;
@@ -166,6 +169,9 @@ async fn sync_found(
     let Some(probe) = ade.probe() else {
         return (Ok(nothing_installed()), Ok(()));
     };
+    if ade == Ade::T3 && found.lines().any(|line| line == "probe-failure") {
+        eprintln!("T3 on sandbox {machine_id}: activity probe could not read the database");
+    }
     let remote = ade.parse_version(found);
     let r = bring_in_step(
         client,
@@ -342,7 +348,7 @@ mod tests {
     #[tokio::test]
     async fn cmux_is_always_up_to_date_without_an_exec() {
         let server = MockServer::start().await;
-        let d = sync(&client(&server), Ade::Cmux, "m1", "0.64.25")
+        let d = sync(&client(&server), Ade::Cmux, 300, "m1", "0.64.25")
             .await
             .unwrap();
         assert_eq!(d.decision, Decision::UpToDate);
@@ -356,7 +362,7 @@ mod tests {
         exec_mock(&server, PROBE, "", "", 0, 0).await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
         exec_mock(&server, REFRESH, "", "", 0, 0).await;
-        let d = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(d.decision, Decision::UpToDate);
@@ -369,7 +375,7 @@ mod tests {
         exec_mock(&server, PROBE, "", "", 0, 0).await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
         exec_mock(&server, REFRESH, "", "", 0, 0).await;
-        let d = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(d.decision, Decision::Older);
@@ -382,7 +388,7 @@ mod tests {
         exec_mock(&server, PROBE, "", "", 0, 0).await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
         exec_mock(&server, REFRESH, "", "", 0, 1).await;
-        let d = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(d.decision, Decision::UpToDate);
@@ -401,7 +407,7 @@ mod tests {
         let server = MockServer::start().await;
         exec_mock(&server, VERSION, "t3 v0.1.11\n", "", 0, 1).await;
         exec_mock(&server, REFRESH, "", "T3 is busy, update deferred", 3, 1).await;
-        let d = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         // Defer offers Update, and every later sync runs the refresh again until it is done.
@@ -417,7 +423,7 @@ mod tests {
             exec_mock(&server, PROBE, "", "", 0, 0).await;
             exec_mock(&server, SETUP, "", "", 0, 0).await;
             exec_mock(&server, REFRESH, "", stderr, code, 1).await;
-            let d = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+            let d = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
                 .await
                 .unwrap();
             // Busy or not, never Defer: its Update would refuse to move T3 back.
@@ -430,7 +436,7 @@ mod tests {
         let server = MockServer::start().await;
         exec_mock(&server, VERSION, "t3 v0.1.11\n", "", 0, 1).await;
         exec_mock(&server, REFRESH, "", "line1\nT3 server did not start", 1, 1).await;
-        let e = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         assert_eq!(
@@ -447,7 +453,7 @@ mod tests {
         server: &MockServer,
         desktop: &str,
     ) -> (Result<SyncOutcome, SandboxError>, Result<(), SandboxError>) {
-        sync_before_pairing(&client(server), Ade::T3, "m1", desktop).await
+        sync_before_pairing(&client(server), Ade::T3, 300, "m1", desktop).await
     }
 
     const BUSY: &str = "T3 is busy, update deferred";
@@ -536,7 +542,9 @@ mod tests {
         let server = MockServer::start().await;
         exec_mock(&server, VERSION, "", "", 0, 1).await;
         exec_mock(&server, REFRESH, "", "", 0, 0).await;
-        let d = sync(&client(&server), Ade::T3, "m1", "junk").await.unwrap();
+        let d = sync(&client(&server), Ade::T3, 300, "m1", "junk")
+            .await
+            .unwrap();
         assert_eq!(d.decision, Decision::UpToDate);
     }
 
@@ -554,7 +562,7 @@ mod tests {
         )
         .await;
         exec_mock(&server, SETUP, "", "", 0, 1).await;
-        let d = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(d.decision, Decision::Update);
@@ -574,7 +582,7 @@ mod tests {
         )
         .await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
-        let d = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(d.decision, Decision::Defer);
@@ -587,7 +595,7 @@ mod tests {
         exec_mock(&server, VERSION, "0.1.10\n", "", 0, 1).await;
         exec_mock(&server, PROBE, "{\"busy\":false}\n", "", 0, 1).await;
         exec_mock(&server, SETUP, "", "T3 is busy, update deferred", 3, 1).await;
-        let d = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let d = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap();
         assert_eq!(d.decision, Decision::Defer);
@@ -607,7 +615,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let e = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         assert_eq!(
@@ -625,7 +633,7 @@ mod tests {
         exec_mock(&server, VERSION, "", "", 0, 1).await;
         exec_mock(&server, PROBE, "{\"busy\":false}\n", "", 0, 1).await;
         exec_mock(&server, SETUP, "", "line1\nboom", 1, 1).await;
-        let e = sync(&client(&server), Ade::T3, "m1", "0.1.11")
+        let e = sync(&client(&server), Ade::T3, 300, "m1", "0.1.11")
             .await
             .unwrap_err();
         assert_eq!(

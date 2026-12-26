@@ -1,4 +1,5 @@
-import { setStartAtLogin, signOut } from "./api";
+import { useEffect, useState } from "react";
+import { getT3ProbeGrace, setStartAtLogin, setT3ProbeGrace, signOut } from "./api";
 import { isConnected, orbsProvider } from "./AmpOrbs";
 import { CheckAdesButton } from "./AdeCards";
 import { AdeBadge, COMING_SOON, terminalApp } from "./ades";
@@ -15,9 +16,66 @@ function orbsSummary(state: AppState): string {
   return isConnected(status) ? "Connected to Amp" : "Not connected to Amp yet";
 }
 
+function ProbeGrace({ userId, orgId, workspace }: { userId: number; orgId: string; workspace: string }) {
+  const [saved, setSaved] = useState<number | null>(null);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    getT3ProbeGrace(userId, orgId).then((seconds) => {
+      if (!active) return;
+      setSaved(seconds);
+      setDraft(String(seconds));
+    }, () => {
+      if (active) setError("Could not load the grace period. Reopen Settings to retry.");
+    });
+    return () => { active = false; };
+  }, [userId, orgId]);
+
+  const seconds = Number(draft);
+  const valid = draft !== "" && Number.isInteger(seconds) && seconds >= 0 && seconds <= 1800;
+  const canSave = saved !== null && valid && seconds !== saved && !saving;
+
+  async function save() {
+    if (!canSave) return;
+    setSaving(true);
+    setError("");
+    try {
+      await setT3ProbeGrace(userId, orgId, seconds);
+      setSaved(seconds);
+    } catch {
+      setError("Could not save the grace period. Try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="section">
+      <h2 className="section-label">T3 Code · {workspace}</h2>
+      <form className="group" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+        <div className="group-row">
+          <label htmlFor="probe-grace">Probe grace (seconds)</label>
+          <input className="input" id="probe-grace" type="number" min={0} max={1800} required
+            aria-describedby="probe-grace-info" value={draft} disabled={saved === null || saving}
+            onChange={(event) => { setDraft(event.target.value); setError(""); }} />
+          <button className="btn sm" disabled={!canSave}>{saving ? "Saving…" : "Save"}</button>
+        </div>
+      </form>
+      <p className="small muted" id="probe-grace-info">
+        Keep T3 marked busy after a SQLite error for 0–1800 seconds (default 300). Set 0 for immediate fallback. Applies on the next probe refresh.
+      </p>
+      {error && <p role="alert" className="small">{error}</p>}
+    </section>
+  );
+}
+
 /** Settings. The organization is picked in the list's footer. */
 export default function Settings({ state, run, onOrbs }: { state: AppState; run: Run; onOrbs: () => void }) {
   const name = state.login ?? "Signed in";
+  const workspace = state.orgs.find((org) => org.id === state.orgId);
   const initials = name.trim().charAt(0).toUpperCase();
 
   return (
@@ -41,6 +99,10 @@ export default function Settings({ state, run, onOrbs }: { state: AppState; run:
             </div>
           </div>
         </section>
+
+        {state.signedIn && state.userId != null && state.orgId && (
+          <ProbeGrace key={`${state.userId}:${state.orgId}`} userId={state.userId} orgId={state.orgId} workspace={workspace?.name ?? state.orgId} />
+        )}
 
         <section className="section">
           <div className="section-head">

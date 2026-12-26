@@ -24,6 +24,7 @@ const sample: AppState = {
   signedIn: true,
   starting: false,
   login: "alex",
+  userId: 7,
   signInCode: null,
   orgs: [{ id: "org-me", name: "org-me", tier: "free", personal: true }],
   orgId: "org-me",
@@ -77,6 +78,7 @@ function show(over: Partial<AppState>, sandboxes: Partial<SandboxView>[] = [], a
   invoke.mockImplementation((cmd: string, args: Record<string, unknown>) => {
     if (answers[cmd]) return Promise.resolve().then(() => answers[cmd](args));
     if (cmd === "get_state") return Promise.resolve(state);
+    if (cmd === "get_t3_probe_grace") return Promise.resolve(300);
     if (cmd === "agent_status") return Promise.resolve(false);
     if (cmd === "ssh_command") return Promise.resolve("ssh dev-1@ssh.instabox.sh");
     return Promise.resolve();
@@ -1004,6 +1006,22 @@ test("details: Pause, Pair again and a confirmed delete", async () => {
 });
 
 // ---- settings ----
+
+test("settings discards a late probe grace response and saves zero for the current workspace", async () => {
+  let finish!: (seconds: number) => void;
+  const pending = new Promise<number>((resolve) => { finish = resolve; });
+  const { state } = show({ orgs: [...sample.orgs, { id: "org-team", name: "team", tier: "pro", personal: false }] }, [{}], {
+    get_t3_probe_grace: ({ orgId }) => orgId === "org-me" ? pending : 600,
+  });
+  await openSettings();
+  act(() => emit({ ...state, orgId: "org-team" }));
+  const input = await screen.findByDisplayValue("600");
+  await act(async () => finish(300));
+  expect(screen.getByDisplayValue("600")).toBe(input);
+  fireEvent.change(input, { target: { value: "0" } });
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(invoke).toHaveBeenCalledWith("set_t3_probe_grace", { userId: 7, orgId: "org-team", seconds: 0 });
+});
 
 test("settings: account, the ADEs on this Mac and start at login", async () => {
   show(

@@ -258,7 +258,7 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
     let t = Instant::now();
     let label = format!("create_and_connect Standard {sandbox}");
     let name = label.as_str();
-    let res = connect::create_and_connect(&client, ADE, &req, &desktop_v, |s| {
+    let res = connect::create_and_connect(&client, ADE, 300, &req, &desktop_v, |s| {
         steps.lock().unwrap().push((s, Instant::now()))
     })
     .await;
@@ -333,7 +333,7 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
     let outcome = c.must(
         name,
         t,
-        lifecycle::resume(&client, ADE, &id, &desktop_v).await,
+        lifecycle::resume(&client, ADE, 300, &id, &desktop_v).await,
     )?;
     let took = t.elapsed();
     let m = c.must(name, t, client.machine(&id).await)?;
@@ -399,7 +399,7 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
     c.must(
         name,
         t,
-        lifecycle::reinstall(&client, ADE, &id, &desktop_v).await,
+        lifecycle::reinstall(&client, ADE, 300, &id, &desktop_v).await,
     )?;
     let took = t.elapsed();
     let (_, out) = c.must(
