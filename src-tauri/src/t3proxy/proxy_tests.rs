@@ -1302,6 +1302,10 @@ async fn a_pause_by_its_owner_after_a_release_keeps_the_capture_and_says_what_to
     )
     .await;
     assert_eq!(next(&mut ws).await["requestId"], "1");
+    let diff = |id| request(id, "orchestration.getTurnDiff", json!({"threadId":"t1"}));
+    send(&mut ws, diff("before")).await;
+    let recorded = next(&mut ws).await;
+    assert_eq!(recorded["exit"]["_tag"], "Success");
     eventually("released", || p.rt.released()).await;
     let reads = p.control.reads.lock().await;
     *p.control.state.lock().unwrap() = "suspended".into();
@@ -1327,6 +1331,10 @@ async fn a_pause_by_its_owner_after_a_release_keeps_the_capture_and_says_what_to
         assert_eq!(answer["requestId"], id, "{tag}");
         assert_eq!(defect(&answer), Some(text.as_str()), "{tag}");
     }
+    send(&mut ws, dispatch("send", "message.dispatch")).await;
+    assert_eq!(defect(&next(&mut ws).await), Some(text.as_str()));
+    send(&mut ws, diff("after")).await;
+    assert_eq!(next(&mut ws).await["exit"], recorded["exit"]);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(p.control.wakes(), 0);
     assert_eq!(count(&p.t3.connections), 1);

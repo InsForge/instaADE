@@ -860,6 +860,10 @@ impl Runtime {
     /// outdated.
     pub fn user_action(&self) -> Instant {
         self.cache.lock().unwrap().bump_epoch();
+        self.cancel_park()
+    }
+
+    pub(super) fn cancel_park(&self) -> Instant {
         let mut last = self.last_use.lock().unwrap();
         self.park_requested.store(false, Ordering::SeqCst);
         *last = Instant::now();
