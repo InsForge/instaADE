@@ -13,7 +13,7 @@ function useT3Proxy(account: number, org: string | null, id: string | null, revi
   const key = JSON.stringify([account, org, id, revision]);
   const [decision, setDecision] = useState<Decision>();
   useEffect(() => {
-    if (!org) return;
+    if (org === null && id === null) return;
     let current = true;
     t3Proxy(account, org, id).then(
       (view) => { if (current) setDecision({ key, view }); },
@@ -26,7 +26,7 @@ function useT3Proxy(account: number, org: string | null, id: string | null, revi
 
 export function useSandboxPairing(state: AppState, s: SandboxView, enabled: boolean) {
   const desktop = localAde(state, "t3")?.version;
-  const decision = useT3Proxy(state.account, enabled ? state.orgId : null, s.id,
+  const decision = useT3Proxy(state.account, enabled ? state.orgId : null, enabled ? s.id : null,
     JSON.stringify([desktop, s.connected, !!state.t3Switch, state.progress?.machineId === s.id]));
   return { desktop, decision, waitingForProxy: enabled && !decision?.view };
 }

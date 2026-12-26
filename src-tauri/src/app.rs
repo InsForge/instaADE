@@ -1941,16 +1941,23 @@ impl Core {
         let _ = self.t3_proxy.set((hub, gate));
     }
 
-    pub async fn t3_proxy(&self, account: u64, org: &str, id: Option<&str>) -> Res<T3ProxyView> {
+    pub async fn t3_proxy(
+        &self,
+        account: u64,
+        org: Option<&str>,
+        id: Option<&str>,
+    ) -> Res<T3ProxyView> {
         let desktop = self
             .read_in(account, |i| {
-                (i.selects(org) && id.is_none_or(|id| i.state.sandboxes.iter().any(|s| s.id == id)))
-                    .then(|| i.sync_version(Ade::T3))
+                let visible = match id {
+                    Some(id) => i.state.sandboxes.iter().any(|s| s.id == id),
+                    None => org.is_some(),
+                };
+                (i.state.org_id.as_deref() == org && visible).then(|| i.sync_version(Ade::T3))
             })
             .flatten()
             .ok_or_else(not_signed_in)?;
-        self.t3_decision(account, id, Some(org), desktop.as_deref())
-            .await
+        self.t3_decision(account, id, org, desktop.as_deref()).await
     }
 
     pub fn set_t3_proxy_mode(
@@ -9992,7 +9999,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (core, opened, copied, server) = t3_switch_core(true, Some(dir.path())).await;
         let decision = core
-            .t3_proxy(core.account(), "org-me", Some("m1"))
+            .t3_proxy(core.account(), Some("org-me"), Some("m1"))
             .await
             .unwrap();
         assert_eq!((decision.proxy, decision.reason), (true, "tested"));
@@ -10031,7 +10038,7 @@ mod tests {
         core.set_t3_proxy_mode(core.account(), "org-me", t3proxy::Gate::Off)
             .unwrap();
         let decision = core
-            .t3_proxy(core.account(), "org-me", Some("m1"))
+            .t3_proxy(core.account(), Some("org-me"), Some("m1"))
             .await
             .unwrap();
         assert_eq!((decision.proxy, decision.reason), (true, "paired"));
@@ -10049,7 +10056,7 @@ mod tests {
         let (disabled, links, _, _api) = t3_switch_core(true, None).await;
         disabled.set_t3_proxy_dir(dir.path().to_path_buf());
         let refusal = disabled
-            .t3_proxy(disabled.account(), "org-me", Some("m1"))
+            .t3_proxy(disabled.account(), Some("org-me"), Some("m1"))
             .await
             .unwrap_err();
         assert!(refusal.message.contains("INSTAADE_T3_PROXY"));
@@ -10237,6 +10244,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn t3_proxy_uses_the_visible_sandbox_workspace_when_none_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _, _, _server) = t3_switch_core(false, Some(dir.path())).await;
+        core.set_settings(Arc::new(crate::settings::MemorySettings::default()));
+        let account = core.account();
+        core.set_t3_proxy_mode(account, "org-me", t3proxy::Gate::Off)
+            .unwrap();
+        assert!(core.t3_proxy(account, None, Some("m1")).await.is_err());
+        core.update(|i| i.state.org_id = None);
+        let decision = core.t3_proxy(account, None, Some("m1")).await.unwrap();
+        assert_eq!((decision.mode, decision.proxy), (t3proxy::Gate::Off, false));
+        assert!(core.t3_proxy(account + 1, None, Some("m1")).await.is_err());
+        assert!(
+            core.t3_proxy(account, Some("org-me"), Some("m1"))
+                .await
+                .is_err()
+        );
+        assert!(core.t3_proxy(account, None, None).await.is_err());
+        core.update(|i| i.state.sandboxes.clear());
+        assert!(core.t3_proxy(account, None, Some("m1")).await.is_err());
+    }
+
+    #[tokio::test]
     async fn t3_pairing_follows_the_workspace_decision_for_unverified_and_disabled_versions() {
         use t3proxy::Gate;
         let dir = tempfile::tempdir().unwrap();
@@ -10253,7 +10283,10 @@ mod tests {
         ] {
             core.update(|i| i.state.set_desktop(Ade::T3, Some(desktop.into())));
             core.set_t3_proxy_mode(account, "org-me", mode).unwrap();
-            let decision = core.t3_proxy(account, "org-me", Some("m1")).await.unwrap();
+            let decision = core
+                .t3_proxy(account, Some("org-me"), Some("m1"))
+                .await
+                .unwrap();
             assert_eq!(
                 (decision.proxy, decision.reason, decision.from_env),
                 (proxy, reason, false)
@@ -10278,7 +10311,10 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            core.t3_proxy(account, "org-me", None).await.unwrap().mode,
+            core.t3_proxy(account, Some("org-me"), None)
+                .await
+                .unwrap()
+                .mode,
             Gate::Any
         );
     }
@@ -10292,7 +10328,7 @@ mod tests {
             .unwrap();
         core.set_settings(store);
         let decision = core
-            .t3_proxy(core.account(), "org-me", Some("m1"))
+            .t3_proxy(core.account(), Some("org-me"), Some("m1"))
             .await
             .unwrap();
         assert_eq!(

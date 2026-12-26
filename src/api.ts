@@ -52,7 +52,7 @@ export const hidePopover = () => invoke<void>("hide_popover");
 /** Tells the back end which next steps the screen shows: all (the list), a sandbox's own (its details), or none, each only in the
  * ADE the switcher picks (`ade`; null: No ADE) or the one it came in. Only those hold the popover. */
 export const setScreen = (list: boolean, sandbox: string | null, ade: AdeId | null) => invoke<void>("set_screen", { list, sandbox, ade });
-export const t3Proxy = (account: number, org: string, id: string | null) => invoke<T3ProxyView>("t3_proxy", { account, org, id });
+export const t3Proxy = (account: number, org: string | null, id: string | null) => invoke<T3ProxyView>("t3_proxy", { account, org, id });
 export const setT3ProxyMode = (account: number, org: string, mode: ProxyMode) => invoke<void>("set_t3_proxy_mode", { account, org, mode });
 export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "t3" });
 export const pause = (id: string) => invoke<void>("pause", { id });

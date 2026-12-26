@@ -43,10 +43,10 @@ pub async fn sign_out(core: Shared<'_>) -> Res<()> {
 pub async fn t3_proxy(
     core: Shared<'_>,
     account: u64,
-    org: String,
+    org: Option<String>,
     id: Option<String>,
 ) -> Res<crate::app::T3ProxyView> {
-    core.t3_proxy(account, &org, id.as_deref()).await
+    core.t3_proxy(account, org.as_deref(), id.as_deref()).await
 }
 
 #[tauri::command]

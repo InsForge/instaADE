@@ -339,7 +339,10 @@ export async function invokePreview(command: string, args: Record<string, unknow
   const patchSandbox = (patch: Partial<SandboxView>) => setSandbox(String(args.id), patch);
   switch (command) {
     case "t3_proxy": {
-      const mode = proxyModes.get(proxyKey(args)) ?? "tested";
+      if (args.org == null && (args.account !== state.account || state.orgId !== null || !state.sandboxes.some((s) => s.id === args.id))) {
+        throw new Error("Sandbox unavailable");
+      }
+      const mode = proxyModes.get(proxyKey({ ...args, org: args.org ?? fixture.orgId })) ?? "tested";
       const proxy = mode === "experimental" || (mode === "tested" && state.t3 === "0.1.13");
       return { mode, fromEnv: false, proxy, reason: mode === "tested" && !proxy ? "unverified" : mode };
     }
