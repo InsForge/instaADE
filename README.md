@@ -110,6 +110,10 @@ Is your favorite ADE missing? Add it, or ask for it in an issue. See [CONTRIBUTI
 
 - More ADEs. Pull requests that add one are welcome.
 
+## Headless inventory
+
+On Linux, [list sandboxes as JSON](docs/inventory.md) with a read-only workspace key and no desktop session.
+
 ## Development
 
 For the code layout, adding an ADE, the checks to run before a pull request, preview builds and releases, see [DEVELOPMENT.md](DEVELOPMENT.md). Coding agents load the same guide through the `instabox-development` skill.

@@ -21,7 +21,10 @@ use crate::ade::{
     Project, ProjectAsk, SessionShown, SshLogin,
 };
 use crate::agents::{self, Agent};
-use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
+use crate::api::{
+    Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template, template_is_linux,
+    visible_machines,
+};
 use crate::auth::{self, Provider, Session};
 use crate::clipboard::SecretClipboard;
 use crate::connected::ConnectedStore;
@@ -33,9 +36,7 @@ use crate::old_app::OldAppView;
 use crate::repos::{self, Folder, RepoName, RepoView};
 use crate::sandbox::connect::{Connected, NewSandbox, Source, Step};
 use crate::sandbox::sync::{Decision, SyncOutcome};
-use crate::sandbox::view::{
-    self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template,
-};
+use crate::sandbox::view::{self, SandboxView, SizeChoice, SleepChoice, ViewState};
 use crate::sandbox::{self, SandboxError, connect, lifecycle};
 use crate::settings::SettingsStore;
 use crate::ssh::{self, Kind, SshTokenStore};
@@ -802,26 +803,6 @@ fn action_ades(m: &Machine) -> Vec<Ade> {
     } else {
         vec![Ade::default()]
     }
-}
-
-fn template_is_linux(templates: &[Template], id: &str) -> bool {
-    templates
-        .iter()
-        .find(|t| t.id == id)
-        .is_none_or(is_linux_template)
-}
-
-/// Machines of the selected org on a Linux template. An unknown template shows.
-pub fn visible_machines<'a>(
-    machines: &'a [Machine],
-    templates: &[Template],
-    org_id: Option<&str>,
-) -> Vec<&'a Machine> {
-    machines
-        .iter()
-        .filter(|m| org_id.is_none_or(|o| m.org_id == o))
-        .filter(|m| template_is_linux(templates, &m.template.id))
-        .collect()
 }
 
 /// The sandbox rows. `T3 Code connected` needs a connected, running sandbox and a

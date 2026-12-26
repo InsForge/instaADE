@@ -4,9 +4,10 @@ Read this before you change the code, open a pull request, build a preview or cu
 
 ## Layout
 
+- `crates/instabox-api/` holds the HTTP client and wire types shared by the desktop and the optional Linux [inventory command](docs/inventory.md) in `crates/managed/`.
 - `src-tauri/` is the Rust core on Tauri 2.
   - `app.rs`: the app state and every action. `commands.rs`: the commands the UI calls.
-  - `api/`: the instabox API client. `auth.rs`: device sign-in and token storage.
+  - `api/` re-exports the shared client and wire types. `auth.rs`: device sign-in and token storage.
   - `sandbox/`: create, connect, sync and lifecycle of sandboxes.
   - `ade/`: the ADE registry (`mod.rs`) and one module per ADE (`t3.rs`, `cmux.rs`, `orca.rs`, `paradev.rs`, `paseo.rs`, `herdr.rs`, `amp.rs`, `rex.rs`), plus `herdr_desktop.rs`, the app Herdr opens in when it is installed.
   - `ssh.rs`: the two SSH tokens of a sandbox (`Kind`: background and ordinary, see [SSH tokens](docs/ades.md#ssh-tokens)) and the login commands, and the terminal that Open in Terminal, Herdr and Amp open. `ssh_config.rs`: the SSH hosts InstaADE writes for Orca, Paseo and Herdr Desktop, with the background token, and the one line it adds to `~/.ssh/config`.
@@ -42,6 +43,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+On Linux, also run `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace` from `crates/`.
 
 - Add a test with every fix, in Rust for an action and in Vitest for the UI.
 - Keep `src/types.ts` in step with the Rust state. Rust serializes it in camelCase.
@@ -100,7 +103,7 @@ Preview publish runs from `main`, so a change to it takes effect only after it m
 
 Repository admins cut releases.
 
-1. Bump the version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`, and merge that through a pull request.
+1. Bump the version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `crates/instabox-api/Cargo.toml` (the HTTP user agent), `crates/Cargo.lock` and `src-tauri/tauri.conf.json`, and merge that through a pull request.
 2. Push a `vX.Y.Z` tag on `main`. Only admins may push `v*` tags.
 3. **Release** (`.github/workflows/release.yml`) makes a draft GitHub release. It builds the `.dmg` files for Apple silicon and Intel, the Windows installer, and the Linux bundles (`.AppImage`, `.deb`, `.rpm`) for `x86_64` and `arm64`. Tauri signs, notarizes and staples the macOS app, and signs the `.dmg`. The workflow then notarizes each `.dmg` and staples its ticket to it, since macOS reports a downloaded `.dmg` without its own ticket as damaged. It checks the signatures and tickets of each `.dmg` and of the app in it, and uploads the files to the draft with the updater files.
 4. When all builds are done, it uploads `latest.json` and publishes the release. From then on, the app offers the release. When a build fails, the release stays a draft and the app keeps offering the release before. Re-run the failed jobs to finish it.

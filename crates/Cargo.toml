@@ -1,0 +1,3 @@
+[workspace]
+members = ["instabox-api", "managed"]
+resolver = "3"
