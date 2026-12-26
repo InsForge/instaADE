@@ -53,10 +53,17 @@ Apply requires a trusted local service. There is no built-in provider adapter. K
 
 ```sh
 instaade-retire preview project.json < evidence.json
-instaade-retire apply project.json --confirm "$reportId" m1 7 < evidence.json
 ```
 
-`allowApply` defaults to false. Review the specific candidate and supply its exact report ID, immutable machine ID and sleep revision. A machine name never selects a target. The command locks the account, organization and machine together and checks the original evidence against current settings. Use synchronized clocks. A stale report needs a new preview.
+Review the candidate for machine `m1`, sleep revision `7`. To confirm that row, paste its full `reportId` from the preview at the prompt.
+
+```sh
+printf 'Report ID for m1 at revision 7: '
+IFS= read -r reportId && [ -n "$reportId" ] &&
+  instaade-retire apply project.json --confirm "$reportId" m1 7 < evidence.json
+```
+
+`allowApply` defaults to false. Disabling it blocks new retirements. You can still check an existing intent for provider absence or replay its receipt using the original report ID, immutable machine ID and sleep revision. A machine name never selects a target. The command locks the account, organization and machine together and checks the original evidence against current settings. Use synchronized clocks. A stale report needs a new preview.
 
 ### Adapter contract
 

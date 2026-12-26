@@ -350,9 +350,6 @@ mod apply {
 
     pub fn apply(settings: &Settings, report: &str, machine: &str, revision: u64) -> Result<()> {
         let policy = &settings.retention;
-        if !policy.allow_apply {
-            return Err("retention.allowApply is disabled".into());
-        }
         preview(settings, &[], now()?, 0)?;
         let dir = policy
             .state_dir
@@ -400,6 +397,9 @@ mod apply {
             Err(e) => return Err(e.into()),
         };
         let original = if previous.is_none() {
+            if !policy.allow_apply {
+                return Err("retention.allowApply is disabled".into());
+            }
             let machines: Vec<Machine> = serde_json::from_reader(io::stdin().lock())?;
             check(settings, &machines, &scope, None)?;
             machines

@@ -437,6 +437,7 @@ mod apply {
         let (output, requests) = case.run(vec![]);
         assert!(!output.status.success() && requests.is_empty());
         case.scope = original;
+        case.config["retention"]["allowApply"] = json!(false);
         case.snapshot = json!([machine("m2")]);
         let mut wrong = case.scope.clone();
         wrong["machineId"] = json!("m2");
