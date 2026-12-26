@@ -1233,9 +1233,11 @@ fn waits_on_person(thread: &Value) -> bool {
     if request["userOnly"] == true {
         return false;
     }
-    let delegated = thread["lineage"]["relationshipToParent"] == "subagent"
-        || !thread["delegatedFrom"].is_null();
-    !(delegated && request["kind"] == "user_input")
+    !(is_delegated(thread) && request["kind"] == "user_input")
+}
+
+pub(super) fn is_delegated(thread: &Value) -> bool {
+    thread["lineage"]["relationshipToParent"] == "subagent" || !thread["delegatedFrom"].is_null()
 }
 
 #[cfg(test)]

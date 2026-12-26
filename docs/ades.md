@@ -106,7 +106,7 @@ On macOS and Linux, a local program can receive events from one sandbox's proxy.
 
 Give each sink a unique nonempty ID, an absolute Unix stream socket path and at least one of the four types above. Put the listener in a private directory and set the socket mode to 0600. Both the socket and the listening process must belong to your user. The proxy checks settings each cycle. Removing a sink, changing its path or removing a type cancels matching queued deliveries. Remove the file to disable events and clear the local event state.
 
-The proxy reads the T3 shell about every five seconds while it holds a running sandbox. It can also use the final snapshot from release. It never requests a wake for events. The first snapshot and newly imported history are silent. Each thread counts separately, including children. A finished or failed run produces `completed` or `failed`. A blocking approval or a wait on another thread produces `blocked`, and a question produces `needsInput`. Changes between snapshots can be missed.
+The proxy reads the T3 shell about every five seconds while it holds a running sandbox. It can also use the final snapshot from release. It never requests a wake for events. The first snapshot and newly imported history are silent. Each thread counts separately, including children. A finished or failed run produces `completed` or `failed`. A blocking approval or a wait on another thread produces `blocked`, and a question produces `needsInput`. A question from a delegated thread only triggers `needsInput` when T3 marks it as requiring the user. Changes between snapshots can be missed.
 
 Each connection carries one JSON line, for example
 

@@ -1,4 +1,4 @@
-use super::runtime::{Power, Runtime};
+use super::runtime::{Power, Runtime, is_delegated};
 use super::{notify, store};
 use anyhow::{Context, Result, ensure};
 use futures_util::future::join_all;
@@ -103,7 +103,9 @@ fn transitions(thread: &Value) -> Vec<(Kind, String)> {
     let request = &thread["pendingRuntimeRequest"];
     if let Some(id) = request["id"].as_str() {
         match request["kind"].as_str() {
-            Some("user_input") => changes.push((Kind::NeedsInput, id.into())),
+            Some("user_input") if request["userOnly"] == true || !is_delegated(thread) => {
+                changes.push((Kind::NeedsInput, id.into()))
+            }
             Some("command" | "file-read" | "file-change" | "permission" | "mcp-elicitation")
                 if request["blocking"] != false =>
             {
@@ -370,7 +372,9 @@ mod tests {
             .await
             .unwrap();
         let shell = json!({"snapshotSequence":2,"threads":[
-            {"id":"a","pendingRuntimeRequest":{"kind":"user_input","id":"q","userOnly":true}},
+            {"id":"child","lineage":{"relationshipToParent":"subagent"},"pendingRuntimeRequest":{"kind":"user_input","id":"parent-question"}},
+            {"id":"remote","delegatedFrom":{"threadId":"parent","environmentId":"other"},"pendingRuntimeRequest":{"kind":"user_input","id":"remote-question"}},
+            {"id":"a","lineage":{"relationshipToParent":"subagent"},"pendingRuntimeRequest":{"kind":"user_input","id":"q","userOnly":true}},
             {"id":"b","pendingRuntimeRequest":{"kind":"command","id":"approval"}},
             {"id":"c","pendingRuntimeRequest":{"kind":"auth_refresh","id":"internal"}}
         ]});
@@ -390,6 +394,9 @@ mod tests {
                 let (event, mut socket) = receive(&listener).await;
                 let id = event["eventId"].as_str().unwrap();
                 let kind = event["type"].as_str().unwrap();
+                if kind == "needsInput" {
+                    assert_eq!(event["threadId"], "a");
+                }
                 let ack = if kind == "blocked" { id } else { "wrong" };
                 socket
                     .write_all(format!("{ack}\n").as_bytes())
