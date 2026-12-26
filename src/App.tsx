@@ -337,7 +337,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   } else if (picking) {
     body = <AdePicker state={state} banners={banners} onContinue={pickMode} />;
   } else if (current.name === "new") {
-    body = <NewSandbox state={state} run={run} mode={mode} onConnect={connect} onCreate={create} onBack={back} />;
+    body = <NewSandbox key={state.presetScope} state={state} run={run} mode={mode} onConnect={connect} onCreate={create} onBack={back} />;
   } else if (current.name === "settings") {
     body = <Settings state={state} run={run} onOrbs={() => go({ name: "orbs" })} />;
   } else if (current.name === "orbs") {

@@ -37,7 +37,7 @@ use crate::sandbox::view::{
     self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template,
 };
 use crate::sandbox::{self, SandboxError, connect, lifecycle};
-use crate::settings::SettingsStore;
+use crate::settings::{Preset, PresetSource, SettingsStore};
 use crate::ssh::{self, Kind, SshTokenStore};
 use crate::ssh_config;
 use crate::t3proxy;
@@ -543,6 +543,8 @@ pub struct AppState {
     pub sizes: Vec<SizeChoice>,
     pub sleep_choices: Vec<SleepChoice>,
     pub snapshots: Vec<SnapshotView>,
+    pub preset_scope: Option<String>,
+    pub presets: Vec<Preset>,
     pub mcp: McpStatus,
     pub progress: Option<ProgressView>,
     /// The old app (Instabox.app) left next to this one, offered to move to the Trash.
@@ -1007,6 +1009,8 @@ impl AppState {
         self.sleep_choices = view::sleep_choices(me, tier == "free");
         self.orbs.allowed = tier != "free" && self.sleep_choices.iter().any(|c| c.seconds == 0);
         if self.org_id != org_id {
+            self.preset_scope = None;
+            self.presets.clear();
             // They were the other workspace's: its refresh reads this one's.
             self.orbs.provider_id = None;
             self.orbs.status = None;
@@ -1118,6 +1122,16 @@ impl Inner {
         if self.selects(org) {
             self.state.orbs.step = step;
         }
+    }
+
+    fn preset_context(&self, scope: &str) -> Res<(i64, String)> {
+        if self.state.preset_scope.as_deref() != Some(scope) {
+            return Err(stale_preset());
+        }
+        Ok((
+            self.data.me.as_ref().ok_or_else(stale_preset)?.user_id,
+            self.state.org_id.clone().ok_or_else(stale_preset)?,
+        ))
     }
 
     fn rebuild(&mut self) {
@@ -1300,6 +1314,8 @@ pub struct SyncJob {
 pub struct CreateArgs {
     pub name: String,
     pub snapshot_id: Option<String>,
+    pub preset_id: Option<String>,
+    pub preset_scope: Option<String>,
     pub vcpus: u32,
     pub mem_mib: u32,
     pub auto_suspend_after_seconds: Option<i64>,
@@ -1458,6 +1474,82 @@ impl Gate for FlowGate {
         f();
         true
     }
+}
+
+struct PresetGate<'a> {
+    flow: FlowGate,
+    scope: &'a str,
+}
+
+impl Gate for PresetGate<'_> {
+    fn run(&self, f: &mut dyn FnMut()) -> bool {
+        let mut ran = false;
+        self.flow.run(&mut || {
+            let i = self.flow.core.lock();
+            if i.state.preset_scope.as_deref() == Some(self.scope) {
+                f();
+                ran = true;
+            }
+        });
+        ran
+    }
+}
+
+fn stale_preset() -> ErrorView {
+    ErrorView::other("The preset or workspace changed. Select the preset again.")
+}
+
+async fn validate_preset(client: &Client, user: i64, org: &str, preset: &Preset) -> Res<()> {
+    if uuid::Uuid::try_parse(&preset.id).is_err() || preset.name.trim().is_empty() {
+        return Err(ErrorView::other("Invalid preset ID or name."));
+    }
+    let (me, orgs, templates) = tokio::try_join!(client.me(), client.orgs(), client.templates())?;
+    let orgs = effective_orgs(&me, &orgs);
+    let selected = orgs.iter().find(|o| o.id == org).ok_or_else(stale_preset)?;
+    if me.user_id != user || org.trim().is_empty() || selected.tier.is_empty() {
+        return Err(stale_preset());
+    }
+    let allowed = if selected.tier == "free" {
+        (
+            preset.vcpus,
+            preset.mem_mib,
+            preset.auto_suspend_after_seconds,
+        ) == (4, 8192, 1800)
+    } else {
+        sizes_for(&orgs, Some(org), &me)
+            .iter()
+            .any(|s| s.vcpus == preset.vcpus && s.mem_mib == preset.mem_mib)
+            && view::sleep_choices(&me, false)
+                .iter()
+                .any(|s| s.seconds == preset.auto_suspend_after_seconds)
+    };
+    if !allowed {
+        return Err(ErrorView::other(
+            "This plan does not allow the preset size or auto sleep.",
+        ));
+    }
+    let available = match &preset.source {
+        PresetSource::Standard => templates
+            .iter()
+            .any(|t| t.id == "agent-browser" && t.creatable && is_linux_template(t)),
+        PresetSource::Snapshot { snapshot_id } => {
+            let snapshots = client.snapshots().await?;
+            let mut matching = snapshots.iter().filter(|s| s.id == *snapshot_id);
+            !snapshot_id.trim().is_empty()
+                && matching.next().is_some_and(|s| {
+                    s.status == "ready"
+                        && s.org_id.as_deref() == Some(org)
+                        && templates
+                            .iter()
+                            .any(|t| t.id == s.template.id && is_linux_template(t))
+                })
+                && matching.next().is_none()
+        }
+    };
+    if !available {
+        return Err(ErrorView::other("The preset image is no longer available."));
+    }
+    Ok(())
 }
 
 async fn detect(ade: Ade) -> Option<String> {
@@ -2372,7 +2464,17 @@ impl Core {
                     i.state.set_app(ade, v);
                 }
                 match me {
-                    Ok(v) => i.data.me = Some(v),
+                    Ok(v) => {
+                        if i.data
+                            .me
+                            .as_ref()
+                            .is_some_and(|old| old.user_id != v.user_id)
+                        {
+                            i.state.preset_scope = None;
+                            i.state.presets.clear();
+                        }
+                        i.data.me = Some(v);
+                    }
                     Err(e) => failure = Some(e.into()),
                 }
                 if let Ok(v) = orgs {
@@ -2396,6 +2498,9 @@ impl Core {
             i.session_flags();
             (jobs, listed)
         });
+        if was_full {
+            self.load_presets(account);
+        }
         jobs.unwrap_or_default()
     }
 
@@ -2833,6 +2938,10 @@ impl Core {
     pub fn switch_org(&self, org_id: &str) -> Res<()> {
         let r = self.update(|i| {
             if i.data.orgs.iter().any(|o| o.id == org_id) {
+                if i.state.org_id.as_deref() != Some(org_id) {
+                    i.state.preset_scope = None;
+                    i.state.presets.clear();
+                }
                 i.state.org_id = Some(org_id.to_string());
                 i.rebuild();
                 Ok(())
@@ -2840,7 +2949,57 @@ impl Core {
                 Err(ErrorView::other("Unknown organization"))
             }
         });
+        if r.is_ok() {
+            self.load_presets(self.account());
+        }
         self.settle(r)
+    }
+
+    fn load_presets(&self, account: u64) {
+        let Some(store) = self.settings.get() else {
+            return;
+        };
+        let Some(Some((user, org))) = self.read_in(account, |i| {
+            if i.state.preset_scope.is_some() {
+                return None;
+            }
+            Some((i.data.me.as_ref()?.user_id, i.state.org_id.clone()?))
+        }) else {
+            return;
+        };
+        let presets = match store.presets(user, &org) {
+            Ok(presets) => presets,
+            Err(e) => return self.log(format!("Presets: {e}")),
+        };
+        self.update_in(account, |i| {
+            if i.state.preset_scope.is_none()
+                && i.state.org_id.as_ref() == Some(&org)
+                && i.data.me.as_ref().is_some_and(|m| m.user_id == user)
+            {
+                i.state.preset_scope = Some(uuid::Uuid::new_v4().to_string());
+                i.state.presets = presets;
+            }
+        });
+    }
+
+    pub async fn save_preset(self: &Arc<Self>, scope: &str, preset: Preset) -> Res<()> {
+        let (client, account, context) = self.signed_in_with(|i| i.preset_context(scope))?;
+        let (user, org) = context?;
+        validate_preset(&client, user, &org, &preset).await?;
+        let store = self.settings.get().ok_or_else(stale_preset)?;
+        let gate = PresetGate {
+            flow: self.gate(account),
+            scope,
+        };
+        store
+            .add_preset(user, &org, preset.clone(), &gate)
+            .map_err(ErrorView::other)?;
+        self.update_in(account, |i| {
+            i.preset_context(scope)?;
+            i.state.presets.push(preset);
+            Ok(())
+        })
+        .ok_or_else(stale_preset)?
     }
 
     // ---- sandbox actions ----
@@ -2903,6 +3062,35 @@ impl Core {
             },
             None => false,
         };
+        match (&a.preset_id, &a.preset_scope) {
+            (None, None) => {}
+            (Some(id), Some(scope)) => {
+                let (user, org, preset) = {
+                    let i = self.lock();
+                    let (user, org) = i.preset_context(scope)?;
+                    let mut matches = i.state.presets.iter().filter(|p| p.id == *id);
+                    let preset = matches.next().ok_or_else(stale_preset)?;
+                    let snapshot = match &preset.source {
+                        PresetSource::Standard => None,
+                        PresetSource::Snapshot { snapshot_id } => Some(snapshot_id),
+                    };
+                    if matches.next().is_some()
+                        || i.account != account
+                        || org_id.as_ref() != Some(&org)
+                        || snapshot != a.snapshot_id.as_ref()
+                        || preset.vcpus != a.vcpus
+                        || preset.mem_mib != a.mem_mib
+                        || Some(preset.auto_suspend_after_seconds) != a.auto_suspend_after_seconds
+                    {
+                        return Err(stale_preset());
+                    }
+                    (user, org, preset.clone())
+                };
+                validate_preset(&client, user, &org, &preset).await?;
+                self.lock().preset_context(scope)?;
+            }
+            _ => return Err(stale_preset()),
+        }
         let req = NewSandbox {
             name: a.name,
             source: a.snapshot_id.map_or(Source::Standard, Source::Snapshot),
@@ -2924,13 +3112,23 @@ impl Core {
             }
             to_progress(step);
         };
+        let created = connect::create_guarded(&client, &req, &progress, || {
+            a.preset_scope.as_deref().is_none_or(|scope| {
+                self.read_in(account, |i| i.state.preset_scope.as_deref() == Some(scope))
+                    == Some(true)
+            })
+        })
+        .await;
         let (Some(ade), Some(version)) = (a.ade, version) else {
-            let r = connect::create(&client, &req, &progress).await;
+            let r = created;
             let id = made.get().map(String::as_str);
             let out = self.finish_create(r, id, account).await;
             return self.unless_deleted(account, id, out);
         };
-        let r = connect::create_and_connect(&client, ade, &req, &version, &progress).await;
+        let r = match created {
+            Ok(id) => connect::install_and_pair(&client, ade, &id, &version, &progress).await,
+            Err(e) => Err(e),
+        };
         let id = made.get().map(String::as_str);
         let out = self
             .finish_connect(ade, id, r, &version, account, in_app)
@@ -6572,6 +6770,8 @@ mod tests {
             "sizes",
             "sleepChoices",
             "snapshots",
+            "presetScope",
+            "presets",
             "mcp",
             "progress",
             "oldApp",
@@ -9218,6 +9418,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_preset_reopens_only_in_its_workspace_and_creates_only_the_exact_available_configuration()
+     {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (server, base) = cmux_server(json!({})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"future":42}"#).unwrap();
+        let open = |user| {
+            let core = launching_core(&base, &Arc::default());
+            core.set_settings(Arc::new(crate::settings::FileSettings::new(file.clone())));
+            sign_in_as(&core, &base, user);
+            core.update(|i| i.data.orgs = data().orgs);
+            core.switch_org("org-team").unwrap();
+            core
+        };
+        let response = |endpoint: &'static str, body| {
+            Mock::given(method("GET"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        };
+        response("/v1/orgs", json!({"orgs": data().orgs}))
+            .mount(&server)
+            .await;
+        response("/v1/templates", json!({"templates": data().templates}))
+            .mount(&server)
+            .await;
+        response("/v1/snapshots", json!({"snapshots": data().snapshots}))
+            .mount(&server)
+            .await;
+        let core = open(7);
+        let scope = core.state().preset_scope.unwrap();
+        let preset: Preset = serde_json::from_value(json!({
+            "id": uuid::Uuid::new_v4().to_string(), "name": "Build",
+            "source": {"snapshotId":"s4"}, "vcpus":8, "memMiB":16384,
+            "autoSuspendAfterSeconds":900
+        }))
+        .unwrap();
+        core.save_preset(&scope, preset.clone()).await.unwrap();
+        assert_eq!(core.state().presets, std::slice::from_ref(&preset));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["future"], 42);
+        assert!(open(8).state().presets.is_empty());
+        let core = open(7);
+        assert_eq!(core.state().presets, std::slice::from_ref(&preset));
+        core.switch_org("org-me").unwrap();
+        assert!(core.state().presets.is_empty());
+        core.switch_org("org-team").unwrap();
+        let args = || CreateArgs {
+            name: "dev 1".into(),
+            snapshot_id: Some("s4".into()),
+            preset_scope: core.state().preset_scope,
+            preset_id: Some(preset.id.clone()),
+            vcpus: 8,
+            mem_mib: 16384,
+            auto_suspend_after_seconds: Some(900),
+            ade: None,
+        };
+        for changed in [
+            CreateArgs {
+                preset_scope: Some(scope),
+                ..args()
+            },
+            CreateArgs {
+                preset_scope: None,
+                ..args()
+            },
+            CreateArgs {
+                preset_id: None,
+                ..args()
+            },
+            CreateArgs {
+                snapshot_id: None,
+                ..args()
+            },
+            CreateArgs { vcpus: 4, ..args() },
+            CreateArgs {
+                mem_mib: 8192,
+                ..args()
+            },
+            CreateArgs {
+                auto_suspend_after_seconds: None,
+                ..args()
+            },
+        ] {
+            assert!(core.create_sandbox(changed).await.is_err());
+        }
+        for (endpoint, body) in [
+            (
+                "/v1/snapshots",
+                json!({"snapshots":[snap("replacement", "ready", "agent-browser", Some("org-team"))]}),
+            ),
+            (
+                "/v1/orgs",
+                json!({"orgs":[org("org-team", "free", vec![])]}),
+            ),
+        ] {
+            response(endpoint, body)
+                .with_priority(1)
+                .up_to_n_times(2)
+                .expect(2)
+                .mount(&server)
+                .await;
+            let mut other = preset.clone();
+            other.id = uuid::Uuid::new_v4().to_string();
+            assert!(
+                core.save_preset(&core.state().preset_scope.unwrap(), other)
+                    .await
+                    .is_err()
+            );
+            assert!(core.create_sandbox(args()).await.is_err());
+        }
+        let switching = core.clone();
+        Mock::given(method("GET"))
+            .and(path("/v1/snapshots"))
+            .respond_with(move |_: &wiremock::Request| {
+                switching.switch_org("org-me").unwrap();
+                ResponseTemplate::new(200).set_body_json(json!({"snapshots":data().snapshots}))
+            })
+            .with_priority(1)
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut other = preset.clone();
+        other.id = uuid::Uuid::new_v4().to_string();
+        assert!(
+            core.save_preset(&core.state().preset_scope.unwrap(), other)
+                .await
+                .is_err()
+        );
+        assert_eq!(core.state().org_id.as_deref(), Some("org-me"));
+        core.switch_org("org-team").unwrap();
+        assert_eq!(core.state().presets, std::slice::from_ref(&preset));
+        assert!(core.create_sandbox(args()).await.is_err());
+        assert_eq!(core.state().org_id.as_deref(), Some("org-me"));
+        core.switch_org("org-team").unwrap();
+        core.create_sandbox(args()).await.unwrap();
+        let bodies: Vec<serde_json::Value> = received(&server)
+            .await
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/machines")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(
+            bodies,
+            [json!({"name":"dev 1","snapshotId":"s4","orgId":"org-team",
+            "vcpus":8,"memMiB":16384,"autoSuspendAfterSeconds":900})]
+        );
+    }
+
+    #[tokio::test]
     async fn a_plain_create_sets_no_ade_up_and_opens_nothing() {
         let (server, base) = cmux_server(serde_json::json!({})).await;
         let (core, opened) = core_full(
@@ -9230,6 +9585,8 @@ mod tests {
         core.create_sandbox(CreateArgs {
             name: "dev 1".into(),
             snapshot_id: None,
+            preset_id: None,
+            preset_scope: None,
             vcpus: 2,
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
@@ -9803,6 +10160,8 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                preset_id: None,
+                preset_scope: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -12434,6 +12793,8 @@ mod tests {
         core.create_sandbox(CreateArgs {
             name: "dev 1".into(),
             snapshot_id: None,
+            preset_id: None,
+            preset_scope: None,
             vcpus: 2,
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
@@ -12895,6 +13256,8 @@ mod tests {
         core.create_sandbox(CreateArgs {
             name: "dev 1".into(),
             snapshot_id: None,
+            preset_id: None,
+            preset_scope: None,
             vcpus: 2,
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
@@ -13365,6 +13728,8 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 2".into(),
                 snapshot_id: None,
+                preset_id: None,
+                preset_scope: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -14454,6 +14819,8 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                preset_id: None,
+                preset_scope: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -14905,6 +15272,8 @@ mod tests {
                 .create_sandbox(CreateArgs {
                     name: "dev 1".into(),
                     snapshot_id: None,
+                    preset_id: None,
+                    preset_scope: None,
                     vcpus: 2,
                     mem_mib: 4096,
                     auto_suspend_after_seconds: Some(1800),
@@ -15515,6 +15884,8 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                preset_id: None,
+                preset_scope: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -15775,6 +16146,8 @@ mod tests {
             c.create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                preset_id: None,
+                preset_scope: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -17092,6 +17465,8 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                preset_id: None,
+                preset_scope: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),

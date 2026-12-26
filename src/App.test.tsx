@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { T3_DOWNLOAD_URL } from "./api";
 import fixture from "./fixtures/state.json";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, AppView, GithubView, NextStepView, SandboxView, UpdateView } from "./types";
+import type { AdeId, AdeView, AppState, AppView, GithubView, NextStepView, Preset, SandboxView, UpdateView } from "./types";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a), isTauri: () => true }));
@@ -31,6 +31,8 @@ const sample: AppState = {
   t3: "0.1.10",
   ades: [{ id: "t3", name: "T3 Code", shortName: "T3", version: "0.1.10", downloadUrl: T3_DOWNLOAD_URL, app: null }],
   sandboxes: [],
+  presetScope: "scope-a",
+  presets: [],
   sizes: [
     { vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" },
     { vcpus: 4, memMiB: 8192, label: "4 vCPU / 8 GB" },
@@ -576,6 +578,68 @@ test("a picked size and auto sleep go into the create", async () => {
   await userEvent.selectOptions(screen.getByLabelText("Auto sleep"), "600");
   await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 600 }));
+});
+
+test("a saved preset reopens with its exact snapshot, size and sleep, scoped to its workspace", async () => {
+  picked("t3");
+  const { state } = show({
+    tier: "pro",
+    sleepChoices: [...paidSleep, { seconds: 0, label: "Never" }],
+    snapshots: [...sample.snapshots, { id: "s2", name: "Project" }],
+  }, [], {
+    save_preset: ({ preset }) => emit({ ...state, presets: [preset as Preset] }),
+  });
+  const open = () => userEvent.click(screen.getByRole("button", { name: "New sandbox" }));
+  await screen.findByRole("button", { name: "New sandbox" });
+  await open();
+  await userEvent.click(screen.getByRole("button", { name: "My snapshot" }));
+  await userEvent.selectOptions(screen.getByLabelText("Snapshot"), "s2");
+  await userEvent.click(screen.getByText("4 vCPU / 8 GB"));
+  await userEvent.selectOptions(screen.getByLabelText("Auto sleep"), "0");
+  await userEvent.click(screen.getByRole("button", { name: "Save preset" }));
+  await userEvent.type(screen.getByLabelText("Preset name"), "Build{Enter}");
+  const preset = { id: expect.any(String), name: "Build", source: { snapshotId: "s2" }, vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 0 };
+  expect(invoke).toHaveBeenCalledWith("save_preset", { scope: "scope-a", preset });
+  expect(calls("create_sandbox")).toHaveLength(0);
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await open();
+  const select = screen.getByLabelText("Preset") as HTMLSelectElement;
+  expect(select.value).toBe("");
+  await userEvent.selectOptions(select, "Build");
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", {
+    name: "dev-1", ade: "t3", presetScope: "scope-a", presetId: calls("save_preset")[0][1].preset.id,
+    snapshotId: "s2", vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 0,
+  });
+});
+
+test("a selected preset cannot fall back on refresh and clears when the scope changes", async () => {
+  picked("t3");
+  const { state } = show({
+    tier: "pro", sleepChoices: paidSleep,
+    presets: [{ id: "p", name: "Build", source: { snapshotId: "s1" }, vcpus: 2, memMiB: 4096, autoSuspendAfterSeconds: 600 }],
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  await userEvent.selectOptions(screen.getByLabelText("Preset"), "Build");
+  const create = screen.getByRole("button", { name: "Create sandbox" }) as HTMLButtonElement;
+  expect(create.disabled).toBe(false);
+  for (const change of [
+    { snapshots: [{ id: "other", name: "snap-s1" }] },
+    { sizes: [sample.sizes[1]] },
+    { sleepChoices: sample.sleepChoices },
+    { tier: "free" },
+    { presets: [] },
+  ]) {
+    act(() => emit({ ...state, ...change }));
+    expect(create.disabled).toBe(true);
+    if ("snapshots" in change) expect(screen.getByRole("alert").textContent).toContain("s1");
+  }
+  act(() => emit({ ...state, presetScope: "scope-b" }));
+  expect((screen.getByLabelText("Preset") as HTMLSelectElement).value).toBe("");
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", {
+    name: "dev-1", ade: "t3", snapshotId: undefined, vcpus: 2, memMiB: 4096, autoSuspendAfterSeconds: 1800,
+  });
 });
 
 test("without 30 min the default is the first choice that sleeps", async () => {

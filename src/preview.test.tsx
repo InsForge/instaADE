@@ -28,8 +28,10 @@ import {
   openInAde,
   openSession,
   pause,
+  savePreset,
   signIn,
   signOut,
+  switchOrg,
 } from "./api";
 
 // Each test starts from the preview's own sample data: the next import of the preview module
@@ -50,6 +52,17 @@ test("browser preview renders, navigates and updates sample data without native 
   await userEvent.click(screen.getByRole("option", { name: "org-team" }));
   expect(screen.getByRole("combobox", { name: "Workspace" }).textContent).toBe("org-team");
   await expect(openInAde("a", "t3")).rejects.toMatchObject({ kind: "other", message: expect.stringContaining("browser preview") });
+});
+
+test("preview presets stay in the workspace that saved them", async () => {
+  const { presetScope, orgId } = await getState();
+  const preset = { id: crypto.randomUUID(), name: "Build", source: "standard" as const, vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 1800 };
+  await savePreset(presetScope!, preset);
+  await switchOrg("org-team");
+  expect((await getState()).presets).toEqual([]);
+  await expect(savePreset(presetScope!, preset)).rejects.toMatchObject({ kind: "other" });
+  await switchOrg(orgId!);
+  expect((await getState()).presets).toEqual([preset]);
 });
 
 test("preview update and connect actions preserve other connected ADEs", async () => {

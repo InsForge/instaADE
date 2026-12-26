@@ -45,11 +45,22 @@ pub fn switch_org(core: Shared<'_>, org_id: String) -> Res<()> {
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+pub async fn save_preset(
+    core: Shared<'_>,
+    scope: String,
+    preset: crate::settings::Preset,
+) -> Res<()> {
+    core.inner().save_preset(&scope, preset).await
+}
+
+#[tauri::command]
+#[allow(non_snake_case, clippy::too_many_arguments)]
 pub async fn create_sandbox(
     core: Shared<'_>,
     name: String,
     snapshot_id: Option<String>,
+    preset_id: Option<String>,
+    preset_scope: Option<String>,
     vcpus: u32,
     memMiB: u32,
     auto_suspend_after_seconds: Option<i64>,
@@ -60,6 +71,8 @@ pub async fn create_sandbox(
         .create_sandbox(CreateArgs {
             name,
             snapshot_id,
+            preset_id,
+            preset_scope,
             vcpus,
             mem_mib: memMiB,
             auto_suspend_after_seconds,
