@@ -98,6 +98,12 @@ fn preview_never_contacts_provider_and_collects_independent_holds() {
 fn a_new_sleep_or_reopened_review_invalidates_previous_evidence() {
     let mut m = machine("web");
     assert_eq!(preview(json!([m]))[0]["candidate"], true);
+    let mut stale = m.clone();
+    stale["root"]["links"][0]["verifiedAt"] = json!(m["observedAt"].as_u64().unwrap() - 301);
+    assert_eq!(
+        preview(json!([stale]))[0]["holds"],
+        json!(["root.links[0]: missing, stale or future verification"])
+    );
     let mut recent = m.clone();
     recent["parkedAt"] = json!(m["observedAt"].as_u64().unwrap() - 10);
     let mut waking = m.clone();
@@ -125,7 +131,20 @@ fn a_new_sleep_or_reopened_review_invalidates_previous_evidence() {
 #[test]
 fn unknown_work_foreign_ownership_and_either_exclusion_block_candidates() {
     let mut batch = vec![machine("keep")];
+    let stale = batch[0]["observedAt"].as_u64().unwrap() - 301;
     for (path, value) in [
+        ("/provider/observedAt", json!(stale)),
+        ("/observedAt", json!(stale)),
+        ("/checkout/machineId", json!("foreign")),
+        ("/provider/machineId", json!("foreign")),
+        ("/root/settled", json!(false)),
+        ("/root/idle", json!(false)),
+        ("/root/unanswered", json!(true)),
+        ("/checkout/worktreesClean", Value::Null),
+        ("/checkout/allPushed", Value::Null),
+        ("/checkout/noStashes", Value::Null),
+        ("/pendingOperations", json!(true)),
+        ("/excluded", Value::Null),
         ("/excluded", json!(true)),
         ("/accountId", json!("other")),
         ("/provider/orgId", json!("other")),
