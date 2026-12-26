@@ -170,11 +170,11 @@ pub(crate) async fn create_guarded(
         org_id: req.org_id.clone(),
     };
     let key = new_key();
+    let guard = match workspace {
+        Some(lock) => Some(lock.read().await),
+        None => None,
+    };
     let op = retry_transient(|| async {
-        let _workspace = match workspace {
-            Some(lock) => Some(lock.read().await),
-            None => None,
-        };
         if !current() {
             return Err(crate::api::Error::local(
                 "preset_changed",
@@ -185,6 +185,7 @@ pub(crate) async fn create_guarded(
         client.create(&body, &key).await
     })
     .await?;
+    drop(guard);
     progress(Step::Created(op.machine_id.clone()));
     let machine = wait_op(client, &op, CREATE_WAIT).await?;
     Ok(machine.id)

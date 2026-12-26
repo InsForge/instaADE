@@ -9566,34 +9566,57 @@ mod tests {
         core.switch_org("org-team").unwrap();
         let switching = core.clone();
         let (send, switched) = std::sync::mpsc::channel();
+        let first = std::sync::atomic::AtomicBool::new(true);
         Mock::given(method("POST"))
             .and(path("/v1/machines"))
             .respond_with(move |_: &wiremock::Request| {
                 send.send(switching.switch_org("org-me")).unwrap();
+                if first.swap(false, Ordering::SeqCst) {
+                    return ResponseTemplate::new(503);
+                }
                 ResponseTemplate::new(202).set_body_json(json!({
                     "id": "op1", "machineId": "m1", "type": "create",
                     "state": "queued", "machine": null
                 }))
             })
             .with_priority(1)
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
-        core.create_sandbox(args()).await.unwrap();
-        assert!(switched.try_recv().unwrap().is_err());
+        let mut create = std::pin::pin!(core.create_sandbox(args()));
+        let mut attempts = 0;
+        std::future::poll_fn(|cx| {
+            let result = create.as_mut().poll(cx);
+            for switch in switched.try_iter() {
+                assert!(switch.is_err());
+                attempts += 1;
+            }
+            if attempts == 1 {
+                assert!(core.switch_org("org-me").is_err());
+            }
+            result
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
         assert_eq!(core.state().org_id.as_deref(), Some("org-team"));
         core.switch_org("org-me").unwrap();
-        let bodies: Vec<serde_json::Value> = received(&server)
+        let posts: Vec<_> = received(&server)
             .await
-            .iter()
+            .into_iter()
             .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/machines")
-            .map(|r| serde_json::from_slice(&r.body).unwrap())
             .collect();
-        assert_eq!(
-            bodies,
-            [json!({"name":"dev 1","snapshotId":"s4","orgId":"org-team",
-            "vcpus":8,"memMiB":16384,"autoSuspendAfterSeconds":900})]
-        );
+        assert_eq!(posts.len(), 2);
+        let key = &posts[0].headers["Idempotency-Key"];
+        assert!(!key.is_empty());
+        for post in &posts {
+            assert_eq!(key, &post.headers["Idempotency-Key"]);
+            assert_eq!(
+                post.body_json::<serde_json::Value>().unwrap(),
+                json!({"name":"dev 1","snapshotId":"s4","orgId":"org-team",
+                "vcpus":8,"memMiB":16384,"autoSuspendAfterSeconds":900})
+            );
+        }
     }
 
     #[tokio::test]
