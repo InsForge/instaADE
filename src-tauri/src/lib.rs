@@ -183,7 +183,7 @@ pub fn run() {
                 .unwrap_or_default()
                 .join("t3-proxy");
             core.set_t3_proxy_dir(t3_proxy_dir.clone());
-            if gate.on() {
+            if gate.is_none_or(t3proxy::Gate::on) {
                 let source: t3proxy::hub::ClientSource = {
                     let core = Arc::downgrade(&core);
                     Arc::new(move || core.upgrade().and_then(|c| c.current_client()))
@@ -194,7 +194,7 @@ pub fn run() {
                     Arc::new(t3proxy::hub::KeyringTokenStore),
                     t3proxy::runtime::Tuning::default(),
                     // A T3 without DPoP gets a bearer session only with INSTAADE_T3_PROXY=any.
-                    gate == t3proxy::Gate::Any,
+                    gate == Some(t3proxy::Gate::Any),
                 );
                 core.set_t3_proxy(hub.clone(), gate);
                 tauri::async_runtime::spawn(async move { hub.start_saved().await });
@@ -272,6 +272,8 @@ pub fn run() {
             commands::sign_in,
             commands::sign_out,
             commands::switch_org,
+            commands::t3_proxy,
+            commands::set_t3_proxy_mode,
             commands::create_sandbox,
             commands::connect_sandbox,
             commands::dismiss_progress,

@@ -8,6 +8,7 @@ describe("AppState fixture", () => {
     const state: AppState = fixture as AppState;
     expect(Object.keys(state).sort()).toEqual(
       [
+        "account",
         "signedIn",
         "starting",
         "login",

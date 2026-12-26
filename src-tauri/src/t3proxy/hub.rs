@@ -586,6 +586,7 @@ impl Hub {
         client: &Client,
         id: &str,
         upstream: &str,
+        allow_bearer: bool,
     ) -> Result<Credential> {
         let saved = self
             .tokens
@@ -598,7 +599,7 @@ impl Hub {
                 _ => self.pair_dpop(id, upstream).await,
             };
         }
-        if !self.allow_bearer {
+        if !allow_bearer {
             bail!(
                 "T3 on this sandbox has no DPoP sessions (T3 older than 0.1.11). Use Open in T3 Code, which updates it to this T3 Code's version while its agent is idle, or start InstaADE with INSTAADE_T3_PROXY=any to use a bearer session."
             );
@@ -617,6 +618,7 @@ impl Hub {
         client: &Client,
         id: &str,
         name: &str,
+        allow_bearer: bool,
     ) -> Result<String> {
         if !valid_id(id) {
             bail!("unexpected sandbox id");
@@ -629,7 +631,9 @@ impl Hub {
             .trim_end_matches('/')
             .to_owned();
         let environment_id = self.environment_id(&upstream).await?;
-        let credential = self.credential_for(client, id, &upstream).await?;
+        let credential = self
+            .credential_for(client, id, &upstream, allow_bearer)
+            .await?;
         // Two pairings at once (Pair again twice, say) share one proxy.
         let starting = self.starting.lock().await;
         let existing = self.runtime(id).await;
@@ -718,8 +722,12 @@ impl Hub {
         if let Some(rt) = self.runtime(id).await {
             return !rt.record().client_tokens.is_empty();
         }
+        Self::paired_in(&self.dir, id)
+    }
+
+    pub fn paired_in(dir: &std::path::Path, id: &str) -> bool {
         valid_id(id)
-            && std::fs::read(runtime::record_path(&self.dir.join(id)))
+            && std::fs::read(runtime::record_path(&dir.join(id)))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
                 .is_some_and(|r| !r.client_tokens.is_empty())

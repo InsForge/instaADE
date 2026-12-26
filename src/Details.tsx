@@ -24,6 +24,7 @@ import codexLogo from "./assets/agents/codex.svg";
 import { GitHubSection, GitHubStep } from "./GitHubSignIn";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
+import { T3Pairing, useT3Proxy } from "./T3Proxy";
 import TerminalOpen from "./TerminalOpen";
 import type { AdeId, AppState, SandboxView } from "./types";
 import AdeLogo from "./AdeLogo";
@@ -52,13 +53,13 @@ export function formatMinutes(m: number): string {
 }
 
 /** Keep the existing ability to add an installed ADE without switching modes first. */
-function ConnectAdes({ state, s, onConnect }: { state: AppState; s: SandboxView; onConnect: (id: string, ade: AdeId) => void }) {
+function ConnectAdes({ state, s, onConnect, waitingForProxy }: { state: AppState; s: SandboxView; waitingForProxy: boolean; onConnect: (id: string, ade: AdeId) => void }) {
   const more = state.ades.filter((a) => a.version !== null && !hasAde(s, a.id));
   if (!more.length) return null;
   return (
     <div className="chips" aria-label="Connect another ADE">
       {more.map((a) => (
-        <button key={a.id} className="chip add" aria-label={`Install ${a.name} on ${s.name}`} disabled={BUSY.includes(s.state)} onClick={() => onConnect(s.id, a.id)}>
+        <button key={a.id} className="chip add" aria-label={`Install ${a.name} on ${s.name}`} disabled={BUSY.includes(s.state) || (a.id === "t3" && waitingForProxy)} onClick={() => onConnect(s.id, a.id)}>
           <Plus />{a.name}
         </button>
       ))}
@@ -133,6 +134,11 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
   const [sleepPick, setSleepPick] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const progress = state.progress?.machineId === s.id ? state.progress : null;
+  const desktop = localAde(state, "t3")?.version;
+  const showPairing = !!desktop && (ade !== null || hasAde(s, "t3"));
+  const decision = useT3Proxy(state.account, showPairing ? state.orgId : null, s.id,
+    JSON.stringify([desktop, s.connected, !!state.t3Switch, !!progress]));
+  const waitingForProxy = showPairing && !decision?.view;
 
   // Asked only when the user asks: each new command may mint a 30-day token.
   const fetchSsh = () =>
@@ -252,6 +258,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           <section className="section" aria-labelledby={connectedAdeId}>
             <h2 id={connectedAdeId} className="section-label">Connected ADE</h2>
             <div className="group connected-ade-group">
+              {showPairing && <T3Pairing decision={decision} desktop={desktop} />}
               {s.ades.length ? s.ades.map((id) => {
                 const needsUpdate = id === "t3" && (s.updatePending || s.desktopBehind);
                 // Herdr opens in Herdr Desktop when it is here, and in Terminal one click away.
@@ -283,7 +290,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                       )}
                       {onThisComputer(state, id) ? (
                         <button className="btn primary sm" title={`Open in ${adeName(state, id)}`} aria-label={`Open in ${adeName(state, id)}`}
-                          disabled={BUSY.includes(s.state) || !!progress}
+                          disabled={BUSY.includes(s.state) || !!progress || (id === "t3" && waitingForProxy)}
                           onClick={() => onOpen(s.id, id)}>
                           Open
                         </button>
@@ -301,12 +308,12 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           </section>
 
           {ade && !has && (
-            <button className="btn primary lg" onClick={() => onConnect(s.id, ade)}>
+            <button className="btn primary lg" disabled={ade === "t3" && waitingForProxy} onClick={() => onConnect(s.id, ade)}>
               Install {adeName(state, ade)}
             </button>
           )}
 
-          {ade && <ConnectAdes state={state} s={s} onConnect={onConnect} />}
+          {ade && <ConnectAdes state={state} s={s} waitingForProxy={waitingForProxy} onConnect={onConnect} />}
 
           <section className="section">
             <h2 className="section-label">Agents</h2>
@@ -356,7 +363,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
 
           {paired && (
             <div className="pair">
-              <button className="btn md" onClick={() => run(() => pairAgain(s.id))}>
+              <button className="btn md" disabled={waitingForProxy} onClick={() => run(() => pairAgain(s.id))}>
                 Pair again
               </button>
               {!s.desktopBehind && (

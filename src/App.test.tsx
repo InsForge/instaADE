@@ -21,6 +21,7 @@ import App from "./App";
 
 /** Typed literal: tsc checks every nested field against AppState. */
 const sample: AppState = {
+  account: 1,
   signedIn: true,
   starting: false,
   login: "alex",
@@ -77,6 +78,7 @@ function show(over: Partial<AppState>, sandboxes: Partial<SandboxView>[] = [], a
   invoke.mockImplementation((cmd: string, args: Record<string, unknown>) => {
     if (answers[cmd]) return Promise.resolve().then(() => answers[cmd](args));
     if (cmd === "get_state") return Promise.resolve(state);
+    if (cmd === "t3_proxy") return Promise.resolve({ mode: "tested", fromEnv: false, proxy: false, reason: "unverified" });
     if (cmd === "agent_status") return Promise.resolve(false);
     if (cmd === "ssh_command") return Promise.resolve("ssh dev-1@ssh.instabox.sh");
     return Promise.resolve();
@@ -987,6 +989,44 @@ test("details check agent status once for a running sandbox, never for a paused 
   expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
   expect(calls("agent_status").length).toBe(2);
   expect(calls("github_status").length).toBe(1);
+});
+
+test("Details replaces a stale T3 decision when the desktop changes", async () => {
+  let finish!: (value: unknown) => void;
+  const waiting = new Promise((resolve) => { finish = resolve; });
+  let first = true;
+  const { state } = show({}, [{}], {
+    t3_proxy: () => {
+      if (!first) return { proxy: true, reason: "paired", mode: "tested", fromEnv: false };
+      first = false;
+      return waiting;
+    },
+  });
+  await userEvent.click(await screen.findByText("dev-1"));
+  await screen.findByText("Checking T3 proxy…");
+  expect((screen.getByRole("button", { name: "Pair again" }) as HTMLButtonElement).disabled).toBe(true);
+  act(() => emit({ ...state, t3: "0.1.14", ades: [{ ...t3Ade, version: "0.1.14" }] }));
+  await screen.findByText("T3 pairing · Local proxy");
+  await act(async () => finish({ proxy: false, reason: "unverified", mode: "tested", fromEnv: false }));
+  expect(screen.getByText(/already uses this local address/)).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Pair again" }));
+  expect(invoke).toHaveBeenCalledWith("pair_again", { id: "a", ade: "t3" });
+});
+
+test("Settings saves T3 mode for this workspace and shows an environment override", async () => {
+  const { state } = show({}, [{}], {
+    t3_proxy: ({ org }) => org === "org-me"
+      ? { proxy: false, reason: "unverified", mode: "tested", fromEnv: false }
+      : { proxy: false, reason: "off", mode: "off", fromEnv: true },
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  const select = await screen.findByRole("combobox", { name: "T3 proxy for new pairings" });
+  await userEvent.selectOptions(select, "experimental");
+  expect(invoke).toHaveBeenCalledWith("set_t3_proxy_mode", { account: 1, org: "org-me", mode: "experimental" });
+  act(() => emit({ ...state, orgId: "org-team" }));
+  await screen.findByText(/INSTAADE_T3_PROXY sets off mode/);
+  const forced = screen.getByRole("combobox", { name: "T3 proxy for new pairings" }) as HTMLSelectElement;
+  expect([forced.value, forced.disabled]).toEqual(["off", true]);
 });
 
 test("details: Pause, Pair again and a confirmed delete", async () => {

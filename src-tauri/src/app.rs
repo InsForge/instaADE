@@ -522,9 +522,19 @@ impl Github {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct T3ProxyView {
+    mode: t3proxy::Gate,
+    from_env: bool,
+    proxy: bool,
+    reason: &'static str,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
+    pub account: u64,
     pub signed_in: bool,
     /// From launch until the app has read the saved sign-in: `signed_in` is not known yet, so
     /// the UI shows neither the sign-in nor the list. Any account change ends it too.
@@ -1405,7 +1415,7 @@ pub struct Core {
     onboarded: Mutex<HashSet<String>>,
     /// The T3 local proxy, with the gate `INSTAADE_T3_PROXY` gave at startup. Set at startup
     /// unless that turns it off.
-    t3_proxy: OnceLock<(Arc<t3proxy::Hub>, t3proxy::Gate)>,
+    t3_proxy: OnceLock<(Arc<t3proxy::Hub>, Option<t3proxy::Gate>)>,
     /// The T3 proxy's folder, set at startup also when `INSTAADE_T3_PROXY` turns it off: a
     /// direct pairing then clears what a failed proxy pairing left there.
     t3_proxy_dir: OnceLock<PathBuf>,
@@ -1927,40 +1937,118 @@ impl Core {
 
     /// Turns the T3 local proxy on, with `gate` (`INSTAADE_T3_PROXY`): Open in T3 Code, Pair
     /// again and Install pair T3 Code with it from here on.
-    pub fn set_t3_proxy(&self, hub: Arc<t3proxy::Hub>, gate: t3proxy::Gate) {
+    pub fn set_t3_proxy(&self, hub: Arc<t3proxy::Hub>, gate: Option<t3proxy::Gate>) {
         let _ = self.t3_proxy.set((hub, gate));
     }
 
-    /// The T3 proxy when it pairs `ade` on sandbox `id` with T3 Code at `desktop`: only T3, only
-    /// for a T3 Code version the proxy was tried with unless `INSTAADE_T3_PROXY=any`. A sandbox
-    /// T3 Code already reaches through the proxy keeps it whatever the version, such as after
-    /// T3 Code updated itself: T3 Code refuses a pairing for an environment it saved under
-    /// another address.
+    pub async fn t3_proxy(&self, account: u64, org: &str, id: Option<&str>) -> Res<T3ProxyView> {
+        let desktop = self
+            .read_in(account, |i| {
+                (i.selects(org) && id.is_none_or(|id| i.state.sandboxes.iter().any(|s| s.id == id)))
+                    .then(|| i.sync_version(Ade::T3))
+            })
+            .flatten()
+            .ok_or_else(not_signed_in)?;
+        self.t3_decision(account, id, Some(org), desktop.as_deref())
+            .await
+    }
+
+    pub fn set_t3_proxy_mode(
+        self: &Arc<Self>,
+        account: u64,
+        org: &str,
+        mode: t3proxy::Gate,
+    ) -> Res<()> {
+        let user = self
+            .read_in(account, |i| i.data.user().filter(|_| i.selects(org)))
+            .flatten()
+            .ok_or_else(not_signed_in)?;
+        if !matches!(self.t3_proxy.get(), Some((_, None))) {
+            return Err(ErrorView::other("INSTAADE_T3_PROXY sets the proxy mode."));
+        }
+        self.settings
+            .get()
+            .ok_or_else(|| ErrorView::other("Settings are unavailable."))?
+            .set_proxy_mode(user, org, mode, &self.gate(account))
+            .map_err(ErrorView::other)
+    }
+
+    async fn t3_decision(
+        &self,
+        account: u64,
+        id: Option<&str>,
+        org: Option<&str>,
+        desktop: Option<&str>,
+    ) -> Res<T3ProxyView> {
+        use t3proxy::Gate;
+        let environment = self.t3_proxy.get().map_or(Some(Gate::Off), |(_, g)| *g);
+        let mode = match (environment, self.settings.get()) {
+            (Some(mode), _) => mode,
+            (None, None) => Gate::Tested,
+            (None, Some(store)) => {
+                let (user, org) = self
+                    .read_in(account, |i| {
+                        let org = org.or_else(|| {
+                            i.data
+                                .machines
+                                .iter()
+                                .find(|m| Some(m.id.as_str()) == id)
+                                .map(|m| m.org_id.as_str())
+                        })?;
+                        Some((i.data.user()?, org.to_owned()))
+                    })
+                    .flatten()
+                    .ok_or_else(not_signed_in)?;
+                store.proxy_mode(user, &org).map_err(ErrorView::other)?
+            }
+        };
+        let paired = match (id, self.t3_proxy.get()) {
+            (Some(id), Some((hub, _))) => hub.paired(id).await,
+            (Some(id), None) => self
+                .t3_proxy_dir
+                .get()
+                .is_some_and(|dir| t3proxy::Hub::paired_in(dir, id)),
+            _ => false,
+        };
+        if paired && environment == Some(Gate::Off) {
+            return Err(ErrorView::other(
+                "T3 Code saved a local proxy address. Remove INSTAADE_T3_PROXY=off or 0 and restart InstaADE to use it.",
+            ));
+        }
+        let proxy = paired || mode.takes(desktop);
+        let reason = match mode {
+            _ if paired => "paired",
+            Gate::Off => "off",
+            Gate::Any => "experimental",
+            Gate::Tested if proxy => "tested",
+            Gate::Tested if desktop.is_none() => "unknown",
+            Gate::Tested => "unverified",
+        };
+        Ok(T3ProxyView {
+            mode,
+            from_env: environment.is_some(),
+            proxy,
+            reason,
+        })
+    }
+
     async fn t3_proxy_for(
         &self,
         ade: Ade,
         id: &str,
         desktop: Option<&str>,
-    ) -> Option<Arc<t3proxy::Hub>> {
+        account: u64,
+        org: Option<&str>,
+    ) -> Res<Option<(Arc<t3proxy::Hub>, bool)>> {
         if ade != Ade::T3 {
-            return None;
+            return Ok(None);
         }
-        let (hub, gate) = self.t3_proxy.get()?;
-        if gate.takes(desktop) {
-            return Some(hub.clone());
-        }
-        if hub.paired(id).await {
-            self.log(format!(
-                "t3 proxy: {id}: T3 Code reaches it through the proxy, which it keeps for T3 Code {}",
-                desktop.unwrap_or("(unknown)")
-            ));
-            return Some(hub.clone());
-        }
-        self.log(format!(
-            "t3 proxy: T3 Code {} is not a version the proxy was tried with; pairing directly",
-            desktop.unwrap_or("(unknown)")
-        ));
-        None
+        let decision = self.t3_decision(account, Some(id), org, desktop).await?;
+        Ok(self
+            .t3_proxy
+            .get()
+            .filter(|_| decision.proxy)
+            .map(|(hub, _)| (hub.clone(), decision.mode == t3proxy::Gate::Any)))
     }
 
     pub fn set_t3_proxy_dir(&self, dir: PathBuf) {
@@ -1983,6 +2071,7 @@ impl Core {
     async fn proxy_pair_link(
         &self,
         hub: &Arc<t3proxy::Hub>,
+        allow_bearer: bool,
         client: &Client,
         id: &str,
         account: u64,
@@ -1997,13 +2086,15 @@ impl Core {
             })
             .flatten()
             .unwrap_or_else(|| id.to_string());
-        hub.pair_link(client, id, &name).await.map_err(|e| {
-            if crate::errors::is_network(&e) {
-                ErrorView::no_connection()
-            } else {
-                ErrorView::other(format!("The T3 proxy could not pair: {e:#}"))
-            }
-        })
+        hub.pair_link(client, id, &name, allow_bearer)
+            .await
+            .map_err(|e| {
+                if crate::errors::is_network(&e) {
+                    ErrorView::no_connection()
+                } else {
+                    ErrorView::other(format!("The T3 proxy could not pair: {e:#}"))
+                }
+            })
     }
 
     fn gate(self: &Arc<Self>, account: u64) -> FlowGate {
@@ -2115,6 +2206,7 @@ impl Core {
             let mut i = self.lock();
             i.account += 1;
             i.state = i.state.signed_out();
+            i.state.account = i.account;
             i.data = Data::default();
             i.session = session.map(Arc::new);
             i.client = i.session.clone().map(|s| {
@@ -2933,7 +3025,14 @@ impl Core {
         let r = connect::create_and_connect(&client, ade, &req, &version, &progress).await;
         let id = made.get().map(String::as_str);
         let out = self
-            .finish_connect(ade, id, r, &version, account, in_app)
+            .finish_connect(
+                ade,
+                (id, req.org_id.as_deref()),
+                r,
+                &version,
+                account,
+                in_app,
+            )
             .await;
         self.unless_deleted(account, id, out)
     }
@@ -2985,7 +3084,7 @@ impl Core {
         );
         let r =
             connect::connect_existing(&client, ade, id, &version, self.progress_cb(account)).await;
-        self.finish_connect(ade, Some(id), r, &version, account, in_app)
+        self.finish_connect(ade, (Some(id), None), r, &version, account, in_app)
             .await
     }
 
@@ -3162,10 +3261,15 @@ impl Core {
                 // would only show "credential invalid".
                 pairing.map_err(ErrorView::from)?;
             }
-            let link = match self.t3_proxy_for(ade, id, version.as_deref()).await {
+            let link = match self
+                .t3_proxy_for(ade, id, version.as_deref(), account, None)
+                .await?
+            {
                 // T3 Code pairs with the sandbox's local proxy.
-                Some(hub) => {
-                    let link = self.proxy_pair_link(&hub, &client, id, account).await?;
+                Some((hub, bearer)) => {
+                    let link = self
+                        .proxy_pair_link(&hub, bearer, &client, id, account)
+                        .await?;
                     if self.offer_t3_switch(&hub, id, account).await {
                         return Ok(());
                     }
@@ -4303,7 +4407,10 @@ impl Core {
             // Like Open: a sandbox whose old setup would refuse this pairing is synced first,
             // and gets no link when that could not bring its setup up to date.
             let desktop = self.read_in(account, |i| i.sync_version(ade)).flatten();
-            let link = if let Some(hub) = self.t3_proxy_for(ade, id, desktop.as_deref()).await {
+            let link = if let Some((hub, bearer)) = self
+                .t3_proxy_for(ade, id, desktop.as_deref(), account, None)
+                .await?
+            {
                 // T3 Code pairs with the sandbox's local proxy. The proxy pairs with
                 // T3 there with DPoP, which needs the current setup just as T3 Code would: the
                 // same sync first, the same errors.
@@ -4312,7 +4419,9 @@ impl Core {
                 })
                 .await
                 .map_err(ErrorView::from)?;
-                let link = self.proxy_pair_link(&hub, &client, id, account).await?;
+                let link = self
+                    .proxy_pair_link(&hub, bearer, &client, id, account)
+                    .await?;
                 if self.offer_t3_switch(&hub, id, account).await {
                     return Ok(());
                 }
@@ -5013,7 +5122,7 @@ impl Core {
     async fn finish_connect(
         self: &Arc<Self>,
         ade: Ade,
-        id: Option<&str>,
+        (id, org): (Option<&str>, Option<&str>),
         r: Result<Connected, SandboxError>,
         version: &str,
         account: u64,
@@ -5065,9 +5174,13 @@ impl Core {
                         self.open_terminal_login(ade, &c.machine_id, account).await
                     }
                     Some(link) => {
-                        match self.t3_proxy_for(ade, &c.machine_id, Some(version)).await {
+                        match self
+                            .t3_proxy_for(ade, &c.machine_id, Some(version), account, org)
+                            .await
+                        {
+                            Err(e) => Err(e),
                             // T3 Code pairs with the sandbox's local proxy instead.
-                            Some(hub) => match self.current_client() {
+                            Ok(Some((hub, bearer))) => match self.current_client() {
                                 Some(client) => {
                                     let paired_before = self
                                         .read_in(account, |i| {
@@ -5075,7 +5188,13 @@ impl Core {
                                         })
                                         .unwrap_or(true);
                                     let link = self
-                                        .proxy_pair_link(&hub, &client, &c.machine_id, account)
+                                        .proxy_pair_link(
+                                            &hub,
+                                            bearer,
+                                            &client,
+                                            &c.machine_id,
+                                            account,
+                                        )
                                         .await;
                                     // T3 Code gets only the proxy's address from here, so it
                                     // has no published port to switch from.
@@ -5086,7 +5205,7 @@ impl Core {
                                 }
                                 None => Err(not_signed_in()),
                             },
-                            None => {
+                            Ok(None) => {
                                 self.t3_paired_directly(ade, &c.machine_id).await;
                                 self.open_for(account, link)
                             }
@@ -6559,6 +6678,7 @@ mod tests {
             .map(String::as_str)
             .collect();
         let want: std::collections::BTreeSet<&str> = [
+            "account",
             "signedIn",
             "starting",
             "login",
@@ -6831,9 +6951,16 @@ mod tests {
             host_id: None,
             ..connected_result("t", "0.1.9")
         };
-        core.finish_connect(Ade::T3, None, Ok(c), "0.1.11", core.account(), false)
-            .await
-            .unwrap();
+        core.finish_connect(
+            Ade::T3,
+            (None, None),
+            Ok(c),
+            "0.1.11",
+            core.account(),
+            false,
+        )
+        .await
+        .unwrap();
         let v = &core.state().sandboxes[0];
         assert!(v.connected && v.update_pending && !v.desktop_behind);
         assert_eq!(v.t3_version.as_deref(), Some("0.1.9"));
@@ -6853,7 +6980,7 @@ mod tests {
         assert!(!core.state().sandboxes[0].connected);
         core.finish_connect(
             Ade::T3,
-            None,
+            (None, None),
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             core.account(),
@@ -6882,7 +7009,7 @@ mod tests {
         });
         core.finish_connect(
             Ade::T3,
-            None,
+            (None, None),
             Ok(connected_result("t", "0.1.12")),
             "0.1.11",
             core.account(),
@@ -8237,7 +8364,7 @@ mod tests {
         });
         core.finish_connect(
             Ade::T3,
-            None,
+            (None, None),
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             core.account(),
@@ -8341,7 +8468,7 @@ mod tests {
         let before = core.state();
         core.finish_connect(
             Ade::T3,
-            None,
+            (None, None),
             Ok(connected_result("t", "0.1.11")),
             "0.1.11",
             started,
@@ -9580,7 +9707,7 @@ mod tests {
             t3proxy::runtime::Tuning::default(),
             false,
         );
-        core.set_t3_proxy(hub, t3proxy::Gate::parse(None));
+        core.set_t3_proxy(hub, None);
         let r = core.pair_again("m1", None).await;
         (core, r, server.received_requests().await.unwrap())
     }
@@ -9711,7 +9838,7 @@ mod tests {
                 t3proxy::runtime::Tuning::default(),
                 false,
             );
-            core.set_t3_proxy(hub, t3proxy::Gate::parse(None));
+            core.set_t3_proxy(hub, None);
         }
         (core, opened, copied, server)
     }
@@ -9740,7 +9867,7 @@ mod tests {
             t3proxy::runtime::Tuning::default(),
             false,
         );
-        core.set_t3_proxy(hub, t3proxy::Gate::Tested);
+        core.set_t3_proxy(hub, Some(t3proxy::Gate::Tested));
 
         let e = core.pair_again("m1", None).await.unwrap_err();
         assert_eq!(e, ErrorView::no_connection());
@@ -9795,7 +9922,7 @@ mod tests {
             t3proxy::runtime::Tuning::default(),
             false,
         );
-        core.set_t3_proxy(hub, t3proxy::Gate::parse(None));
+        core.set_t3_proxy(hub, None);
         let refused = format!("The T3 proxy could not pair: {KEYCHAIN_DENIED}");
         let error = || core.state().error.map(|e| e.message);
 
@@ -9864,6 +9991,11 @@ mod tests {
         // guide shows instead of the pairing link, which T3 Code would refuse.
         let dir = tempfile::tempdir().unwrap();
         let (core, opened, copied, server) = t3_switch_core(true, Some(dir.path())).await;
+        let decision = core
+            .t3_proxy(core.account(), "org-me", Some("m1"))
+            .await
+            .unwrap();
+        assert_eq!((decision.proxy, decision.reason), (true, "tested"));
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert!(take(&opened).is_empty(), "no pairing link opened");
         let guide = core.state().t3_switch.expect("the guide shows");
@@ -9895,9 +10027,34 @@ mod tests {
         // T3 Code updated itself to a version the proxy was not tried with. It reaches this
         // sandbox through the proxy, so it keeps it: T3 Code would refuse the published port.
         core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.14".into())));
+        core.set_settings(Arc::new(crate::settings::MemorySettings::default()));
+        core.set_t3_proxy_mode(core.account(), "org-me", t3proxy::Gate::Off)
+            .unwrap();
+        let decision = core
+            .t3_proxy(core.account(), "org-me", Some("m1"))
+            .await
+            .unwrap();
+        assert_eq!((decision.proxy, decision.reason), (true, "paired"));
         assert_eq!(core.pair_again("m1", None).await, Ok(()));
-        assert!(proxy_link(&take(&opened)), "still the proxy's pairing link");
-        core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.13".into())));
+        let links = take(&opened);
+        assert!(proxy_link(&links), "still the proxy's pairing link");
+        let link = Url::parse(&links[0]).unwrap();
+        assert!(
+            link.query_pairs()
+                .next()
+                .unwrap()
+                .1
+                .starts_with(&guide.new_address)
+        );
+        let (disabled, links, _, _api) = t3_switch_core(true, None).await;
+        disabled.set_t3_proxy_dir(dir.path().to_path_buf());
+        let refusal = disabled
+            .t3_proxy(disabled.account(), "org-me", Some("m1"))
+            .await
+            .unwrap_err();
+        assert!(refusal.message.contains("INSTAADE_T3_PROXY"));
+        assert_eq!(disabled.pair_again("m1", None).await, Err(refusal));
+        assert!(take(&links).is_empty());
 
         // Done (or Don't show again): not offered again for that sandbox, also after a restart.
         let dir = tempfile::tempdir().unwrap();
@@ -10049,20 +10206,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (core, opened, _, _server) = t3_switch_core(true, Some(dir.path())).await;
         assert!(
-            core.t3_proxy_for(Ade::T3, "m1", Some("0.1.13"))
+            core.t3_proxy_for(Ade::T3, "m1", Some("0.1.13"), core.account(), None)
                 .await
+                .unwrap()
                 .is_some()
         );
         assert!(
-            core.t3_proxy_for(Ade::Cmux, "m1", Some("0.1.13"))
+            core.t3_proxy_for(Ade::Cmux, "m1", Some("0.1.13"), core.account(), None)
                 .await
+                .unwrap()
                 .is_none()
         );
         // T3 Code 0.1.10: the published port, as before, and no guide.
         core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.10".into())));
         assert!(
-            core.t3_proxy_for(Ade::T3, "m1", Some("0.1.10"))
+            core.t3_proxy_for(Ade::T3, "m1", Some("0.1.10"), core.account(), None)
                 .await
+                .unwrap()
                 .is_none()
         );
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
@@ -10077,8 +10237,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn t3_pairing_follows_the_workspace_decision_for_unverified_and_disabled_versions() {
+        use t3proxy::Gate;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, opened, _, server) = t3_switch_core(false, Some(dir.path())).await;
+        core.set_settings(Arc::new(crate::settings::FileSettings::new(
+            dir.path().join("settings.json"),
+        )));
+        let account = core.account();
+        let nightly = "0.1.11-nightly.20261119.4918";
+        for (desktop, mode, reason, proxy) in [
+            (nightly, Gate::Tested, "unverified", false),
+            ("0.1.13", Gate::Off, "off", false),
+            (nightly, Gate::Any, "experimental", true),
+        ] {
+            core.update(|i| i.state.set_desktop(Ade::T3, Some(desktop.into())));
+            core.set_t3_proxy_mode(account, "org-me", mode).unwrap();
+            let decision = core.t3_proxy(account, "org-me", Some("m1")).await.unwrap();
+            assert_eq!(
+                (decision.proxy, decision.reason, decision.from_env),
+                (proxy, reason, false)
+            );
+            core.pair_again("m1", Some(Ade::T3)).await.unwrap();
+            if proxy {
+                let guide = core.state().t3_switch.unwrap();
+                assert!(guide.new_address.starts_with("http://localhost:"));
+                assert!(take(&opened).is_empty());
+            } else {
+                let links = take(&opened);
+                let link = Url::parse(&links[0]).unwrap();
+                assert_eq!(
+                    link.query_pairs().next().unwrap().1,
+                    format!("{}/pair#token=abc123", server.uri())
+                );
+            }
+        }
+        assert!(core.set_t3_proxy_mode(account, "other", Gate::Off).is_err());
+        assert!(
+            core.set_t3_proxy_mode(account + 1, "org-me", Gate::Off)
+                .is_err()
+        );
+        assert_eq!(
+            core.t3_proxy(account, "org-me", None).await.unwrap().mode,
+            Gate::Any
+        );
+    }
+
+    #[tokio::test]
     async fn the_t3_switch_guide_never_shows_with_the_proxy_off() {
         let (core, opened, _, _server) = t3_switch_core(true, None).await;
+        let store = Arc::new(crate::settings::MemorySettings::default());
+        store
+            .set_proxy_mode(7, "org-me", t3proxy::Gate::Any, &crate::gate::Open)
+            .unwrap();
+        core.set_settings(store);
+        let decision = core
+            .t3_proxy(core.account(), "org-me", Some("m1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (decision.proxy, decision.reason, decision.from_env),
+            (false, "off", true)
+        );
         assert_eq!(core.open_in_ade("m1", Some(Ade::T3)).await, Ok(()));
         assert_eq!(core.pair_again("m1", None).await, Ok(()));
         let opened = take(&opened);
@@ -13815,7 +14035,7 @@ mod tests {
                 Err(SandboxError::Timeout)
             };
             let _ = core
-                .finish_connect(Ade::T3, None, r, "0.1.11", old, false)
+                .finish_connect(Ade::T3, (None, None), r, "0.1.11", old, false)
                 .await;
             c.check(core.account() != old, format!("ok={ok}: no switch"));
             let s = core.state();

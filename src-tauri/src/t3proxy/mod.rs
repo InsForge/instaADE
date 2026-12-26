@@ -75,16 +75,18 @@ pub const FLAG: &str = "INSTAADE_T3_PROXY";
 /// `Bearer` and `DPoP` tokens alike without checking the proof.
 pub const TESTED_T3: &[&str] = &["0.1.13"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Gate {
     Off,
     Tested,
+    #[serde(rename = "experimental")]
     Any,
 }
 
 impl Gate {
-    pub fn from_env() -> Gate {
-        Gate::parse(std::env::var(FLAG).ok().as_deref())
+    pub fn from_env() -> Option<Gate> {
+        std::env::var(FLAG).ok().map(|v| Gate::parse(Some(&v)))
     }
 
     /// `INSTAADE_T3_PROXY`: on for the tested versions unless it says `0`, `off` or `any`.
