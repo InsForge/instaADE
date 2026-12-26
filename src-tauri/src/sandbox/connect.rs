@@ -499,6 +499,17 @@ pub async fn pair_link(client: &Client, ade: Ade, id: &str) -> Result<String, Sa
             stderr_tail: format!("{} does not pair", ade.name()),
         });
     };
+    let code = pair_code(client, ade, id, p).await?;
+    let port = client.publish_port(id, p.port).await?;
+    Ok((p.link)(&port.url, &code))
+}
+
+pub async fn pair_code(
+    client: &Client,
+    ade: Ade,
+    id: &str,
+    p: crate::ade::Pairing,
+) -> Result<String, SandboxError> {
     let pair = client
         .exec(
             id,
@@ -523,8 +534,7 @@ pub async fn pair_link(client: &Client, ade: Ade, id: &str) -> Result<String, Sa
             stderr_tail: format!("{} did not return a pairing code", ade.short_name()),
         });
     };
-    let port = client.publish_port(id, p.port).await?;
-    Ok((p.link)(&port.url, &code))
+    Ok(code)
 }
 
 /// Pairs the ADE's desktop app again with a connected sandbox: wakes it, makes a new

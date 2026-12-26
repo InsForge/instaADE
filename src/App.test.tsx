@@ -989,6 +989,38 @@ test("details check agent status once for a running sandbox, never for a paused 
   expect(calls("github_status").length).toBe(1);
 });
 
+test("details copy one pairing link at a time without opening T3 and confirm only successful copies", async () => {
+  let finish!: () => void;
+  show({}, [{}], {
+    copy_t3_pairing_link: () => new Promise<void>((resolve) => { finish = resolve; }),
+  });
+  await userEvent.click(await screen.findByText("dev-1"));
+  const button = screen.getByRole("button", { name: "Copy pairing link" }) as HTMLButtonElement;
+  await userEvent.click(button);
+  expect(button.disabled).toBe(true);
+  await userEvent.click(button);
+  expect(calls("copy_t3_pairing_link")).toEqual([["copy_t3_pairing_link", { id: "a" }]]);
+  expect(screen.queryByText("Copied!")).toBeNull();
+
+  vi.useFakeTimers();
+  try {
+    await act(async () => finish());
+    expect(button.textContent).toBe("Copied!");
+    act(() => vi.advanceTimersByTime(2000));
+    expect(button.textContent).toBe("Copy pairing link");
+  } finally {
+    vi.useRealTimers();
+  }
+
+  invoke.mockRejectedValueOnce({ kind: "other", message: "Could not copy the pairing link." });
+  await userEvent.click(button);
+  expect(await screen.findByText("Could not copy the pairing link.")).toBeTruthy();
+  expect(button.disabled).toBe(false);
+  expect(screen.queryByText("Copied!")).toBeNull();
+  expect(calls("open_in_t3")).toHaveLength(0);
+  expect(calls("pair_again")).toHaveLength(0);
+});
+
 test("details: Pause, Pair again and a confirmed delete", async () => {
   show({}, [{}]);
   await userEvent.click(await screen.findByText("dev-1"));
