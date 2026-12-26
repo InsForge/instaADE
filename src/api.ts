@@ -26,6 +26,7 @@ export const switchOrg = (orgId: string) => invoke<void>("switch_org", { orgId }
 export const createSandbox = (a: {
   name: string;
   snapshotId?: string;
+  templateId?: string;
   vcpus: number;
   memMiB: number;
   autoSuspendAfterSeconds?: number;
