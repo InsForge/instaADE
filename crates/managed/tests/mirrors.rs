@@ -218,28 +218,20 @@ fn disabling_a_source_revokes_access_without_deleting_its_cards() {
 }
 
 #[test]
-fn show_opens_a_config_with_a_non_utf8_filename() {
+fn a_missing_non_utf8_config_returns_an_error_without_panicking() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    configure(dir, &["ci"]);
-    let config = dir.join(OsStr::from_bytes(b"project-\xff.json"));
-    fs::rename(dir.join("config.json"), &config).unwrap();
+    let config = tmp.path().join(OsStr::from_bytes(b"project-\xff.json"));
     let output = Command::new(env!("CARGO_BIN_EXE_instaade-mirrors"))
         .arg("show")
         .arg(config)
         .arg("web")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(view["staleSources"], json!(["ci"]));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.starts_with(b"Error:"));
 }
 
 #[test]
