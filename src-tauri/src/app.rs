@@ -9376,7 +9376,7 @@ mod tests {
         assert!(
             !execs
                 .iter()
-                .any(|e| e.contains(r#""cmd":"set -eu\nprobe="#)),
+                .any(|e| e.contains(r#""cmd":"set -eu\nexec 9>>"#)),
             "no refresh of a current setup"
         );
         assert!(
@@ -9407,7 +9407,7 @@ mod tests {
         // The refresh first: its comments name `t3 pair` too.
         for (priority, cmd, stdout, code, stderr) in [
             (1, "t3 --version", found, 0, ""),
-            (1, r#""cmd":"set -eu\nprobe="#, "", code, stderr),
+            (1, r#""cmd":"set -eu\nexec 9>>"#, "", code, stderr),
             (2, "t3 pair", "Token: abc123\n", 0, ""),
         ] {
             Mock::given(method("POST"))
@@ -9541,7 +9541,7 @@ mod tests {
             cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})).await;
         for (cmd, stdout, code, stderr) in [
             ("t3 --version", "t3 v0.1.13\n", 0, ""),
-            (r#""cmd":"set -eu\nprobe="#, "", code, stderr),
+            (r#""cmd":"set -eu\nexec 9>>"#, "", code, stderr),
         ] {
             Mock::given(method("POST"))
                 .and(path("/v1/machines/m1/exec"))
@@ -9588,7 +9588,7 @@ mod tests {
     #[tokio::test]
     async fn pair_again_through_the_t3_proxy_brings_an_old_setup_up_to_date_first() {
         let refresh = |r: &wiremock::Request| {
-            String::from_utf8_lossy(&r.body).contains(r#""cmd":"set -eu\nprobe="#)
+            String::from_utf8_lossy(&r.body).contains(r#""cmd":"set -eu\nexec 9>>"#)
         };
         let publish = |r: &wiremock::Request| r.url.path().ends_with("/ports");
         // T3 busy: the established busy error, and the proxy is not asked to pair.
