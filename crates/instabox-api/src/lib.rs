@@ -2,6 +2,7 @@
 
 pub mod types;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -307,12 +308,20 @@ impl Client {
             next_cursor: Option<String>,
         }
         let mut all = Vec::new();
+        let mut seen = HashSet::new();
         let mut cursor: Option<String> = None;
         loop {
             let mut req = Req::new(Method::GET, &["v1", "machines"]);
             req.query.push(("limit", PAGE_LIMIT.to_string()));
-            if let Some(c) = &cursor {
-                req.query.push(("cursor", c.clone()));
+            if let Some(c) = cursor {
+                if !seen.insert(c.clone()) {
+                    return Err(Error::local(
+                        "bad_response",
+                        "machine list returned a repeated cursor",
+                        false,
+                    ));
+                }
+                req.query.push(("cursor", c));
             }
             let page: R = self.call(req).await?;
             all.extend(page.machines);
@@ -774,6 +783,25 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(ids, ["m1", "m2"]);
+    }
+
+    #[tokio::test]
+    async fn machines_rejects_repeated_cursors() {
+        let server = MockServer::start().await;
+        for next in [Some("a"), Some("b"), Some("a"), None] {
+            Mock::given(method("GET"))
+                .and(path("/v1/machines"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"machines": [machine_json("m1")], "nextCursor": next}),
+                ))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        let (c, _) = client(&server);
+        let err = c.machines().await.unwrap_err();
+        assert_eq!(err.code, "bad_response");
+        assert!(!err.retryable);
     }
 
     #[tokio::test]
