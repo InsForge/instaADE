@@ -289,6 +289,7 @@ pub fn run() {
             commands::resume,
             commands::delete,
             commands::resize,
+            commands::resize_disk,
             commands::set_auto_sleep,
             commands::orbs_set_up,
             commands::orbs_refresh,
