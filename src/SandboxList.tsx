@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
-import { agentSignIn, isBrowserPreview, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
+import { agentSignIn, dismissCreate, isBrowserPreview, pause, reinstallT3, resume, retryCreate, switchOrg, T3_DOWNLOAD_URL } from "./api";
 import type { Agent } from "./api";
 import { AdeMissing } from "./AdeCards";
 import { AdeBadge, adeName, connectedHere, hasAde, localAde } from "./ades";
@@ -168,6 +168,36 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
   );
 }
 
+function UnconfirmedRow({ id, name, run }: AppState["pendingCreates"][number] & { run: Run }) {
+  const row = useRef<HTMLLIElement>(null);
+  const [busy, setBusy] = useState(false);
+  const submit = (action: (id: string) => Promise<void>) => {
+    setBusy(true);
+    void run(async () => {
+      try {
+        await action(id);
+      } catch (error) {
+        if (row.current) throw error;
+      }
+    }).finally(() => setBusy(false));
+  };
+  return (
+    <li ref={row} className="row pending" aria-label={name}>
+      <div className="row-title">
+        <span className="name" title={name}>{name}</span>
+      </div>
+      <Line tone="amber" text="Creation unconfirmed">
+        <button className="btn sm" disabled={busy} title="Retry the original request without creating a duplicate" onClick={() => submit(retryCreate)}>
+          Retry
+        </button>
+        <button className="btn sm" disabled={busy} title="Hide this request without deleting the sandbox or freeing its name" onClick={() => submit(dismissCreate)}>
+          Dismiss
+        </button>
+      </Line>
+    </li>
+  );
+}
+
 /** A create in flight before its sandbox is in the list. */
 function PendingRow({
   state,
@@ -257,7 +287,8 @@ export default function SandboxList(props: Props) {
   const offered = updateOffered(state.update);
   const p = state.progress;
   const showPending = p !== null && !state.sandboxes.some((s) => s.id === p.machineId);
-  const empty = state.sandboxes.length === 0 && !showPending;
+  const pendingCreates = state.pendingCreates ?? [];
+  const empty = state.sandboxes.length === 0 && !showPending && pendingCreates.length === 0;
   const missing = mode !== "instabox" && localAde(state, mode)?.version == null;
   const organization = state.orgs.find((o) => o.id === state.orgId);
   const workspaceName = organization?.name ?? state.login ?? "Workspace";
@@ -297,6 +328,9 @@ export default function SandboxList(props: Props) {
           <OrbsCard state={state} mode={mode} onOrbs={props.onOrbs} />
           <ul className="rows">
             {showPending && <PendingRow state={state} run={run} mode={mode} pending={pending} onConnect={onConnect} />}
+            {pendingCreates.map(({ id, name }) => (
+              <UnconfirmedRow key={`request:${state.login}:${state.orgId}:${id}`} id={id} name={name} run={run} />
+            ))}
             {state.sandboxes.map((s) => (
               <Row key={s.id} {...props} s={s} agents={agents} menuOpen={menuFor === s.id} />
             ))}

@@ -108,9 +108,12 @@ function filler(listed: number): SandboxView[] {
 }
 
 // In-memory sample data only. This module never calls the native or cloud APIs.
+const pending = query?.get("pendingCreate") === "1" ? { id: "request-1", name: "analytics" } : null;
+let visibleCreates = pending ? [pending] : [];
 let state: AppState = {
   ...(structuredClone(fixture) as AppState),
   login,
+  pendingCreates: visibleCreates,
   progress: null,
   oldApp: null,
   // `?guide=t3-switch` shows the T3 switch guide for dev-workspace.
@@ -384,12 +387,27 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "sign_out": state = { ...state, signedIn: false, nextSteps: [], github: [] }; break;
     case "switch_org": {
       const org = state.orgs.find((o) => o.id === args.orgId);
-      if (org) state = { ...state, orgId: org.id, tier: org.tier };
+      if (org) state = { ...state, orgId: org.id, tier: org.tier, pendingCreates: org.id === fixture.orgId ? visibleCreates : [] };
       break;
     }
     case "pause": patchSandbox({ state: "paused" }); break;
     case "resume": patchSandbox({ state: "running" }); break;
-    case "create_sandbox": return previewCreate(args);
+    case "create_sandbox":
+      if (pending && state.orgId === fixture.orgId && args.name === pending.name) {
+        throw { kind: "other", message: "Creation is still unconfirmed for this name." };
+      }
+      return previewCreate(args);
+    case "retry_create":
+      if (state.pendingCreates.some((p) => p.id === args.id)) {
+        throw { kind: "other", message: "Instabox hasn’t confirmed creation yet." };
+      }
+      break;
+    case "dismiss_create":
+      if (state.orgId === fixture.orgId) {
+        visibleCreates = visibleCreates.filter((p) => p.id !== args.id);
+        state = { ...state, pendingCreates: visibleCreates };
+      }
+      break;
     case "connect_sandbox": {
       const sandbox = state.sandboxes.find((s) => s.id === args.id);
       const ade = args.ade;

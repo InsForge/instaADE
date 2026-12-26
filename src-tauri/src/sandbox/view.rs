@@ -283,6 +283,7 @@ mod tests {
 
     fn me(idle: Vec<i64>, always_on: bool) -> Me {
         Me {
+            org_id: None,
             user_id: 1,
             login: "a".into(),
             allowed_specs: vec![],

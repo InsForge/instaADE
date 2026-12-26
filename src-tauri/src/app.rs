@@ -32,6 +32,7 @@ use crate::mcp::{self, KeyStore, McpClient};
 use crate::old_app::OldAppView;
 use crate::repos::{self, Folder, RepoName, RepoView};
 use crate::sandbox::connect::{Connected, NewSandbox, Source, Step};
+use crate::sandbox::pending::{self, Pending, Scope};
 use crate::sandbox::sync::{Decision, SyncOutcome};
 use crate::sandbox::view::{
     self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template,
@@ -540,6 +541,7 @@ pub struct AppState {
     /// The ADEs that run on this computer, with the versions found here.
     pub ades: Vec<AdeView>,
     pub sandboxes: Vec<SandboxView>,
+    pub pending_creates: Vec<pending::View>,
     pub sizes: Vec<SizeChoice>,
     pub sleep_choices: Vec<SleepChoice>,
     pub snapshots: Vec<SnapshotView>,
@@ -1420,6 +1422,7 @@ pub struct Core {
     /// keeps Later and Done in memory, and its connects and creates check no GitHub, so the
     /// commands they run stay as they are.
     settings: OnceLock<Arc<dyn SettingsStore>>,
+    pub(crate) pending: pending::Store,
     /// Taken by each save of a next step's Done (`save_step_done`), so saves run one at a time.
     steps_saving: tokio::sync::Mutex<()>,
     /// The GitHub sign-ins that run, by sandbox, with their account and the sender that
@@ -1718,6 +1721,7 @@ impl Core {
             show_popover: OnceLock::new(),
             popover_shown: OnceLock::new(),
             settings: OnceLock::new(),
+            pending: pending::Store::default(),
             steps_saving: tokio::sync::Mutex::new(()),
             github_flows: Mutex::new(HashMap::new()),
             repo_flows: Mutex::new(HashMap::new()),
@@ -2396,6 +2400,7 @@ impl Core {
             i.session_flags();
             (jobs, listed)
         });
+        self.recover_creates(&client, account).await;
         jobs.unwrap_or_default()
     }
 
@@ -2830,9 +2835,137 @@ impl Core {
         }
     }
 
+    fn create_scope(&self, i: &Inner) -> Option<Scope> {
+        let me = i.data.me.as_ref()?;
+        if me.user_id <= 0 {
+            return None;
+        }
+        Some(Scope::new(&self.base, me, i.state.org_id.clone()))
+    }
+
+    fn show_creates(&self, account: u64) {
+        self.update_in(account, |i| {
+            i.state.pending_creates.clear();
+            if let Some(scope) = self.create_scope(i) {
+                let pending = Pending {
+                    store: &self.pending,
+                    scope,
+                    gate: &crate::gate::Open,
+                    retry: None,
+                };
+                match pending.visible() {
+                    Ok(entries) => {
+                        i.state.pending_creates = entries.iter().map(|e| e.view()).collect()
+                    }
+                    Err(e) => i.state.error = Some(e.into()),
+                }
+            }
+        });
+    }
+
+    async fn recover_creates(self: &Arc<Self>, client: &Client, account: u64) {
+        if self.pending.path.get().is_none() {
+            return;
+        }
+        let Some(scope) = self.read_in(account, |i| self.create_scope(i)).flatten() else {
+            return;
+        };
+        let gate = self.gate(account);
+        let pending = Pending {
+            store: &self.pending,
+            scope,
+            gate: &gate,
+            retry: None,
+        };
+        let Ok(_active) = self.pending.active.try_lock() else {
+            return;
+        };
+        let Ok(entries) = pending.visible() else {
+            self.show_creates(account);
+            return;
+        };
+        if entries.is_empty()
+            && self.read_in(account, |i| i.state.pending_creates.is_empty()) == Some(true)
+        {
+            return;
+        }
+        self.show_creates(account);
+        for entry in entries {
+            let Some(id) = entry.operation else { continue };
+            if self
+                .read_in(account, |i| self.create_scope(i))
+                .flatten()
+                .as_ref()
+                != Some(&pending.scope)
+            {
+                break;
+            }
+            if let Ok(op) = client.operation(&id).await
+                && op.id == id
+                && (op.r#type.is_empty() || op.r#type == "create")
+                && self
+                    .read_in(account, |i| self.create_scope(i))
+                    .flatten()
+                    .as_ref()
+                    == Some(&pending.scope)
+                && (op.state == "failed"
+                    || (op.state == "succeeded"
+                        && !op.machine_id.is_empty()
+                        && self.read_in(account, |i| {
+                            i.data.machines.iter().any(|m| {
+                                m.id == op.machine_id && Some(&m.org_id) == i.state.org_id.as_ref()
+                            })
+                        }) == Some(true)))
+                && pending.finish(&entry.id).is_ok()
+            {
+                self.show_creates(account);
+            }
+        }
+    }
+
+    pub fn dismiss_create(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (_, account, scope) = self.signed_in_with(|i| self.create_scope(i))?;
+        let gate = self.gate(account);
+        let pending = Pending {
+            store: &self.pending,
+            scope: scope.ok_or_else(not_signed_in)?,
+            gate: &gate,
+            retry: None,
+        };
+        pending.dismiss(id).map_err(ErrorView::from)?;
+        self.show_creates(account);
+        Ok(())
+    }
+
+    pub async fn retry_create(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (_, account, scope) = self.signed_in_with(|i| self.create_scope(i))?;
+        let gate = self.gate(account);
+        let pending = Pending {
+            store: &self.pending,
+            scope: scope.ok_or_else(not_signed_in)?,
+            gate: &gate,
+            retry: Some(id),
+        };
+        let e = pending
+            .visible()?
+            .into_iter()
+            .find(|e| e.id == id)
+            .ok_or_else(pending::unresolved)?;
+        let args = CreateArgs {
+            name: e.body.name,
+            snapshot_id: e.body.snapshot_id,
+            vcpus: e.body.vcpus.ok_or_else(pending::unresolved)?,
+            mem_mib: e.body.mem_mib.ok_or_else(pending::unresolved)?,
+            auto_suspend_after_seconds: e.body.auto_suspend_after_seconds,
+            ade: e.ade,
+        };
+        self.create_sandbox_now(args, Some(id)).await
+    }
+
     pub fn switch_org(&self, org_id: &str) -> Res<()> {
         let r = self.update(|i| {
             if i.data.orgs.iter().any(|o| o.id == org_id) {
+                i.state.pending_creates.clear();
                 i.state.org_id = Some(org_id.to_string());
                 i.rebuild();
                 Ok(())
@@ -2840,6 +2973,7 @@ impl Core {
                 Err(ErrorView::other("Unknown organization"))
             }
         });
+        self.show_creates(self.account());
         self.settle(r)
     }
 
@@ -2872,18 +3006,19 @@ impl Core {
     pub async fn create_sandbox(self: &Arc<Self>, a: CreateArgs) -> Res<()> {
         let account = self.account();
         let ade = a.ade;
-        let r = self.create_sandbox_now(a).await;
+        let r = self.create_sandbox_now(a, None).await;
         if ade.is_some() {
             self.note_ade_error(account, &r);
         }
         r
     }
 
-    async fn create_sandbox_now(self: &Arc<Self>, a: CreateArgs) -> Res<()> {
-        let (client, account, org_id) = match self.signed_in_with(|i| i.state.org_id.clone()) {
-            Ok(v) => v,
-            Err(e) => return self.settle(Err(e)),
-        };
+    async fn create_sandbox_now(self: &Arc<Self>, a: CreateArgs, retry: Option<&str>) -> Res<()> {
+        let (client, account, (org_id, scope)) =
+            match self.signed_in_with(|i| (i.state.org_id.clone(), self.create_scope(i))) {
+                Ok(v) => v,
+                Err(e) => return self.settle(Err(e)),
+            };
         let version = match a.ade {
             Some(ade) => match self.desktop_version(ade).await {
                 Ok(v) => Some(v),
@@ -2902,6 +3037,29 @@ impl Core {
                 Err(e) => return self.settle_in(account, Err(e)),
             },
             None => false,
+        };
+        let gate = self.gate(account);
+        let Some(scope) = scope else {
+            return self.settle_in(
+                account,
+                Err(ErrorView::other(
+                    "Refresh your account before creating a sandbox.",
+                )),
+            );
+        };
+        if self
+            .read_in(account, |i| self.create_scope(i))
+            .flatten()
+            .as_ref()
+            != Some(&scope)
+        {
+            return Err(pending::unresolved().into());
+        }
+        let pending = Pending {
+            store: &self.pending,
+            scope,
+            gate: &gate,
+            retry,
         };
         let req = NewSandbox {
             name: a.name,
@@ -2925,12 +3083,13 @@ impl Core {
             to_progress(step);
         };
         let (Some(ade), Some(version)) = (a.ade, version) else {
-            let r = connect::create(&client, &req, &progress).await;
+            let r = connect::create(&pending, &client, &req, None, &progress).await;
             let id = made.get().map(String::as_str);
             let out = self.finish_create(r, id, account).await;
             return self.unless_deleted(account, id, out);
         };
-        let r = connect::create_and_connect(&client, ade, &req, &version, &progress).await;
+        let r =
+            connect::create_and_connect(&pending, &client, ade, &req, &version, &progress).await;
         let id = made.get().map(String::as_str);
         let out = self
             .finish_connect(ade, id, r, &version, account, in_app)
@@ -6314,6 +6473,7 @@ mod tests {
 
     fn me() -> Me {
         Me {
+            org_id: None,
             user_id: 7,
             login: "alex".into(),
             allowed_specs: vec![spec(2, 4096), spec(4, 8192)],
@@ -6569,6 +6729,7 @@ mod tests {
             "t3",
             "ades",
             "sandboxes",
+            "pendingCreates",
             "sizes",
             "sleepChoices",
             "snapshots",
@@ -9215,6 +9376,180 @@ mod tests {
             assert_eq!(e.message, "cmux is not installed. Install it first.");
             assert!(opened.lock().unwrap().is_empty());
         }
+    }
+
+    async fn create_server() -> (wiremock::MockServer, Url) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"orgs":[org("org-me","pro",vec![])]})),
+            )
+            .mount(&server)
+            .await;
+        (server, base)
+    }
+
+    fn interrupted_args() -> CreateArgs {
+        CreateArgs {
+            name: "dev 1".into(),
+            snapshot_id: Some("snapshot-1".into()),
+            vcpus: 2,
+            mem_mib: 4096,
+            auto_suspend_after_seconds: Some(1800),
+            ade: None,
+        }
+    }
+
+    fn restarted(base: &Url, file: &Path, user: i64) -> Arc<Core> {
+        let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+        core.pending.path.set(file.to_owned()).unwrap();
+        sign_in_as(&core, base, user);
+        core.update(|i| i.rebuild());
+        core
+    }
+
+    #[tokio::test]
+    async fn interrupted_create_reuses_the_original_allocation_only_for_its_account() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (server, base) = create_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("requests.json");
+        let allocations = Arc::new(Mutex::new(HashSet::new()));
+        let seen = allocations.clone();
+        let saved = file.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .respond_with(move |r: &wiremock::Request| {
+                let key = r.headers["Idempotency-Key"].to_str().unwrap();
+                let entries: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+                assert_eq!(entries[0]["key"], key);
+                assert_eq!(
+                    entries[0]["body"],
+                    r.body_json::<serde_json::Value>().unwrap()
+                );
+                if seen
+                    .lock()
+                    .unwrap()
+                    .insert((key.to_owned(), r.body.clone()))
+                {
+                    ResponseTemplate::new(202)
+                } else {
+                    ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                        "id":"op1", "machineId":"m1", "type":"create", "state":"queued"
+                    }))
+                }
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let first = restarted(&base, &file, 7);
+        first.create_sandbox(interrupted_args()).await.unwrap_err();
+        let id = first.state().pending_creates[0].id.clone();
+        drop(first);
+
+        let other = restarted(&base, &file, 8);
+        other.refresh(false).await;
+        assert!(other.state().pending_creates.is_empty());
+        other.retry_create(&id).await.unwrap_err();
+        other.dismiss_create(&id).unwrap_err();
+        let owner = restarted(&base, &file, 7);
+        owner.refresh(false).await;
+        assert_eq!(owner.state().pending_creates[0].id, id);
+        let mut changed = interrupted_args();
+        changed.vcpus = 4;
+        owner.create_sandbox(changed).await.unwrap_err();
+        owner.create_sandbox(interrupted_args()).await.unwrap();
+        assert_eq!(allocations.lock().unwrap().len(), 1);
+        assert!(owner.state().pending_creates.is_empty());
+        assert_eq!(
+            requests(&server)
+                .await
+                .iter()
+                .filter(|s| *s == "POST /v1/machines")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_and_dismissed_creates_cannot_be_sent_again() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = create_server().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .respond_with(ResponseTemplate::new(202))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("requests.json");
+        let core = restarted(&base, &file, 7);
+        core.create_sandbox(interrupted_args()).await.unwrap_err();
+        let id = core.state().pending_creates[0].id.clone();
+        let mut entries: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        entries[0]["started"] = (Utc::now() - chrono::Duration::days(7)).to_rfc3339().into();
+        std::fs::write(&file, entries.to_string()).unwrap();
+        core.retry_create(&id).await.unwrap_err();
+        core.dismiss_create(&id).unwrap();
+        let core = restarted(&base, &file, 7);
+        core.refresh(false).await;
+        assert!(core.state().pending_creates.is_empty());
+        core.create_sandbox(interrupted_args()).await.unwrap_err();
+        let calls = requests(&server).await;
+        assert_eq!(
+            calls.iter().filter(|s| *s == "POST /v1/machines").count(),
+            1
+        );
+        assert!(!calls.iter().any(|s| s.starts_with("DELETE")));
+    }
+
+    #[tokio::test]
+    async fn restart_checks_the_known_create_operation_without_reposting() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, base) = create_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("requests.json");
+        Mock::given(method("GET"))
+            .and(path("/v1/operations/op1"))
+            .respond_with(ResponseTemplate::new(200))
+            .with_priority(1)
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        let first = restarted(&base, &file, 7);
+        first.create_sandbox(interrupted_args()).await.unwrap_err();
+        assert_eq!(first.state().pending_creates.len(), 1);
+        drop(first);
+        let other = restarted(&base, &file, 8);
+        let before = requests(&server).await.len();
+        other.refresh(false).await;
+        assert!(
+            !requests(&server).await[before..]
+                .iter()
+                .any(|s| s.contains("/operations/"))
+        );
+        let owner = restarted(&base, &file, 7);
+        owner.refresh(false).await;
+        assert!(owner.state().pending_creates.is_empty());
+        assert_eq!(owner.state().sandboxes[0].id, "m1");
+        assert_eq!(
+            requests(&server)
+                .await
+                .iter()
+                .filter(|s| *s == "POST /v1/machines")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

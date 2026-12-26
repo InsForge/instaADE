@@ -10,6 +10,7 @@ use crate::ade::{Ade, Host, HostState, Open, SETUP_EXIT_BUSY};
 use crate::api::{
     Client, CreateMachineRequest, ExecRequest, ExecResult, MachineSpec, UpdateMachineRequest,
 };
+use crate::sandbox::pending::{Pending, unresolved};
 use crate::sandbox::sync::{Refresh, SyncOutcome, refresh, sync_if_pairing_needs_it};
 use crate::sandbox::view::mark;
 use crate::sandbox::{
@@ -125,23 +126,25 @@ async fn check_free_limit(client: &Client, org_id: Option<&str>) -> Result<(), S
 }
 
 pub async fn create_and_connect(
+    pending: &Pending<'_>,
     client: &Client,
     ade: Ade,
     req: &NewSandbox,
     desktop_version: &str,
     progress: impl Fn(Step),
 ) -> Result<Connected, SandboxError> {
-    let id = create(client, req, &progress).await?;
+    let id = create(pending, client, req, Some(ade), &progress).await?;
     install_and_pair(client, ade, &id, desktop_version, &progress).await
 }
 
-/// Creates a sandbox with no ADE and waits until it runs. Returns its id.
 pub async fn create(
+    pending: &Pending<'_>,
     client: &Client,
     req: &NewSandbox,
+    ade: Option<Ade>,
     progress: &impl Fn(Step),
 ) -> Result<String, SandboxError> {
-    check_free_limit(client, req.org_id.as_deref()).await?;
+    let _active = pending.store.active.try_lock().map_err(|_| unresolved())?;
     progress(Step::Creating);
     let body = CreateMachineRequest {
         name: req.name.clone(),
@@ -159,10 +162,95 @@ pub async fn create(
         auto_suspend_after_seconds: req.auto_suspend_after_seconds,
         org_id: req.org_id.clone(),
     };
-    let key = new_key();
-    let op = retry_transient(|| client.create(&body, &key)).await?;
-    progress(Step::Created(op.machine_id.clone()));
+    let existing = pending.find(&body.name)?;
+    let fresh = existing.is_none();
+    let entry = match existing {
+        Some(e)
+            if e.body == body
+                && e.ade == ade
+                && !e.dismissed
+                && pending.retry.is_none_or(|id| id == e.id) =>
+        {
+            e
+        }
+        None if pending.retry.is_none() => {
+            check_free_limit(client, req.org_id.as_deref()).await?;
+            pending.begin(body, ade)?
+        }
+        _ => return Err(unresolved()),
+    };
+    if !pending.gate.run(&mut || {}) {
+        return Err(unresolved());
+    }
+    let op = if let Some(id) = &entry.operation {
+        let op = client.operation(id).await?;
+        if op.id != *id || (!op.r#type.is_empty() && op.r#type != "create") {
+            return Err(unresolved());
+        }
+        op
+    } else {
+        if !fresh
+            && (entry.body.org_id.as_deref().is_none_or(str::is_empty) || !entry.within_retention())
+        {
+            return Err(super::local_err(
+                "unresolved_create",
+                "This request can no longer be retried safely. Check your workspace in Instabox."
+                    .into(),
+            ));
+        }
+        let ambiguous = std::sync::OnceLock::new();
+        let result = retry_transient(|| async {
+            if !pending.gate.run(&mut || {}) || !entry.within_retention() {
+                let _ = ambiguous.set(());
+                return Err(crate::api::Error {
+                    status: 0,
+                    code: "unresolved_create".into(),
+                    message: unresolved().to_string(),
+                    retryable: false,
+                    retry_after: None,
+                });
+            }
+            let result = client.create(&entry.body, &entry.key).await;
+            if let Err(e) = &result
+                && (!(400..500).contains(&e.status) || matches!(e.status, 408 | 409))
+            {
+                let _ = ambiguous.set(());
+            }
+            result
+        })
+        .await;
+        let op = match result {
+            Err(e) => {
+                if fresh && ambiguous.get().is_none() {
+                    pending.finish(&entry.id)?;
+                }
+                return Err(e.into());
+            }
+            Ok(op) => op,
+        };
+        if op.id.is_empty() || (!op.r#type.is_empty() && op.r#type != "create") {
+            return Err(unresolved());
+        }
+        pending.accepted(&entry.id, &op.id)?;
+        op
+    };
+    if !op.machine_id.is_empty() {
+        progress(Step::Created(op.machine_id.clone()));
+    }
+    if op.state == "failed" {
+        pending.finish(&entry.id)?;
+    }
     let machine = wait_op(client, &op, CREATE_WAIT).await?;
+    if machine.id.is_empty()
+        || (!op.machine_id.is_empty() && machine.id != op.machine_id)
+        || req
+            .org_id
+            .as_ref()
+            .is_some_and(|id| !machine.org_id.is_empty() && *id != machine.org_id)
+    {
+        return Err(unresolved());
+    }
+    pending.finish(&entry.id)?;
     Ok(machine.id)
 }
 
@@ -696,6 +784,16 @@ mod tests {
             .set_body_json(serde_json::json!({"stdout": "", "stderr": "", "exitCode": 0}))
     }
 
+    fn pending(store: &crate::sandbox::pending::Store) -> Pending<'_> {
+        use crate::sandbox::pending::Scope;
+        Pending {
+            store,
+            scope: Scope::test(),
+            gate: &crate::gate::Open,
+            retry: None,
+        }
+    }
+
     fn req() -> NewSandbox {
         NewSandbox {
             name: "box".into(),
@@ -739,9 +837,14 @@ mod tests {
         .await;
         tail(&server, ok_setup(), serde_json::json!({})).await;
         let steps = Mutex::new(Vec::new());
-        let out = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |s| {
-            steps.lock().unwrap().push(s)
-        })
+        let out = create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |s| steps.lock().unwrap().push(s),
+        )
         .await
         .unwrap();
         assert_eq!(out.machine_id, "m1");
@@ -1316,9 +1419,16 @@ mod tests {
             serde_json::json!({}),
         )
         .await;
-        let e = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
-            .await
-            .unwrap_err();
+        let e = create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         match e {
             SandboxError::Setup {
                 ade: Ade::T3,
@@ -1355,9 +1465,16 @@ mod tests {
             serde_json::json!({}),
         )
         .await;
-        let e = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
-            .await
-            .unwrap_err();
+        let e = create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e, SandboxError::AdeBusy(Ade::T3));
     }
 
@@ -1383,9 +1500,16 @@ mod tests {
             )),
         )
         .await;
-        let e = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
-            .await
-            .unwrap_err();
+        let e = create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e, SandboxError::FreeLimit);
         assert_eq!(e.to_string(), "The free plan has one sandbox");
         let c = calls(&server).await;
@@ -1421,9 +1545,16 @@ mod tests {
         )
         .await;
         tail(&server, ok_setup(), serde_json::json!({})).await;
-        create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
-            .await
-            .unwrap();
+        create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |_| {},
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1498,9 +1629,16 @@ mod tests {
         )
         .await;
         tail(&server, ok_setup(), serde_json::json!({"a": "1"})).await;
-        create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
-            .await
-            .unwrap();
+        create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |_| {},
+        )
+        .await
+        .unwrap();
         let reqs = server.received_requests().await.unwrap();
         let patch = reqs.iter().find(|r| r.method.as_str() == "PATCH").unwrap();
         let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
@@ -1525,9 +1663,16 @@ mod tests {
         tail(&server, ok_setup(), serde_json::json!({})).await;
         let mut r = req();
         r.source = Source::Snapshot("snap1".into());
-        create_and_connect(&client(&server), Ade::T3, &r, "9.9.9", |_| {})
-            .await
-            .unwrap();
+        create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &r,
+            "9.9.9",
+            |_| {},
+        )
+        .await
+        .unwrap();
         let reqs = server.received_requests().await.unwrap();
         let create = reqs
             .iter()
@@ -1586,9 +1731,16 @@ mod tests {
         )
         .await;
         tail(&server, ok_setup(), serde_json::json!({})).await;
-        create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
-            .await
-            .unwrap();
+        create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |_| {},
+        )
+        .await
+        .unwrap();
         let reqs = server.received_requests().await.unwrap();
         let posts: Vec<_> = reqs
             .iter()
@@ -1618,11 +1770,18 @@ mod tests {
         )
         .await;
         let seen = Mutex::new(Vec::new());
-        let _ = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |s| {
-            if let Step::Created(id) = &s {
-                seen.lock().unwrap().push(id.clone());
-            }
-        })
+        let _ = create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |s| {
+                if let Step::Created(id) = &s {
+                    seen.lock().unwrap().push(id.clone());
+                }
+            },
+        )
         .await;
         assert_eq!(*seen.lock().unwrap(), vec!["m1".to_string()]);
     }
@@ -2312,9 +2471,15 @@ mod tests {
         )
         .await;
         let steps = Mutex::new(Vec::new());
-        let id = create(&client(&server), &req(), &|s| steps.lock().unwrap().push(s))
-            .await
-            .unwrap();
+        let id = create(
+            &pending(&Default::default()),
+            &client(&server),
+            &req(),
+            None,
+            &|s| steps.lock().unwrap().push(s),
+        )
+        .await
+        .unwrap();
         assert_eq!(id, "m1");
         assert_eq!(
             *steps.lock().unwrap(),
@@ -2338,9 +2503,16 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let e = create_and_connect(&client(&server), Ade::T3, &req(), "9.9.9", |_| {})
-            .await
-            .unwrap_err();
+        let e = create_and_connect(
+            &pending(&Default::default()),
+            &client(&server),
+            Ade::T3,
+            &req(),
+            "9.9.9",
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(e, SandboxError::Api(_)));
     }
 }

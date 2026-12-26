@@ -105,6 +105,7 @@ pub struct OrgRef {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Me {
+    pub org_id: Option<String>,
     pub user_id: i64,
     pub login: String,
     #[serde(default)]
@@ -160,7 +161,7 @@ pub struct Snapshot {
     pub org_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateMachineRequest {
     pub name: String,

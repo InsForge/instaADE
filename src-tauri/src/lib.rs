@@ -132,6 +132,10 @@ pub fn run() {
                     .unwrap_or_default()
                     .join("settings.json"),
             )));
+            let _ = core
+                .pending
+                .path
+                .set(handle.path().app_config_dir()?.join("pending-creates.json"));
             let release = !cfg!(debug_assertions);
             // On macOS 13 and later, a LaunchAgent an older build wrote becomes the app's own
             // login item.
@@ -273,6 +277,8 @@ pub fn run() {
             commands::sign_out,
             commands::switch_org,
             commands::create_sandbox,
+            commands::retry_create,
+            commands::dismiss_create,
             commands::connect_sandbox,
             commands::dismiss_progress,
             commands::ade_switched,
