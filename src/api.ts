@@ -53,6 +53,7 @@ export const hidePopover = () => invoke<void>("hide_popover");
  * ADE the switcher picks (`ade`; null: No ADE) or the one it came in. Only those hold the popover. */
 export const setScreen = (list: boolean, sandbox: string | null, ade: AdeId | null) => invoke<void>("set_screen", { list, sandbox, ade });
 export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "t3" });
+export const copyT3PairingLink = (id: string) => invoke<void>("copy_t3_pairing_link", { id });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });
 export const deleteSandbox = (id: string) => invoke<void>("delete", { id });

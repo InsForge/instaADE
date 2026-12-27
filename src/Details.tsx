@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react";
 import {
   agentSignIn,
   agentStatus,
+  copyT3PairingLink,
   openSsh,
   pairAgain,
   pause,
@@ -120,6 +121,17 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
   const connectedAdeId = useId();
   const [ssh, setSsh] = useState<Ssh>(null);
   const [copied, setCopied] = useState(false);
+  const [linkCopy, setLinkCopy] = useState<"idle" | "pending" | "copied">("idle");
+  useEffect(() => {
+    if (linkCopy !== "copied") return;
+    const timer = setTimeout(() => setLinkCopy("idle"), 2000);
+    return () => clearTimeout(timer);
+  }, [linkCopy]);
+  const copyLink = async () => {
+    setLinkCopy("pending");
+    const ok = await run(() => copyT3PairingLink(s.id));
+    setLinkCopy(ok ? "copied" : "idle");
+  };
   // Resize starts at the sandbox's own size, so Apply shows only once another is picked.
   const [newSize, setNewSize] = useState(s.size);
   // The size just applied, until the sandbox reports it.
@@ -358,6 +370,9 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
             <div className="pair">
               <button className="btn md" onClick={() => run(() => pairAgain(s.id))}>
                 Pair again
+              </button>
+              <button className="btn md" disabled={linkCopy === "pending"} onClick={copyLink} aria-live="polite">
+                {linkCopy === "copied" ? "Copied!" : "Copy pairing link"}
               </button>
               {!s.desktopBehind && (
                 <button className="btn md" onClick={() => run(() => reinstallT3(s.id))}>

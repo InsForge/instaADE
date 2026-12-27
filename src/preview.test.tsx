@@ -40,6 +40,8 @@ test("browser preview renders, navigates and updates sample data without native 
   render(<StrictMode><App /></StrictMode>);
   await userEvent.click(await screen.findByText("dev-workspace"));
   expect(screen.getByRole("button", { name: "Open in T3 Code" })).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Copy pairing link" }));
+  expect(await screen.findByRole("button", { name: "Copied!" })).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
   const open = vi.spyOn(window, "open").mockReturnValue(null);
   await userEvent.click(screen.getByRole("button", { name: "Open InstaBox dashboard" }));

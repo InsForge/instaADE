@@ -434,6 +434,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
       break;
     case "dismiss_old_app": state = { ...state, oldApp: null }; break;
     // Nothing is copied: there is no T3 proxy here.
+    case "copy_t3_pairing_link":
     case "copy_t3_switch_url": return undefined;
     case "close_t3_switch": state = { ...state, t3Switch: null }; break;
     case "orbs_set_up": return previewOrbsSetUp();

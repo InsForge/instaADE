@@ -1277,10 +1277,11 @@ pre.banner-text {
 
 .pair {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .pair .btn {
-  flex: 1 1 0;
+  flex: 1 1 140px;
 }
 .seg {
   display: grid;

@@ -4366,6 +4366,46 @@ impl Core {
         }) == Some(true)
     }
 
+    pub async fn copy_t3_pairing_link(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        let desktop = self.read_in(account, |i| i.sync_version(Ade::T3)).flatten();
+        connect::ready_for_pairing_again(&client, Ade::T3, id, desktop.as_deref(), |v, out| {
+            self.record_sync(id, v, out, account)
+        })
+        .await?;
+        let port = client.publish_port(id, ade::t3::PORT).await?;
+        let unavailable = || {
+            ErrorView::other(
+                "This sandbox has no published T3 address reachable from another device.",
+            )
+        };
+        let base = Url::parse(&port.url).map_err(|_| unavailable())?;
+        let remote = match base.host() {
+            Some(url::Host::Domain(name)) => {
+                let name = name.trim_end_matches('.');
+                !name.is_empty() && name != "localhost" && !name.ends_with(".localhost")
+            }
+            Some(url::Host::Ipv4(ip)) => !ip.is_loopback() && !ip.is_unspecified(),
+            Some(url::Host::Ipv6(ip)) => {
+                let ip = std::net::IpAddr::V6(ip).to_canonical();
+                !ip.is_loopback() && !ip.is_unspecified()
+            }
+            None => false,
+        };
+        if !remote
+            || base.scheme() != "https"
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || !base.username().is_empty()
+            || base.password().is_some()
+        {
+            return Err(unavailable());
+        }
+        let code = connect::pair_code(&client, Ade::T3, id, ade::t3::PAIRING).await?;
+        self.copy_pairing_url(account, ade::t3::pairing_url(base.as_str(), &code))
+            .await
+    }
+
     /// Copies a new pairing URL of sandbox `id`'s T3 proxy, which T3 Code's Add route takes.
     /// Like Paradev's address, it is cleared from the clipboard a minute later.
     pub async fn copy_t3_switch_url(self: &Arc<Self>, id: &str) -> Res<()> {
@@ -4380,6 +4420,10 @@ impl Core {
                 "The T3 proxy of this sandbox is not running. Use Open in T3 Code again.",
             )
         })?;
+        self.copy_pairing_url(account, url).await
+    }
+
+    async fn copy_pairing_url(self: &Arc<Self>, account: u64, url: String) -> Res<()> {
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
             guarded(&core.gate(account), || core.clipboard.copy(&url))
@@ -8302,6 +8346,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_pairing_copy_returns_the_clipboard_error_without_opening_t3() {
+        let (_server, base) = pairing_server(Duration::ZERO).await;
+        let (core, opened) = recording_core(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        let core = Arc::new(core.with_clipboard(SecretClipboard::new(
+            Arc::new(NoClipboard),
+            Arc::new(|_| Box::pin(std::future::pending())),
+        )));
+        sign_in_as(&core, &base, 7);
+        let error = core.copy_t3_pairing_link("m1").await.unwrap_err();
+        assert!(error.message.contains("clipboard"));
+        assert!(take(&opened).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_failed_connected_list_save_stays_visible_after_pair_again() {
         let (_server, base) = pairing_server(Duration::ZERO).await;
         let core = core_on(base.clone(), Arc::new(FailingConnected));
@@ -9832,6 +9895,56 @@ mod tests {
 
     fn take(list: &Mutex<Vec<String>>) -> Vec<String> {
         std::mem::take(&mut *list.lock().unwrap())
+    }
+
+    #[tokio::test]
+    async fn copy_t3_pairing_link_uses_the_published_port_without_opening_or_redeeming() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        for address in [
+            "https://localhost:3774",
+            "https://127.1",
+            "https://[::1]",
+            "https://dev.example.test/",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (core, opened, copied, server) = t3_switch_core(true, Some(dir.path())).await;
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/ports"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"url": address})),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let result = core.copy_t3_pairing_link("m1").await;
+            let requests = server.received_requests().await.unwrap();
+            let codes = requests
+                .iter()
+                .filter(|r| String::from_utf8_lossy(&r.body).contains("t3 pair"))
+                .count();
+            if address == "https://dev.example.test/" {
+                result.unwrap();
+                assert_eq!(
+                    take(&copied),
+                    ["https://dev.example.test/pair#token=abc123"]
+                );
+                assert_eq!(codes, 1);
+            } else {
+                assert!(result.unwrap_err().message.contains("another device"));
+                assert!(take(&copied).is_empty());
+                assert_eq!(codes, 0);
+            }
+            assert!(take(&opened).is_empty());
+            assert!(requests.iter().all(|r| !r.url.path().starts_with("/oauth")
+                && !String::from_utf8_lossy(&r.body).contains("abc123")));
+            assert!(
+                !serde_json::to_string(&core.state())
+                    .unwrap()
+                    .contains("abc123")
+            );
+        }
     }
 
     /// T3 Code's Add route with what the guide copied: the code becomes T3 Code's token.
