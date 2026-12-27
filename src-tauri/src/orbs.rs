@@ -852,7 +852,11 @@ mod tests {
     }
 
     fn spec(vcpus: u32, mem_mib: u32) -> MachineSpec {
-        MachineSpec { vcpus, mem_mib }
+        MachineSpec {
+            persistent_disk_gib: None,
+            vcpus,
+            mem_mib,
+        }
     }
 
     fn pro() -> Vec<MachineSpec> {
@@ -3116,6 +3120,7 @@ esac
             std::fs::write(fake.join("installed-env"), env).unwrap();
         }
         let orb = MachineSpec {
+            persistent_disk_gib: None,
             vcpus: 4,
             mem_mib: 8192,
         };
@@ -3251,6 +3256,7 @@ esac
     fn an_install_refuses_a_key_id_it_cannot_write_plainly() {
         let dir = tempfile::tempdir().unwrap();
         let orb = MachineSpec {
+            persistent_disk_gib: None,
             vcpus: 4,
             mem_mib: 8192,
         };

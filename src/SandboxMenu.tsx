@@ -4,7 +4,7 @@ import { openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, s
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
-import { BUSY, copyText, isAsleep, isFree, openExternal } from "./common";
+import { BUSY, canResizeDisk, copyText, isAsleep, isFree, openExternal } from "./common";
 import type { Run } from "./common";
 import { Check, ChevronDown, ChevronRight } from "./icons";
 import type { AdeId, AppState, SandboxView } from "./types";
@@ -20,6 +20,7 @@ interface Props {
   container: HTMLElement;
   onOpen: (id: string, ade: AdeId) => void;
   onConnect: (id: string, ade: AdeId) => void;
+  onResizeDisk: () => void;
   onCopied: () => void;
   onDelete: (s: SandboxView) => void;
   /** Opens the Amp orbs page. */
@@ -40,7 +41,7 @@ function Item({ children, onClick, disabled, danger }: { children: ReactNode; on
 
 const Sep = () => <div className="menu-sep" role="separator" />;
 
-export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onDelete, onOrbs, onClose }: Props) {
+export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onResizeDisk, onCopied, onDelete, onOrbs, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const hint = useId();
   const [sub, setSub] = useState<"size" | "sleep" | null>(null);
@@ -227,6 +228,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           })}
         </div>
       )}
+      {canResizeDisk(s, state.tier) && <Item onClick={onResizeDisk}>Resize disk…</Item>}
       {!s.role && subItem("sleep", "Auto sleep", s.autoSleep.label)}
       {sub === "sleep" && (
         <div role="group" aria-label="Auto sleep choices" className="menu-sub">

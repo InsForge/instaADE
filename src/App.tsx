@@ -411,6 +411,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
           container={root.current}
           onOpen={open}
           onConnect={connect}
+          onResizeDisk={() => go({ name: "details", id: menuSandbox.id })}
           onCopied={() => setNotice(SSH_COPIED)}
           onDelete={remove}
           onOrbs={() => go({ name: "orbs" })}

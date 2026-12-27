@@ -36,6 +36,11 @@ export const isAsleep = (s: SandboxView) => s.state === "paused" || s.state === 
 /** The free plan fixes size and auto sleep. */
 export const isFree = (s: SandboxView, tier: string) => s.free || tier === "free";
 
+export function canResizeDisk(s: SandboxView, tier: string) {
+  if (s.role || isFree(s, tier) || s.diskGiB == null || s.maxDiskGiB == null) return false;
+  return s.state === "stopped" ? s.diskGiB > 1 || s.maxDiskGiB > 1 : s.state === "running" && s.diskGiB < s.maxDiskGiB;
+}
+
 export function StateDot({ state }: { state: ViewState }) {
   return <span className={`dot ${state}`} aria-hidden="true" />;
 }

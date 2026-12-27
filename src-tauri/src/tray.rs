@@ -506,6 +506,8 @@ mod tests {
             name: format!("box {id}"),
             state,
             size: "4 vCPU / 8 GB".into(),
+            disk_gib: None,
+            max_disk_gib: None,
             connected: true,
             ades: vec![Ade::T3],
             t3_version: None,
