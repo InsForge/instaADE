@@ -32,6 +32,7 @@ pub const SSH_HOST: SshHost = SshHost {
     address: None,
     setup: Some(setup_script),
     session: None,
+    link: None,
 };
 
 // ---- this computer: what Orca says about a host ----

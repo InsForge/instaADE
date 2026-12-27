@@ -122,7 +122,7 @@ fn run_linux_clipboard_write(
 
 /// Windows PowerShell, by its path, so no other `powershell.exe` on PATH runs.
 #[cfg(windows)]
-fn powershell() -> std::process::Command {
+pub(crate) fn powershell() -> std::process::Command {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let mut cmd = command(
         std::path::Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),

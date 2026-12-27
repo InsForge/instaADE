@@ -122,6 +122,13 @@
     linear-gradient(#17121c 0%, #0e0b12 65%, #000 100%);
 }
 
+/* Zoes's app icon: a violet tile around a black mascot. */
+.hero-atmosphere[data-theme='zoes'] {
+  background:
+    radial-gradient(ellipse 70% 90% at 50% -30%, #7d6fb066 0%, transparent 70%),
+    linear-gradient(#1c1a26 0%, #121119 60%, #0b0a10 100%);
+}
+
 .paradev-pixels {
   position: relative;
   width: 100%;

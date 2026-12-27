@@ -76,6 +76,23 @@ pub fn run_stoppable(
     run(cmd, None, timeout, Some(stop))
 }
 
+/// Linux: starts the program at `path` on its own, with no input or output, so it outlives this
+/// app. `xdg-open` does not run programs, and Zoes is one the user unpacked.
+#[cfg(target_os = "linux")]
+pub fn start_detached(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", path.display()))?;
+    // Reaped when it ends, so it does not stay defunct while this app runs.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// How long `open_in_app` waits for `open`, which returns once LaunchServices took the request.
 #[cfg(target_os = "macos")]
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);

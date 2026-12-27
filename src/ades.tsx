@@ -23,7 +23,7 @@ export function AdeBadge({ id, size = 20 }: { id: Mode | SoonId; size?: number }
   );
 }
 
-const NAMES: Record<AdeId, string> = { t3: "T3 Code", cmux: "cmux", orca: "Orca", paradev: "Paradev", paseo: "Paseo", herdr: "Herdr", amp: "Amp", rex: "Rex" };
+const NAMES: Record<AdeId, string> = { t3: "T3 Code", cmux: "cmux", orca: "Orca", paradev: "Paradev", paseo: "Paseo", herdr: "Herdr", amp: "Amp", rex: "Rex", zoes: "Zoes" };
 
 /** The desktop app's name, such as "T3 Code". */
 export const adeName = (state: AppState, id: AdeId) => state.ades.find((a) => a.id === id)?.name ?? NAMES[id];

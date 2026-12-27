@@ -7,8 +7,9 @@ import paseoLogo from '../assets/ade/paseo.svg';
 import herdrLogo from '../assets/ade/herdr.svg';
 import ampLogo from '../assets/ade/amp.svg';
 import rexLogo from '../assets/ade/rex.png';
+import zoesLogo from '../assets/ade/zoes.png';
 
-const logoUrls: Partial<Record<Ade, string>> = { t3: t3Logo, orca: orcaLogo, cmux: cmuxLogo, paradev: paradevLogo, paseo: paseoLogo, herdr: herdrLogo, amp: ampLogo, rex: rexLogo };
+const logoUrls: Partial<Record<Ade, string>> = { t3: t3Logo, orca: orcaLogo, cmux: cmuxLogo, paradev: paradevLogo, paseo: paseoLogo, herdr: herdrLogo, amp: ampLogo, rex: rexLogo, zoes: zoesLogo };
 export const adeLogoUrl = (ade: Ade): string | undefined => logoUrls[ade];
 
 export type CubeLogo = { canvas: HTMLCanvasElement; pixels: Uint8ClampedArray; width: number; height: number };
