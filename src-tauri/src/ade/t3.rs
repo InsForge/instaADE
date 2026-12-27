@@ -124,6 +124,18 @@ pub const PAIR_SCRIPT: &str =
 /// Prints T3's version, then `setup <id>` with the setup the running server was started with
 /// (`setup_line`), when its preload is in place.
 pub const VERSION_SCRIPT: &str = r#"t3 --version 2>/dev/null || true; d="$HOME/.local/share/t3-instabox"; [ -f "$d/forwarded-host.cjs" ] && sed 's/^/setup /' "$d/setup" 2>/dev/null || true"#;
+pub fn sandbox_version_script(grace: u16) -> String {
+    format!(
+        r#"{VERSION_SCRIPT}
+if [ "$(cat "$d/probe-grace" 2>/dev/null)" != "{grace}" ]; then
+  (umask 077
+   mkdir -p "$d" && f=$(mktemp "$d/grace.XXXXXX") &&
+   echo {grace} > "$f" && mv -f "$f" "$d/probe-grace") || echo "cannot save T3 probe grace" >&2
+fi
+if [ -d "$HOME/.t3-instabox/$(cat /etc/machine-id)/userdata/probe-failure" ]; then echo probe-failure; fi"#
+    )
+}
+
 // The setup script starts an inactive service and waits for it, so stop it first.
 pub const STOP_SCRIPT: &str =
     "sudo systemctl stop t3-instabox; sudo systemctl reset-failed t3-instabox 2>/dev/null || true";
@@ -939,20 +951,94 @@ s.listen(0, "127.0.0.1", () => console.log(s.address().port));
         base
     }
 
-    /// The probe's answer on `base`, run as the guest does (an empty environment but HOME and
-    /// a short PATH), which must be one JSON line with `busy`, `seq` and `reason`.
     #[cfg(unix)]
-    fn t3_probe(python: &std::path::Path, base: &std::path::Path) -> (bool, i64, String) {
+    #[test]
+    fn database_errors_get_one_grace_window_until_a_successful_read() {
+        let Ok(python) = which::which("python3") else {
+            return;
+        };
+        let base = t3_base(&python, &[], 2);
+        let home = base.path();
+        let data = home.join("userdata");
+        let db = data.join("statev2.sqlite");
+        let healthy = data.join("healthy");
+        let marker = data.join("probe-failure");
+        let fail = || {
+            std::fs::rename(&db, &healthy).unwrap();
+            std::fs::write(&db, []).unwrap();
+        };
+        let configure = |seconds| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &sandbox_version_script(seconds)])
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        let busy = || {
+            let out = run_probe(&python, home);
+            assert!(out.status.success());
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["busy"], true);
+            assert!(v["seq"].is_null());
+            assert!(v["reason"].as_str().unwrap().contains("no such table"));
+        };
+        let fallback = || {
+            let out = run_probe(&python, home);
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("no such table"));
+        };
+        fail();
+        busy();
+        let first = marker.metadata().unwrap().modified().unwrap();
+        busy();
+        assert_eq!(marker.metadata().unwrap().modified().unwrap(), first);
+        std::fs::File::open(&marker)
+            .unwrap()
+            .set_modified(first - std::time::Duration::from_secs(301))
+            .unwrap();
+        fallback();
+        fallback();
+        configure(1800);
+        busy();
+        configure(0);
+        fallback();
+        std::fs::rename(&healthy, &db).unwrap();
+        assert_eq!(t3_probe(&python, home), (false, 2, "no active runs".into()));
+        configure(300);
+        fail();
+        busy();
+        std::fs::remove_file(data.join("server-runtime.json")).unwrap();
+        let out = run_probe(&python, home);
+        assert!(out.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["busy"],
+            false
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_probe(python: &std::path::Path, base: &std::path::Path) -> std::process::Output {
         let probe = base.join("t3-probe");
         std::fs::write(&probe, PROBE.script).unwrap();
-        let out = std::process::Command::new(python)
+        std::process::Command::new(python)
             .arg(&probe)
             .env_clear()
             .env("HOME", base)
             .env("PATH", "/usr/bin:/bin")
             .env("INSTABOX_T3_BASE_DIR", base)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The probe's answer on `base`, run as the guest does (an empty environment but HOME and
+    /// a short PATH), which must be one JSON line with `busy`, `seq` and `reason`.
+    #[cfg(unix)]
+    fn t3_probe(python: &std::path::Path, base: &std::path::Path) -> (bool, i64, String) {
+        let out = run_probe(python, base);
         let stdout = String::from_utf8(out.stdout).unwrap();
         assert!(
             out.status.success(),

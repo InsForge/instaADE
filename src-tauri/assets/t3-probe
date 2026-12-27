@@ -8,14 +8,14 @@
 # It reads the T3 server's own database read-only instead of running
 # `t3 thread list`: that command covers one project per call (T3 0.1.2 has no
 # `project list`), takes over a second each, and leaves a revoked auth session
-# row in the database on every call. The tables and statuses are T3 0.1.2's
-# (T3 database layout as of 0.1.x); if a later T3 changes them, the query
-# fails, and a failed probe counts as idle on the server.
+# row in the database on every call.
 import json
 import os
 import re
 import sqlite3
 import sys
+import time
+from pathlib import Path
 
 # Runs in these statuses are done or wait on a person. "waiting" is idle like
 # herdr's "blocked": a run waiting on an approval or an answer keeps its place
@@ -66,12 +66,7 @@ def server_running(userdata):
     return True
 
 
-def main():
-    userdata = os.path.join(base_dir(), "userdata")
-    db = os.path.join(userdata, "statev2.sqlite")
-    if not os.path.exists(db) or not server_running(userdata):
-        say(False, "no t3 server")
-        return
+def activity(db):
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
     try:
         marks = ",".join("?" * len(IDLE_STATUSES))
@@ -90,6 +85,32 @@ def main():
         ).fetchone()
     finally:
         con.close()
+    return busy, row
+
+
+def main():
+    userdata = Path(base_dir()) / "userdata"
+    marker = userdata / "probe-failure"
+    if not server_running(userdata):
+        say(False, "no t3 server")
+        return
+    try:
+        busy, row = activity(userdata / "statev2.sqlite")
+    except sqlite3.Error as error:
+        marker.mkdir(exist_ok=True)
+        age = time.time() - marker.stat().st_mtime
+        try:
+            grace = int((Path.home() / ".local/share/t3-instabox/probe-grace").read_text())
+        except FileNotFoundError:
+            grace = 300
+        if not 0 <= age < grace <= 1800:
+            raise
+        say(True, f"t3 database unavailable ({error}), within {grace}s grace")
+        return
+    try:
+        marker.rmdir()
+    except FileNotFoundError:
+        pass
     seq = row[0] if row else 0
     n = sum(c for _, c in busy)
     if n == 0:

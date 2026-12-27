@@ -646,6 +646,13 @@ impl Ade {
         }
     }
 
+    pub fn sandbox_version_script(self, grace: u16) -> Option<String> {
+        match self {
+            Ade::T3 => Some(t3::sandbox_version_script(grace)),
+            _ => self.version_script().map(str::to_owned),
+        }
+    }
+
     /// Sets the ADE up on the sandbox. T3 installs `version` with its probe and starts it; it
     /// exits `SETUP_EXIT_BUSY` when the ADE is busy and the update waits. cmux runs its prep
     /// command, and `version` does not apply. Paradev's app sets its host up itself: this only

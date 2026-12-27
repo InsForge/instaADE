@@ -272,6 +272,8 @@ pub fn run() {
             commands::sign_in,
             commands::sign_out,
             commands::switch_org,
+            commands::get_t3_probe_grace,
+            commands::set_t3_probe_grace,
             commands::create_sandbox,
             commands::connect_sandbox,
             commands::dismiss_progress,
