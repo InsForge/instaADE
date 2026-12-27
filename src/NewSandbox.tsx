@@ -1,12 +1,12 @@
 import { useId, useState } from "react";
 import type { FormEvent } from "react";
-import type { createSandbox } from "./api";
+import { type createSandbox, savePreset, toErrorView } from "./api";
 import { adeName, inTerminal, terminalApp } from "./ades";
 import type { Mode } from "./ades";
 import { thisComputer } from "./common";
 import type { Run } from "./common";
 import Progress from "./Progress";
-import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
+import type { AdeId, AppState, Preset, SandboxView, SleepChoice } from "./types";
 
 export type CreateArgs = Parameters<typeof createSandbox>[0];
 
@@ -63,6 +63,10 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const free = state.tier === "free";
   const fromId = useId();
   const sizeId = useId();
+  const [presetId, setPresetId] = useState("");
+  const [draft, setDraft] = useState<Preset | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [name, setName] = useState("");
   const [fromSnapshot, setFromSnapshot] = useState(false);
   // What the user picked. Until then (or once it leaves the list) the default applies:
@@ -81,27 +85,55 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   // An empty field creates the name it shows in grey. A field of spaces shows none, so it creates none.
   const suggested = suggestedName(state.sandboxes);
   const newName = name === "" ? suggested : name.trim();
-  const canCreate =
-    newName !== "" &&
-    !working &&
-    !failedWithSandbox &&
-    (free || size !== undefined) &&
-    (!fromSnapshot || snapshotId !== "");
+  const preset = state.presets.find((p) => p.id === presetId);
+  const config: Omit<Preset, "id" | "name"> = draft ?? preset ?? {
+    source: fromSnapshot ? { snapshotId } : "standard",
+    vcpus: free ? 4 : size?.vcpus,
+    memMiB: free ? 8192 : size?.memMiB,
+    autoSuspendAfterSeconds: free ? 1800 : sleep,
+  };
+  const imageId = config.source === "standard" ? undefined : config.source.snapshotId;
+  const image = state.snapshots.find((s) => s.id === imageId);
+  const exactSize = state.sizes.find((s) => s.vcpus === config.vcpus && s.memMiB === config.memMiB);
+  const interval = state.sleepChoices.find((c) => c.seconds === config.autoSuspendAfterSeconds);
+  const unavailable = presetId && !preset ? "This preset is no longer available."
+    : imageId !== undefined && !image ? `Snapshot ${imageId} is unavailable.`
+    : free && (config.vcpus !== 4 || config.memMiB !== 8192 || config.autoSuspendAfterSeconds !== 1800) ? "This preset requires a paid plan."
+    : !free && !exactSize ? "This size is unavailable."
+    : !free && !interval ? "This auto sleep interval is unavailable."
+    : null;
+  const sizeLabel = free ? FREE_SIZE : exactSize?.label;
+  const canCreate = newName !== "" && !working && !failedWithSandbox && !unavailable && !draft;
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!canCreate) return;
-    // The free plan fixes size and sleep, so the app sends the plan's values.
+    if (draft) {
+      if (!state.presetScope || !draft.name.trim() || saving || unavailable) return;
+      setSaving(true);
+      setSaveError("");
+      try {
+        await savePreset(state.presetScope, { ...draft, name: draft.name.trim() });
+        setDraft(null);
+        setPresetId(draft.id);
+      } catch (error) {
+        setSaveError(toErrorView(error).message);
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+    if (!canCreate || !sizeLabel) return;
     onCreate(
       {
         name: newName,
-        snapshotId: fromSnapshot ? snapshotId : undefined,
-        vcpus: free ? 4 : size.vcpus,
-        memMiB: free ? 8192 : size.memMiB,
-        autoSuspendAfterSeconds: free ? 1800 : sleep,
+        snapshotId: imageId,
+        vcpus: config.vcpus,
+        memMiB: config.memMiB,
+        autoSuspendAfterSeconds: config.autoSuspendAfterSeconds,
+        ...(preset && state.presetScope && { presetId, presetScope: state.presetScope }),
         ade: mode === "instabox" ? undefined : mode,
       },
-      free ? FREE_SIZE : size.label,
+      sizeLabel,
     );
   };
 
@@ -116,72 +148,112 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
             <input id="sb-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={suggested} autoComplete="off" />
           </div>
 
-          <div className="field">
-            <span id={fromId} className="section-label">
-              Start from
-            </span>
-            <div className="seg" role="group" aria-labelledby={fromId} style={cols(2)}>
-              <button type="button" aria-pressed={!fromSnapshot} onClick={() => setFromSnapshot(false)}>
-                Standard Linux
-              </button>
-              <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
-                My snapshot
-              </button>
-            </div>
-            {fromSnapshot && (
-              <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
-                {state.snapshots.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-
-          <div className="field">
-            <span id={sizeId} className="section-label">
-              Size
-            </span>
-            <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : state.sizes.length)}>
-              {free ? (
-                <button type="button" aria-pressed={true} disabled>
-                  {FREE_SIZE}
-                </button>
+          {state.presetScope && (
+            <div className="field">
+              {!draft ? (
+                <div className="inline-field">
+                  <label htmlFor="sb-preset" className="section-label">Preset</label>
+                  <select id="sb-preset" className="select" value={presetId} onChange={(e) => setPresetId(e.target.value)}>
+                    <option value="">Custom</option>
+                    {presetId && !preset && <option value={presetId}>Unavailable</option>}
+                    {state.presets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                  {!presetId && (
+                    <button type="button" className="btn sm" disabled={!!unavailable} onClick={() => setDraft({ ...config, id: crypto.randomUUID(), name: "" })}>
+                      Save preset
+                    </button>
+                  )}
+                </div>
               ) : (
-                state.sizes.map((z) => (
-                  <button type="button" key={z.label} aria-pressed={z.label === size?.label} onClick={() => setPickedSize(z.label)}>
-                    {z.label}
-                  </button>
-                ))
+                <div className="inline-field">
+                  <input className="input" style={{ minWidth: 0 }} aria-label="Preset name" placeholder="Preset name" autoFocus
+                    value={draft.name} disabled={saving} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+                  <button type="submit" className="btn sm" disabled={saving || !draft.name.trim() || !!unavailable}>Save</button>
+                  <button type="button" className="btn sm" disabled={saving} onClick={() => { setDraft(null); setSaveError(""); }}>Discard</button>
+                </div>
               )}
+              {saveError && <p role="alert" className="small red">{saveError}</p>}
+              {(preset || draft) && (
+                <p className="info" style={{ overflowWrap: "anywhere" }}>
+                  {imageId === undefined ? "Standard Linux" : image?.name ?? imageId}
+                  {" · "}{exactSize?.label ?? `${config.vcpus} vCPU / ${config.memMiB / 1024} GB`}
+                  {" · Auto sleep: "}{interval?.label ?? `${config.autoSuspendAfterSeconds} s`}
+                </p>
+              )}
+              {(presetId || draft) && unavailable && <p role="alert" className="small red">{unavailable}</p>}
             </div>
-          </div>
+          )}
 
-          <div className="field">
-            <div className="inline-field">
-              <label htmlFor="sb-sleep" className="section-label">
-                Auto sleep
-              </label>
-              <select
-                id="sb-sleep"
-                className="select"
-                disabled={free}
-                value={free ? "free" : sleep}
-                onChange={(e) => setPickedSleep(Number(e.target.value))}
-              >
-                {free ? (
-                  <option value="free">After 30 min</option>
-                ) : (
-                  state.sleepChoices.map((s) => (
-                    <option key={s.seconds} value={s.seconds}>
-                      {s.label}
-                    </option>
-                  ))
+          {!presetId && !draft && (
+            <>
+              <div className="field">
+                <span id={fromId} className="section-label">
+                  Start from
+                </span>
+                <div className="seg" role="group" aria-labelledby={fromId} style={cols(2)}>
+                  <button type="button" aria-pressed={!fromSnapshot} onClick={() => setFromSnapshot(false)}>
+                    Standard Linux
+                  </button>
+                  <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
+                    My snapshot
+                  </button>
+                </div>
+                {fromSnapshot && (
+                  <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
+                    {state.snapshots.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
                 )}
-              </select>
-            </div>
-          </div>
+              </div>
+
+              <div className="field">
+                <span id={sizeId} className="section-label">
+                  Size
+                </span>
+                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : state.sizes.length)}>
+                  {free ? (
+                    <button type="button" aria-pressed={true} disabled>
+                      {FREE_SIZE}
+                    </button>
+                  ) : (
+                    state.sizes.map((z) => (
+                      <button type="button" key={z.label} aria-pressed={z.label === size?.label} onClick={() => setPickedSize(z.label)}>
+                        {z.label}
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="field">
+                <div className="inline-field">
+                  <label htmlFor="sb-sleep" className="section-label">
+                    Auto sleep
+                  </label>
+                  <select
+                    id="sb-sleep"
+                    className="select"
+                    disabled={free}
+                    value={free ? "free" : sleep}
+                    onChange={(e) => setPickedSleep(Number(e.target.value))}
+                  >
+                    {free ? (
+                      <option value="free">After 30 min</option>
+                    ) : (
+                      state.sleepChoices.map((s) => (
+                        <option key={s.seconds} value={s.seconds}>
+                          {s.label}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+              </div>
+            </>
+          )}
 
           {info && <p className="info">{info}</p>}
 

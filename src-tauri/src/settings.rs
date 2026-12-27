@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::ade::Ade;
@@ -21,9 +22,55 @@ use crate::gate::{Gate, guarded};
 const GITHUB_LATER: &str = "githubLater";
 const STEPS_DONE: &str = "stepsDone";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Preset {
+    pub id: String,
+    pub name: String,
+    pub source: PresetSource,
+    pub vcpus: u32,
+    #[serde(rename = "memMiB")]
+    pub mem_mib: u32,
+    pub auto_suspend_after_seconds: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum PresetSource {
+    Standard,
+    #[serde(untagged)]
+    Snapshot {
+        #[serde(rename = "snapshotId")]
+        snapshot_id: String,
+    },
+}
+
+type Presets = BTreeMap<String, BTreeMap<String, Vec<Preset>>>;
+
+fn add_preset(presets: &mut Presets, user: i64, org: &str, preset: Preset) -> Result<(), String> {
+    let list = presets
+        .entry(user.to_string())
+        .or_default()
+        .entry(org.to_string())
+        .or_default();
+    if list.iter().any(|p| p.id == preset.id) {
+        return Err("This preset ID is already in use.".into());
+    }
+    list.push(preset);
+    Ok(())
+}
+
 /// Every write goes through the caller's gate, right when it happens: a change of a flow whose
 /// account has changed since is not written, and that is not an error.
 pub trait SettingsStore: Send + Sync {
+    fn presets(&self, user: i64, org: &str) -> Result<Vec<Preset>, String>;
+    fn add_preset(
+        &self,
+        user: i64,
+        org: &str,
+        preset: Preset,
+        gate: &dyn Gate,
+    ) -> Result<(), String>;
     /// Keeps that `user` put off the GitHub sign-in on sandbox `id`.
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String>;
     /// Drops the entries of `user` whose sandbox `listed` (the whole machine list) does not
@@ -228,6 +275,42 @@ impl FileSettings {
 }
 
 impl SettingsStore for FileSettings {
+    fn presets(&self, user: i64, org: &str) -> Result<Vec<Preset>, String> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(value) = self.read()?.remove("presets") else {
+            return Ok(Vec::new());
+        };
+        let mut presets: Presets =
+            serde_json::from_value(value).map_err(|e| self.unreadable(&e.to_string()))?;
+        Ok(presets
+            .get_mut(&user.to_string())
+            .and_then(|orgs| orgs.remove(org))
+            .unwrap_or_default())
+    }
+
+    fn add_preset(
+        &self,
+        user: i64,
+        org: &str,
+        preset: Preset,
+        gate: &dyn Gate,
+    ) -> Result<(), String> {
+        self.edit(gate, |map| {
+            let mut presets = match map.remove("presets") {
+                Some(value) => {
+                    serde_json::from_value(value).map_err(|e| self.unreadable(&e.to_string()))?
+                }
+                None => Presets::new(),
+            };
+            add_preset(&mut presets, user, org, preset)?;
+            map.insert(
+                "presets".into(),
+                serde_json::to_value(presets).map_err(|e| e.to_string())?,
+            );
+            Ok((true, ()))
+        })
+    }
+
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
         self.change(gate, |later| {
             let added = later
@@ -307,11 +390,32 @@ impl SettingsStore for FileSettings {
 /// ADE) triples of Done.
 #[derive(Default)]
 pub struct MemorySettings {
+    presets: Mutex<Presets>,
     later: Mutex<HashSet<(i64, String)>>,
     done: Mutex<HashSet<(i64, String, Ade)>>,
 }
 
 impl SettingsStore for MemorySettings {
+    fn presets(&self, user: i64, org: &str) -> Result<Vec<Preset>, String> {
+        let presets = self.presets.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(presets
+            .get(&user.to_string())
+            .and_then(|orgs| orgs.get(org))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn add_preset(
+        &self,
+        user: i64,
+        org: &str,
+        preset: Preset,
+        gate: &dyn Gate,
+    ) -> Result<(), String> {
+        let mut presets = self.presets.lock().unwrap_or_else(|e| e.into_inner());
+        guarded(gate, || add_preset(&mut presets, user, org, preset)).unwrap_or(Ok(()))
+    }
+
     fn add_github_later(&self, user: i64, id: &str, gate: &dyn Gate) -> Result<(), String> {
         guarded(gate, || {
             self.later

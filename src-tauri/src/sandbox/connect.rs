@@ -141,6 +141,16 @@ pub async fn create(
     req: &NewSandbox,
     progress: &impl Fn(Step),
 ) -> Result<String, SandboxError> {
+    create_guarded(client, req, progress, None, || true).await
+}
+
+pub(crate) async fn create_guarded(
+    client: &Client,
+    req: &NewSandbox,
+    progress: &impl Fn(Step),
+    workspace: Option<&tokio::sync::RwLock<()>>,
+    current: impl Fn() -> bool,
+) -> Result<String, SandboxError> {
     check_free_limit(client, req.org_id.as_deref()).await?;
     progress(Step::Creating);
     let body = CreateMachineRequest {
@@ -160,7 +170,22 @@ pub async fn create(
         org_id: req.org_id.clone(),
     };
     let key = new_key();
-    let op = retry_transient(|| client.create(&body, &key)).await?;
+    let guard = match workspace {
+        Some(lock) => Some(lock.read().await),
+        None => None,
+    };
+    let op = retry_transient(|| async {
+        if !current() {
+            return Err(crate::api::Error::local(
+                "preset_changed",
+                "The preset workspace changed.",
+                false,
+            ));
+        }
+        client.create(&body, &key).await
+    })
+    .await?;
+    drop(guard);
     progress(Step::Created(op.machine_id.clone()));
     let machine = wait_op(client, &op, CREATE_WAIT).await?;
     Ok(machine.id)
@@ -193,7 +218,7 @@ async fn mark_connected(client: &Client, ade: Ade, id: &str) -> Result<(), Sandb
     Ok(())
 }
 
-async fn install_and_pair(
+pub(crate) async fn install_and_pair(
     client: &Client,
     ade: Ade,
     id: &str,

@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, Preset, ProgressView, ProviderStatus, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -108,9 +108,11 @@ function filler(listed: number): SandboxView[] {
 }
 
 // In-memory sample data only. This module never calls the native or cloud APIs.
+const presetsByOrg = new Map<string, Preset[]>();
 let state: AppState = {
   ...(structuredClone(fixture) as AppState),
   login,
+  presetScope: crypto.randomUUID(),
   progress: null,
   oldApp: null,
   // `?guide=t3-switch` shows the T3 switch guide for dev-workspace.
@@ -307,6 +309,15 @@ const CREATE_STEP_MS = 1500;
 let made = 0;
 
 async function previewCreate(args: Record<string, unknown>) {
+  if (args.presetId !== undefined || args.presetScope !== undefined) {
+    const preset = state.presets.find((p) => p.id === args.presetId);
+    if (!preset || args.presetScope !== state.presetScope ||
+      args.snapshotId !== (preset.source === "standard" ? undefined : preset.source.snapshotId) ||
+      args.vcpus !== preset.vcpus || args.memMiB !== preset.memMiB ||
+      args.autoSuspendAfterSeconds !== preset.autoSuspendAfterSeconds) {
+      throw { kind: "other", message: "This preset is no longer available." };
+    }
+  }
   const ade = (args.ade as AdeId | undefined) ?? null;
   const wait = () => new Promise((r) => setTimeout(r, CREATE_STEP_MS));
   const step = (patch: Partial<ProgressView>) => {
@@ -318,7 +329,8 @@ async function previewCreate(args: Record<string, unknown>) {
   await wait();
   const id = `preview-new-${++made}`;
   const size = `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB`;
-  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, connected: false, ades: [], t3Version: null };
+  const autoSleep = state.sleepChoices.find((c) => c.seconds === args.autoSuspendAfterSeconds) ?? fixture.sandboxes[2].autoSleep;
+  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), autoSleep, id, name: String(args.name), state: "creating", size, connected: false, ades: [], t3Version: null };
   state = { ...state, sandboxes: [...state.sandboxes, sandbox as SandboxView] };
   step({ machineId: id });
   await wait();
@@ -379,12 +391,21 @@ export async function invokePreview(command: string, args: Record<string, unknow
       throw { kind: "other", message: `Paradev needs git's name and email on ${name} for a session. ${fix}` };
     }
     case "ssh_command": return "ssh preview@example.invalid";
-    case "sign_in": state = { ...state, signedIn: true }; break;
+    case "sign_in":
+      state = { ...state, signedIn: true, presetScope: crypto.randomUUID(), presets: presetsByOrg.get(state.orgId ?? "") ?? [] };
+      break;
     // The next steps belong to the account, as in the app.
-    case "sign_out": state = { ...state, signedIn: false, nextSteps: [], github: [] }; break;
+    case "sign_out": state = { ...state, signedIn: false, nextSteps: [], github: [], presetScope: null, presets: [] }; break;
     case "switch_org": {
       const org = state.orgs.find((o) => o.id === args.orgId);
-      if (org) state = { ...state, orgId: org.id, tier: org.tier };
+      if (org && state.signedIn) state = { ...state, orgId: org.id, tier: org.tier, presetScope: crypto.randomUUID(), presets: presetsByOrg.get(org.id) ?? [] };
+      break;
+    }
+    case "save_preset": {
+      if (!state.orgId || !state.presetScope || args.scope !== state.presetScope) throw { kind: "other", message: "Workspace changed." };
+      const presets = [...state.presets, structuredClone(args.preset as Preset)];
+      presetsByOrg.set(state.orgId, presets);
+      state = { ...state, presets };
       break;
     }
     case "pause": patchSandbox({ state: "paused" }); break;

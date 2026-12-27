@@ -1,6 +1,6 @@
 import { invoke as nativeInvoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AdeId, AppState, ErrorView, GitHubRepo } from "./types";
+import type { AdeId, AppState, ErrorView, GitHubRepo, Preset } from "./types";
 
 /** `bun run dev` in a browser: sample data from preview.ts, never the native app. */
 export const isBrowserPreview = import.meta.env.DEV && !isTauri();
@@ -23,7 +23,10 @@ export const onState = (cb: (s: AppState) => void) =>
 export const signIn = (provider: "github" | "google") => invoke<void>("sign_in", { provider });
 export const signOut = () => invoke<void>("sign_out");
 export const switchOrg = (orgId: string) => invoke<void>("switch_org", { orgId });
+export const savePreset = (scope: string, preset: Preset) => invoke<void>("save_preset", { scope, preset });
 export const createSandbox = (a: {
+  presetId?: string;
+  presetScope?: string;
   name: string;
   snapshotId?: string;
   vcpus: number;
