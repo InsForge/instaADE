@@ -110,10 +110,12 @@ function filler(listed: number): SandboxView[] {
 // In-memory sample data only. This module never calls the native or cloud APIs.
 const pending = query?.get("pendingCreate") === "1" ? { id: "request-1", name: "analytics" } : null;
 let visibleCreates = pending ? [pending] : [];
+const reservedCreateNames = pending ? [pending.name] : [];
 let state: AppState = {
   ...(structuredClone(fixture) as AppState),
   login,
   pendingCreates: visibleCreates,
+  reservedCreateNames,
   progress: null,
   oldApp: null,
   // `?guide=t3-switch` shows the T3 switch guide for dev-workspace.
@@ -387,13 +389,19 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "sign_out": state = { ...state, signedIn: false, nextSteps: [], github: [] }; break;
     case "switch_org": {
       const org = state.orgs.find((o) => o.id === args.orgId);
-      if (org) state = { ...state, orgId: org.id, tier: org.tier, pendingCreates: org.id === fixture.orgId ? visibleCreates : [] };
+      if (org) state = {
+        ...state,
+        orgId: org.id,
+        tier: org.tier,
+        pendingCreates: org.id === fixture.orgId ? visibleCreates : [],
+        reservedCreateNames: org.id === fixture.orgId ? reservedCreateNames : [],
+      };
       break;
     }
     case "pause": patchSandbox({ state: "paused" }); break;
     case "resume": patchSandbox({ state: "running" }); break;
     case "create_sandbox":
-      if (pending && state.orgId === fixture.orgId && String(args.name).toLowerCase() === pending.name.toLowerCase()) {
+      if (state.reservedCreateNames.some((name) => name.toLowerCase() === String(args.name).toLowerCase())) {
         throw { kind: "other", message: "Creation is still unconfirmed for this name." };
       }
       return previewCreate(args);

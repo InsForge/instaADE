@@ -542,6 +542,7 @@ pub struct AppState {
     pub ades: Vec<AdeView>,
     pub sandboxes: Vec<SandboxView>,
     pub pending_creates: Vec<pending::View>,
+    pub reserved_create_names: Vec<String>,
     pub sizes: Vec<SizeChoice>,
     pub sleep_choices: Vec<SleepChoice>,
     pub snapshots: Vec<SnapshotView>,
@@ -2846,6 +2847,7 @@ impl Core {
     fn show_creates(&self, account: u64) {
         self.update_in(account, |i| {
             i.state.pending_creates.clear();
+            i.state.reserved_create_names.clear();
             if let Some(scope) = self.create_scope(i) {
                 let pending = Pending {
                     store: &self.pending,
@@ -2853,9 +2855,14 @@ impl Core {
                     gate: &crate::gate::Open,
                     retry: None,
                 };
-                match pending.visible() {
+                match pending.inactive() {
                     Ok(entries) => {
-                        i.state.pending_creates = entries.iter().map(|e| e.view()).collect()
+                        for entry in entries {
+                            if !entry.dismissed {
+                                i.state.pending_creates.push(entry.view());
+                            }
+                            i.state.reserved_create_names.push(entry.body.name);
+                        }
                     }
                     Err(e) => i.state.error = Some(e.into()),
                 }
@@ -2877,12 +2884,12 @@ impl Core {
             gate: &gate,
             retry: None,
         };
-        let Ok(entries) = pending.recoverable() else {
+        let Ok(entries) = pending.inactive() else {
             self.show_creates(account);
             return;
         };
         if entries.is_empty()
-            && self.read_in(account, |i| i.state.pending_creates.is_empty()) == Some(true)
+            && self.read_in(account, |i| i.state.reserved_create_names.is_empty()) == Some(true)
         {
             return;
         }
@@ -2983,6 +2990,7 @@ impl Core {
         let r = self.update(|i| {
             if i.data.orgs.iter().any(|o| o.id == org_id) {
                 i.state.pending_creates.clear();
+                i.state.reserved_create_names.clear();
                 i.state.org_id = Some(org_id.to_string());
                 i.rebuild();
                 Ok(())
@@ -6747,6 +6755,7 @@ mod tests {
             "ades",
             "sandboxes",
             "pendingCreates",
+            "reservedCreateNames",
             "sizes",
             "sleepChoices",
             "snapshots",
@@ -9574,6 +9583,7 @@ mod tests {
         let core = restarted(&base, &file, 7);
         core.refresh(false).await;
         assert!(core.state().pending_creates.is_empty());
+        assert_eq!(core.state().reserved_create_names, ["dev 1"]);
         core.create_sandbox(interrupted_args()).await.unwrap_err();
         let calls = requests(&server).await;
         assert_eq!(

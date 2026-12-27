@@ -290,6 +290,7 @@ export interface AppState {
   t3: string | null;
   ades: AdeView[];
   pendingCreates: { id: string; name: string }[];
+  reservedCreateNames: string[];
   sandboxes: SandboxView[];
   sizes: SizeChoice[];
   sleepChoices: SleepChoice[];

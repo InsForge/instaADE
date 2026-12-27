@@ -47,6 +47,7 @@
     }
   ],
   "pendingCreates": [],
+  "reservedCreateNames": [],
   "sandboxes": [
     {
       "id": "a",
