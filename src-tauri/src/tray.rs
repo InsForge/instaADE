@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, LogicalPosition, Manager, Rect, WebviewWindow, Window};
+use tauri::{
+    AppHandle, LogicalPosition, Manager, Monitor, Position, Rect, Size, WebviewWindow, Window,
+};
 
 use crate::ade::{Ade, Open};
 use crate::app::{AppState, Core};
@@ -144,18 +146,19 @@ pub fn top_corner_origin(window: (f64, f64), work: Bounds) -> (f64, f64) {
     )
 }
 
-/// Whether the icon can place the popover: it has a size and lies wholly on one of the screens.
-/// Both are in physical pixels, each at the scale of its own screen, so the icon's own screen
-/// compares correctly whatever the scales.
-pub fn icon_on_screen(icon: Bounds, screens: &[Bounds]) -> bool {
-    icon.w > 0.0
-        && icon.h > 0.0
-        && screens.iter().any(|s| {
-            icon.x >= s.x
-                && icon.y >= s.y
-                && icon.x + icon.w <= s.x + s.w
-                && icon.y + icon.h <= s.y + s.h
-        })
+/// The screen the menu bar icon is on, as an index into `screens`: the one that holds the
+/// icon's center. None when the icon has no size or its center is off every screen. All are in
+/// logical points, where macOS screens never overlap; in physical pixels, each at the scale of
+/// its own screen, they can. The icon's window can stick out a few points above its screen, so
+/// the whole icon need not fit.
+pub fn icon_screen(icon: Bounds, screens: &[Bounds]) -> Option<usize> {
+    if icon.w <= 0.0 || icon.h <= 0.0 {
+        return None;
+    }
+    let (x, y) = (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0);
+    screens
+        .iter()
+        .position(|s| x >= s.x && x < s.x + s.w && y >= s.y && y < s.y + s.h)
 }
 
 /// A click on the icon also takes focus from an open popover, which hides it first. Without
@@ -171,62 +174,71 @@ fn logical_size(window: &WebviewWindow) -> tauri::Result<(f64, f64)> {
     Ok((win.width, win.height))
 }
 
+/// The scale of the menu bar icon's window, which its place in physical pixels was made with.
+/// The status item has one window, which moves to the menu bar the user clicks.
+#[cfg(target_os = "macos")]
+fn icon_scale(app: &AppHandle) -> Option<f64> {
+    app.tray_by_id(TRAY_ID)?
+        .with_inner_tray_icon(|tray| {
+            let mtm = objc2::MainThreadMarker::new()?;
+            let window = tray.ns_status_item()?.button(mtm)?.window()?;
+            Some(window.backingScaleFactor())
+        })
+        .ok()?
+}
+
+/// The screen the icon is on, and the icon's place in logical points.
+#[cfg(target_os = "macos")]
+fn locate(app: &AppHandle, icon: Rect) -> tauri::Result<Option<(Monitor, Bounds)>> {
+    let Some(scale) = icon_scale(app) else {
+        return Ok(None);
+    };
+    let icon = logical_bounds(icon.position, icon.size, scale);
+    let mut screens = app.available_monitors()?;
+    let bounds: Vec<Bounds> = screens.iter().map(screen_bounds).collect();
+    Ok(icon_screen(icon, &bounds).map(|i| (screens.swap_remove(i), icon)))
+}
+
+/// The screen the icon is on, and the icon's place in logical points. On Windows an icon in
+/// the hidden icons flyout reports a place off every screen.
+#[cfg(not(target_os = "macos"))]
+fn locate(app: &AppHandle, icon: Rect) -> tauri::Result<Option<(Monitor, Bounds)>> {
+    let p = icon.position.to_physical::<f64>(1.0);
+    Ok(app.monitor_from_point(p.x, p.y)?.map(|screen| {
+        let icon = logical_bounds(icon.position, icon.size, screen.scale_factor());
+        (screen, icon)
+    }))
+}
+
+fn logical_bounds(position: Position, size: Size, scale: f64) -> Bounds {
+    let p = position.to_logical::<f64>(scale);
+    let s = size.to_logical::<f64>(scale);
+    Bounds {
+        x: p.x,
+        y: p.y,
+        w: s.width,
+        h: s.height,
+    }
+}
+
+fn screen_bounds(screen: &Monitor) -> Bounds {
+    logical_bounds(
+        (*screen.position()).into(),
+        (*screen.size()).into(),
+        screen.scale_factor(),
+    )
+}
+
 /// Places the popover by the icon. False when the icon has no place yet, or a place off every
 /// screen.
 fn place(app: &AppHandle, window: &WebviewWindow, icon: Rect) -> tauri::Result<bool> {
-    let p = icon.position.to_physical::<f64>(1.0);
-    let mut screen = app.monitor_from_point(p.x, p.y)?;
-    // On Windows an icon in the hidden icons flyout reports a place off every screen.
-    if cfg!(target_os = "macos") {
-        // An icon off every screen opens the popover in the corner instead.
-        let s = icon.size.to_physical::<f64>(1.0);
-        let screens: Vec<Bounds> = app
-            .available_monitors()?
-            .iter()
-            .map(|m| Bounds {
-                x: m.position().x.into(),
-                y: m.position().y.into(),
-                w: m.size().width.into(),
-                h: m.size().height.into(),
-            })
-            .collect();
-        let icon = Bounds {
-            x: p.x,
-            y: p.y,
-            w: s.width,
-            h: s.height,
-        };
-        if !icon_on_screen(icon, &screens) {
-            return Ok(false);
-        }
-        screen = screen.or(app.primary_monitor()?);
-    }
-    let Some(screen) = screen else {
+    let Some((screen, icon)) = locate(app, icon)? else {
         return Ok(false);
     };
-    let scale = screen.scale_factor();
-    let pos = icon.position.to_logical::<f64>(scale);
-    let size = icon.size.to_logical::<f64>(scale);
-    if size.width == 0.0 {
+    if icon.w == 0.0 {
         return Ok(false);
     }
-    let spos = screen.position().to_logical::<f64>(scale);
-    let ssize = screen.size().to_logical::<f64>(scale);
-    let (x, y) = popover_origin(
-        Bounds {
-            x: pos.x,
-            y: pos.y,
-            w: size.width,
-            h: size.height,
-        },
-        logical_size(window)?,
-        Bounds {
-            x: spos.x,
-            y: spos.y,
-            w: ssize.width,
-            h: ssize.height,
-        },
-    );
+    let (x, y) = popover_origin(icon, logical_size(window)?, screen_bounds(&screen));
     window.set_position(LogicalPosition::new(x, y))?;
     Ok(true)
 }
@@ -499,6 +511,7 @@ pub fn update(app: &AppHandle, state: &AppState) {
 mod tests {
     use super::*;
     use crate::sandbox::view::{AutoSleep, SandboxView};
+    use tauri::LogicalSize;
 
     fn row(id: &str, state: ViewState) -> SandboxView {
         SandboxView {
@@ -752,41 +765,94 @@ mod tests {
         assert_eq!(top_corner_origin((360.0, 600.0), narrow).0, 0.0);
     }
 
+    const fn at(x: f64, y: f64, w: f64, h: f64) -> Bounds {
+        Bounds { x, y, w, h }
+    }
+
+    /// The screen of an icon that tray-icon reports at `icon` points times its window's
+    /// `scale`, found the way `locate` does.
+    fn screen_at_scale(icon: Bounds, scale: f64, screens: &[Bounds]) -> Option<usize> {
+        let position = LogicalPosition::new(icon.x, icon.y).to_physical::<f64>(scale);
+        let size = LogicalSize::new(icon.w, icon.h).to_physical::<f64>(scale);
+        icon_screen(logical_bounds(position.into(), size.into(), scale), screens)
+    }
+
+    #[test]
+    fn the_popover_opens_on_the_clicked_screen_of_two_retina_screens() {
+        let external = at(0.0, 0.0, 2560.0, 1440.0);
+        let macbook = at(2560.0, 0.0, 1512.0, 982.0);
+        // In physical pixels, x is 4000, which lies in the MacBook's points.
+        let icon = at(2000.0, 0.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(icon, 2.0, &[external, macbook]), Some(0));
+        assert_eq!(screen_at_scale(icon, 2.0, &[macbook, external]), Some(1));
+        let icon = at(3500.0, 0.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(icon, 2.0, &[external, macbook]), Some(1));
+    }
+
+    #[test]
+    fn an_icon_that_sticks_out_above_its_screen_is_on_that_screen() {
+        // Places macOS 27 gave: the main MacBook screen, and an external one to its right.
+        let screens = [at(0.0, 0.0, 1147.0, 745.0), at(1147.0, 0.0, 1920.0, 1080.0)];
+        let external = at(2325.0, -1.0, 34.0, 33.0);
+        assert_eq!(screen_at_scale(external, 2.0, &screens), Some(1));
+        assert_eq!(
+            popover_origin(external, (360.0, 600.0), screens[1]),
+            (2162.0, 36.0)
+        );
+        let macbook = at(267.0, -3.0, 34.0, 33.0);
+        assert_eq!(screen_at_scale(macbook, 2.0, &screens), Some(0));
+    }
+
+    #[test]
+    fn screens_of_mixed_scales_do_not_mix_up() {
+        // In physical pixels a Retina screen on the left ends at 5120 and the 1x screen starts
+        // at 2560, so an icon at 3000 would lie on both.
+        let screens = [
+            at(0.0, 0.0, 2560.0, 1440.0),
+            at(2560.0, 0.0, 1920.0, 1080.0),
+        ];
+        let retina = at(1500.0, 0.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(retina, 2.0, &screens), Some(0));
+        let plain = at(3000.0, 0.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(plain, 1.0, &screens), Some(1));
+        // The other way round: 1x on the left, Retina on the right.
+        let screens = [at(0.0, 0.0, 1920.0, 1080.0), at(1920.0, 0.0, 1512.0, 982.0)];
+        let plain = at(1700.0, 0.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(plain, 1.0, &screens), Some(0));
+        let retina = at(3000.0, 0.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(retina, 2.0, &screens), Some(1));
+    }
+
+    #[test]
+    fn a_screen_to_the_left_or_above_holds_its_icon() {
+        let main = at(0.0, 0.0, 1512.0, 982.0);
+        let left = at(-1920.0, 0.0, 1920.0, 1080.0);
+        let above = at(-200.0, -1440.0, 2560.0, 1440.0);
+        let screens = [main, left, above];
+        let icon = at(-300.0, 0.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(icon, 1.0, &screens), Some(1));
+        let icon = at(1000.0, -1441.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(icon, 2.0, &screens), Some(2));
+        let icon = at(1000.0, -1.0, 24.0, 24.0);
+        assert_eq!(screen_at_scale(icon, 2.0, &screens), Some(0));
+    }
+
     #[test]
     fn an_icon_off_every_screen_cannot_place_the_popover() {
-        // A Retina screen and a 1x screen to its right, in physical pixels.
-        let screens = [
-            Bounds {
-                x: 0.0,
-                y: 0.0,
-                w: 2880.0,
-                h: 1800.0,
-            },
-            Bounds {
-                x: 1440.0,
-                y: 0.0,
-                w: 1920.0,
-                h: 1080.0,
-            },
-        ];
-        let icon = Bounds {
-            x: 2600.0,
-            y: 0.0,
-            w: 48.0,
-            h: 48.0,
-        };
-        assert!(icon_on_screen(icon, &screens));
+        let icon = at(1300.0, 0.0, 24.0, 24.0);
+        assert_eq!(icon_screen(icon, &[SCREEN]), Some(0));
+        let screens = [SCREEN, at(1440.0, 0.0, 1920.0, 1080.0)];
         let off = [
-            Bounds { x: -60.0, ..icon },
-            Bounds { y: -48.0, ..icon },
+            Bounds { x: -30.0, ..icon },
+            Bounds { y: -24.0, ..icon },
             Bounds { x: 3400.0, ..icon },
-            Bounds { y: 1800.0, ..icon },
+            Bounds { y: 1100.0, ..icon },
         ];
         for icon in off {
-            assert!(!icon_on_screen(icon, &screens), "{icon:?}");
+            assert_eq!(icon_screen(icon, &screens), None, "{icon:?}");
         }
-        assert!(!icon_on_screen(Bounds { w: 0.0, ..icon }, &screens));
-        assert!(!icon_on_screen(icon, &[]));
+        assert_eq!(icon_screen(Bounds { w: 0.0, ..icon }, &screens), None);
+        assert_eq!(icon_screen(icon, &[]), None);
     }
 
     #[test]
