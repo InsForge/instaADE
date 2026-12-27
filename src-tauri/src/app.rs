@@ -1539,7 +1539,7 @@ async fn validate_preset(client: &Client, user: i64, org: &str, preset: &Preset)
             !snapshot_id.trim().is_empty()
                 && matching.next().is_some_and(|s| {
                     s.status == "ready"
-                        && s.org_id.as_deref() == Some(org)
+                        && s.org_id.as_deref().is_none_or(|owner| owner == org)
                         && templates
                             .iter()
                             .any(|t| t.id == s.template.id && is_linux_template(t))
@@ -2437,6 +2437,11 @@ impl Core {
                 .flatten(),
         };
         let connected = self.load_connected(user, account).await;
+        let workspace = if was_full {
+            Some(self.preset_workspace.write().await)
+        } else {
+            None
+        };
         // When the account changed while the reads were in flight, they are not its data.
         let jobs = self.update_in(account, |i| {
             let mut failure: Option<ErrorView> = None;
@@ -2500,6 +2505,7 @@ impl Core {
             i.session_flags();
             (jobs, listed)
         });
+        drop(workspace);
         if was_full {
             self.load_presets(account);
         }
@@ -9460,7 +9466,7 @@ mod tests {
         let scope = core.state().preset_scope.unwrap();
         let preset: Preset = serde_json::from_value(json!({
             "id": uuid::Uuid::new_v4().to_string(), "name": "Build",
-            "source": {"snapshotId":"s4"}, "vcpus":8, "memMiB":16384,
+            "source": {"snapshotId":"s1"}, "vcpus":8, "memMiB":16384,
             "autoSuspendAfterSeconds":900
         }))
         .unwrap();
@@ -9477,7 +9483,7 @@ mod tests {
         core.switch_org("org-team").unwrap();
         let args = || CreateArgs {
             name: "dev 1".into(),
-            snapshot_id: Some("s4".into()),
+            snapshot_id: Some("s1".into()),
             preset_scope: core.state().preset_scope,
             preset_id: Some(preset.id.clone()),
             vcpus: 8,
@@ -9518,6 +9524,10 @@ mod tests {
             (
                 "/v1/snapshots",
                 json!({"snapshots":[snap("replacement", "ready", "agent-browser", Some("org-team"))]}),
+            ),
+            (
+                "/v1/snapshots",
+                json!({"snapshots":[snap("s1", "ready", "agent-browser", Some("org-me"))]}),
             ),
             (
                 "/v1/orgs",
@@ -9613,7 +9623,7 @@ mod tests {
             assert_eq!(key, &post.headers["Idempotency-Key"]);
             assert_eq!(
                 post.body_json::<serde_json::Value>().unwrap(),
-                json!({"name":"dev 1","snapshotId":"s4","orgId":"org-team",
+                json!({"name":"dev 1","snapshotId":"s1","orgId":"org-team",
                 "vcpus":8,"memMiB":16384,"autoSuspendAfterSeconds":900})
             );
         }
