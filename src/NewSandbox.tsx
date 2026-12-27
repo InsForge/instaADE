@@ -65,13 +65,13 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const sizeId = useId();
   const [name, setName] = useState("");
   const [fromSnapshot, setFromSnapshot] = useState(false);
-  // What the user picked. Until then (or once it leaves the list) the default applies:
-  // the first ready snapshot, the plan's first size, the default auto sleep.
-  const [pickedSnapshot, setPickedSnapshot] = useState("");
+  const [pickedSnapshot, setPickedSnapshot] = useState<string>();
   const [pickedSize, setPickedSize] = useState("");
   const [pickedSleep, setPickedSleep] = useState<number | null>(null);
 
-  const snapshotId = state.snapshots.some((s) => s.id === pickedSnapshot) ? pickedSnapshot : (state.snapshots[0]?.id ?? "");
+  if (pickedSnapshot && !state.snapshots.some((s) => s.id === pickedSnapshot)) {
+    setPickedSnapshot("");
+  }
   const size = state.sizes.find((z) => z.label === pickedSize) ?? state.sizes[0];
   const sleep =
     pickedSleep !== null && state.sleepChoices.some((c) => c.seconds === pickedSleep) ? pickedSleep : defaultSleep(state.sleepChoices);
@@ -86,16 +86,17 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     !working &&
     !failedWithSandbox &&
     (free || size !== undefined) &&
-    (!fromSnapshot || snapshotId !== "");
+    (!fromSnapshot || !!pickedSnapshot);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!canCreate) return;
+    if (fromSnapshot && !state.snapshots.some((s) => s.id === pickedSnapshot)) return;
     // The free plan fixes size and sleep, so the app sends the plan's values.
     onCreate(
       {
         name: newName,
-        snapshotId: fromSnapshot ? snapshotId : undefined,
+        snapshotId: fromSnapshot ? pickedSnapshot : undefined,
         vcpus: free ? 4 : size.vcpus,
         memMiB: free ? 8192 : size.memMiB,
         autoSuspendAfterSeconds: free ? 1800 : sleep,
@@ -124,18 +125,30 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
               <button type="button" aria-pressed={!fromSnapshot} onClick={() => setFromSnapshot(false)}>
                 Standard Linux
               </button>
-              <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
+              <button
+                type="button"
+                aria-pressed={fromSnapshot}
+                disabled={state.snapshots.length === 0}
+                onClick={() => {
+                  setPickedSnapshot(pickedSnapshot ?? state.snapshots[0].id);
+                  setFromSnapshot(true);
+                }}
+              >
                 My snapshot
               </button>
             </div>
             {fromSnapshot && (
-              <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
-                {state.snapshots.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
+              <>
+                <select aria-label="Snapshot" className="select wide" value={pickedSnapshot ?? ""} onChange={(e) => setPickedSnapshot(e.target.value)}>
+                  {!pickedSnapshot && <option value="" disabled>Choose a snapshot</option>}
+                  {state.snapshots.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+                {!pickedSnapshot && <p className="small red" role="alert">The selected snapshot is unavailable.</p>}
+              </>
             )}
           </div>
 
