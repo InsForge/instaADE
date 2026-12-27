@@ -17,6 +17,8 @@ describe("AppState fixture", () => {
         "tier",
         "t3",
         "ades",
+        "pendingCreates",
+        "reservedCreateNames",
         "sandboxes",
         "sizes",
         "sleepChoices",

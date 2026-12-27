@@ -46,6 +46,8 @@
       "app": null
     }
   ],
+  "pendingCreates": [],
+  "reservedCreateNames": [],
   "sandboxes": [
     {
       "id": "a",

@@ -303,6 +303,11 @@ impl Client {
             .await
     }
 
+    pub async fn operation(&self, id: &str) -> Result<Operation> {
+        self.call(Req::new(Method::GET, &["v1", "operations", id]))
+            .await
+    }
+
     pub async fn create(&self, req: &CreateMachineRequest, key: &str) -> Result<Operation> {
         let mut r = Req::new(Method::POST, &["v1", "machines"]).json(req);
         r.idempotency_key = Some(key);

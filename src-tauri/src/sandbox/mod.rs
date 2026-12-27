@@ -1,5 +1,6 @@
 pub mod connect;
 pub mod lifecycle;
+pub mod pending;
 pub mod sync;
 pub mod view;
 

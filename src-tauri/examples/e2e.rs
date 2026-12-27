@@ -20,6 +20,7 @@ use instabox_bridge_lib::app::api_base;
 use instabox_bridge_lib::auth::{MemoryStore, Session};
 use instabox_bridge_lib::sandbox::connect::{self, NewSandbox, Source, Step};
 use instabox_bridge_lib::sandbox::lifecycle;
+use instabox_bridge_lib::sandbox::pending::{Pending, Scope, Store};
 use instabox_bridge_lib::sandbox::sync::Decision;
 use instabox_bridge_lib::sandbox::view::view;
 use instabox_bridge_lib::ssh::{self, MemorySshStore};
@@ -258,7 +259,17 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
     let t = Instant::now();
     let label = format!("create_and_connect Standard {sandbox}");
     let name = label.as_str();
-    let res = connect::create_and_connect(&client, ADE, &req, &desktop_v, |s| {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let store = Store::default();
+    let _ = store.path.set(dir.path().join("pending-creates.json"));
+    let base = api_base(std::env::var("INSTABOX_API_URL").ok());
+    let pending = Pending {
+        store: &store,
+        scope: Scope::new(&base, &me, None),
+        gate: &instabox_bridge_lib::gate::Open,
+        retry: None,
+    };
+    let res = connect::create_and_connect(&pending, &client, ADE, &req, &desktop_v, |s| {
         steps.lock().unwrap().push((s, Instant::now()))
     })
     .await;

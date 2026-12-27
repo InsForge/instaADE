@@ -69,6 +69,16 @@ pub async fn create_sandbox(
 }
 
 #[tauri::command]
+pub async fn retry_create(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().retry_create(&id).await
+}
+
+#[tauri::command]
+pub fn dismiss_create(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().dismiss_create(&id)
+}
+
+#[tauri::command]
 pub async fn connect_sandbox(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {
     core.inner().clone().connect_sandbox(&id, ade).await
 }

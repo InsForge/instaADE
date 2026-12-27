@@ -30,6 +30,8 @@ const sample: AppState = {
   tier: "free",
   t3: "0.1.10",
   ades: [{ id: "t3", name: "T3 Code", shortName: "T3", version: "0.1.10", downloadUrl: T3_DOWNLOAD_URL, app: null }],
+  pendingCreates: [],
+  reservedCreateNames: [],
   sandboxes: [],
   sizes: [
     { vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" },
@@ -610,6 +612,32 @@ test("My snapshot is off without snapshots", async () => {
   expect((screen.getByRole("button", { name: "My snapshot" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
+test("unconfirmed creates follow workspace state and retry or dismiss by request id", async () => {
+  picked("instabox");
+  const first = { id: "request-1", name: "analytics" };
+  const second = { id: "request-2", name: "docs" };
+  let rejectRetry!: (error: unknown) => void;
+  const { state } = show({ pendingCreates: [first, second] }, [], {
+    retry_create: () => new Promise<void>((_, reject) => (rejectRetry = reject)),
+  });
+  await screen.findByText(first.name);
+  await userEvent.click(within(rowOf(second.name)).getByRole("button", { name: "Dismiss" }));
+  expect(calls("dismiss_create")).toEqual([["dismiss_create", { id: second.id }]]);
+  act(() => emit({ ...state, pendingCreates: [first] }));
+  expect(screen.queryByText(second.name)).toBeNull();
+  const row = within(rowOf(first.name));
+  await userEvent.click(row.getByRole("button", { name: "Retry" }));
+  expect(calls("retry_create")).toEqual([["retry_create", { id: first.id }]]);
+  expect((row.getByRole("button", { name: "Dismiss" }) as HTMLButtonElement).disabled).toBe(true);
+  act(() => emit({ ...sample, orgId: "org-team", sandboxes: [box] }));
+  await act(async () => rejectRetry({ kind: "other", message: "Previous workspace error" }));
+  expect(screen.queryByText("Previous workspace error")).toBeNull();
+  expect(screen.queryByText(first.name)).toBeNull();
+  expect(screen.getByText(box.name)).toBeTruthy();
+  expect(calls("create_sandbox")).toEqual([]);
+  expect(calls("delete")).toEqual([]);
+});
+
 test("a create returns to the list at once and shows the new row while it runs", async () => {
   let finish: () => void = () => {};
   show({ tier: "pro" }, [{}], { create_sandbox: () => new Promise<void>((r) => (finish = r)) });
@@ -691,24 +719,24 @@ test("a create with no ADE that ends before its sandbox is listed scrolls to the
     expect(scroll.mock.contexts[1]).toBe(rowOf("dev-2"));
   }));
 
-test("an empty Name creates the name it shows in grey: the first dev-N no sandbox has", async () => {
-  show({ tier: "pro" }, [{}, { id: "b", name: "Dev-2" }], { create_sandbox: () => new Promise<void>(() => {}) });
+test("an empty Name creates the name it shows in grey: the first available dev-N", async () => {
+  show({ tier: "pro", reservedCreateNames: ["DEV-3", "dev-5"] }, [{}, { id: "b", name: "Dev-2" }], { create_sandbox: () => new Promise<void>(() => {}) });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   const field = screen.getByLabelText("Name") as HTMLInputElement;
   const create = screen.getByRole("button", { name: "Create sandbox" }) as HTMLButtonElement;
   expect(field.value).toBe("");
-  expect(field.placeholder).toBe("dev-3");
+  expect(field.placeholder).toBe("dev-4");
   expect(create.disabled).toBe(false);
   // Spaces hide the grey name, so they create none.
   await userEvent.type(field, "  ");
   expect(create.disabled).toBe(true);
   await userEvent.clear(field);
   await userEvent.click(create);
-  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ name: "dev-3" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ name: "dev-4" }));
   act(() =>
     emit({ ...shown, progress: { kind: "create", step: "creating", machineId: null, ade: "t3", error: null } }),
   );
-  expect(rowOf("dev-3").classList.contains("pending")).toBe(true);
+  expect(rowOf("dev-4").classList.contains("pending")).toBe(true);
 });
 
 test("a successful create adds no notice", async () => {

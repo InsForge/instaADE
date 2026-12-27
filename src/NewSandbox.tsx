@@ -6,7 +6,7 @@ import type { Mode } from "./ades";
 import { thisComputer } from "./common";
 import type { Run } from "./common";
 import Progress from "./Progress";
-import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
+import type { AdeId, AppState, SleepChoice } from "./types";
 
 export type CreateArgs = Parameters<typeof createSandbox>[0];
 
@@ -16,10 +16,9 @@ export function defaultSleep(choices: SleepChoice[]): number {
   return choices.find((c) => c.seconds !== 0)?.seconds ?? 1800;
 }
 
-/** The name an empty Name field creates, shown in it in grey: dev-1, dev-2 and so on, the first
- * that no sandbox in the list has (upper or lower case). */
-export function suggestedName(sandboxes: SandboxView[]): string {
+export function suggestedName({ sandboxes, reservedCreateNames }: AppState): string {
   const taken = new Set(sandboxes.map((s) => s.name.toLowerCase()));
+  for (const name of reservedCreateNames) taken.add(name.toLowerCase());
   let n = 1;
   while (taken.has(`dev-${n}`)) n++;
   return `dev-${n}`;
@@ -79,7 +78,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   // A failed create left a sandbox: offer only Retry on it (or Dismiss), not a second one.
   const failedWithSandbox = !!state.progress?.machineId && !!state.progress.error;
   // An empty field creates the name it shows in grey. A field of spaces shows none, so it creates none.
-  const suggested = suggestedName(state.sandboxes);
+  const suggested = suggestedName(state);
   const newName = name === "" ? suggested : name.trim();
   const canCreate =
     newName !== "" &&
