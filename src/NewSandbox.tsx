@@ -64,7 +64,8 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const fromId = useId();
   const sizeId = useId();
   const [name, setName] = useState("");
-  const [fromSnapshot, setFromSnapshot] = useState(false);
+  const [source, setSource] = useState<"standard" | "t3os" | "snapshot">("standard");
+  const fromSnapshot = source === "snapshot";
   // What the user picked. Until then (or once it leaves the list) the default applies:
   // the first ready snapshot, the plan's first size, the default auto sleep.
   const [pickedSnapshot, setPickedSnapshot] = useState("");
@@ -96,6 +97,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
       {
         name: newName,
         snapshotId: fromSnapshot ? snapshotId : undefined,
+        templateId: source === "t3os" ? "t3os" : undefined,
         vcpus: free ? 4 : size.vcpus,
         memMiB: free ? 8192 : size.memMiB,
         autoSuspendAfterSeconds: free ? 1800 : sleep,
@@ -120,11 +122,14 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
             <span id={fromId} className="section-label">
               Start from
             </span>
-            <div className="seg" role="group" aria-labelledby={fromId} style={cols(2)}>
-              <button type="button" aria-pressed={!fromSnapshot} onClick={() => setFromSnapshot(false)}>
+            <div className="seg" role="group" aria-labelledby={fromId} style={cols(3)}>
+              <button type="button" aria-pressed={source === "standard"} onClick={() => setSource("standard")}>
                 Standard Linux
               </button>
-              <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
+              <button type="button" aria-pressed={source === "t3os"} onClick={() => setSource("t3os")}>
+                t3os
+              </button>
+              <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setSource("snapshot")}>
                 My snapshot
               </button>
             </div>

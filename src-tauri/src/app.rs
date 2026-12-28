@@ -1300,6 +1300,7 @@ pub struct SyncJob {
 pub struct CreateArgs {
     pub name: String,
     pub snapshot_id: Option<String>,
+    pub template_id: Option<String>,
     pub vcpus: u32,
     pub mem_mib: u32,
     pub auto_suspend_after_seconds: Option<i64>,
@@ -2905,7 +2906,11 @@ impl Core {
         };
         let req = NewSandbox {
             name: a.name,
-            source: a.snapshot_id.map_or(Source::Standard, Source::Snapshot),
+            source: match (a.snapshot_id, a.template_id) {
+                (Some(id), _) => Source::Snapshot(id),
+                (None, Some(id)) => Source::Template(id),
+                (None, None) => Source::Standard,
+            },
             spec: MachineSpec {
                 vcpus: a.vcpus,
                 mem_mib: a.mem_mib,
@@ -9293,6 +9298,7 @@ mod tests {
         core.create_sandbox(CreateArgs {
             name: "dev 1".into(),
             snapshot_id: None,
+            template_id: None,
             vcpus: 2,
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
@@ -9866,6 +9872,7 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                template_id: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -12547,6 +12554,7 @@ mod tests {
         core.create_sandbox(CreateArgs {
             name: "dev 1".into(),
             snapshot_id: None,
+            template_id: None,
             vcpus: 2,
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
@@ -13008,6 +13016,7 @@ mod tests {
         core.create_sandbox(CreateArgs {
             name: "dev 1".into(),
             snapshot_id: None,
+            template_id: None,
             vcpus: 2,
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
@@ -13478,6 +13487,7 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 2".into(),
                 snapshot_id: None,
+                template_id: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -14567,6 +14577,7 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                template_id: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -15018,6 +15029,7 @@ mod tests {
                 .create_sandbox(CreateArgs {
                     name: "dev 1".into(),
                     snapshot_id: None,
+                    template_id: None,
                     vcpus: 2,
                     mem_mib: 4096,
                     auto_suspend_after_seconds: Some(1800),
@@ -15628,6 +15640,7 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                template_id: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -15888,6 +15901,7 @@ mod tests {
             c.create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                template_id: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
@@ -17205,6 +17219,7 @@ mod tests {
             .create_sandbox(CreateArgs {
                 name: "dev 1".into(),
                 snapshot_id: None,
+                template_id: None,
                 vcpus: 2,
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),

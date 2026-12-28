@@ -560,6 +560,7 @@ test("paid plan with always on: auto sleep defaults to 30 min, size to the first
   expect(invoke).toHaveBeenCalledWith("create_sandbox", {
     name: "dev-2",
     snapshotId: undefined,
+    templateId: undefined,
     vcpus: 2,
     memMiB: 4096,
     autoSuspendAfterSeconds: 1800,
@@ -608,6 +609,26 @@ test("My snapshot is off without snapshots", async () => {
   show({ tier: "pro", snapshots: [] });
   await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
   expect((screen.getByRole("button", { name: "My snapshot" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("t3os sends templateId t3os without a snapshotId", async () => {
+  picked("t3");
+  show({ tier: "free" });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  await userEvent.type(screen.getByLabelText("Name"), "dev-t3os");
+  await userEvent.click(screen.getByRole("button", { name: "t3os" }));
+  expect(screen.getByRole("button", { name: "t3os" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("button", { name: "Standard Linux" }).getAttribute("aria-pressed")).toBe("false");
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", {
+    name: "dev-t3os",
+    snapshotId: undefined,
+    templateId: "t3os",
+    vcpus: 4,
+    memMiB: 8192,
+    autoSuspendAfterSeconds: 1800,
+    ade: "t3",
+  });
 });
 
 test("a create returns to the list at once and shows the new row while it runs", async () => {
