@@ -7,6 +7,8 @@
 
   <p>Run your ADE (agentic development environment) on an instabox sandbox, from your menu bar or system tray.<br>Works with T3 Code, cmux, Orca, Paradev, Paseo, Herdr, Amp and Rex.</p>
 
+  <p><a href="https://instaade.com"><b>instaade.com</b></a></p>
+
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
     <a href="https://github.com/InsForge/instaADE/releases/latest"><img src="https://img.shields.io/github/v/release/InsForge/instaADE" alt="Latest release"></a>
