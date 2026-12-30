@@ -618,10 +618,10 @@ pre {
   background: var(--amber);
 }
 
-/* Native selects drawn as the dropdown buttons of the design */
+/* Dropdown triggers, rendered via SelectMenu so no native OS popup opens */
 .select {
-  appearance: none;
-  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
   min-width: 0;
   max-width: 62%;
   height: 28px;
@@ -630,17 +630,24 @@ pre {
   border: 1px solid var(--control);
   border-radius: var(--radius);
   font-size: 12px;
-  text-overflow: ellipsis;
+  text-align: left;
   cursor: pointer;
 }
+.select:hover:not(:disabled),
+.select[aria-expanded="true"] {
+  background-color: var(--hover);
+}
+.select-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .select.wide {
+  display: flex;
   max-width: none;
   width: 100%;
   height: 32px;
-}
-.select option {
-  background: var(--raised);
-  color: var(--text);
 }
 
 .input {
