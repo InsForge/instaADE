@@ -4,6 +4,7 @@
 
 pub mod amp;
 pub mod cmux;
+pub mod commandcode;
 pub mod herdr;
 pub mod herdr_desktop;
 pub mod orca;
@@ -31,6 +32,7 @@ pub const ALL: &[Ade] = &[
     Ade::Herdr,
     Ade::Amp,
     Ade::Rex,
+    Ade::CommandCode,
 ];
 
 /// Exit code of every ADE's setup script when the ADE is busy and its update waits.
@@ -39,7 +41,7 @@ pub const SETUP_EXIT_BUSY: i32 = 3;
 /// Where an ADE's setup puts its idle probe. instabox-guest-agent runs every file here.
 pub const ACTIVITY_DIR: &str = "/usr/local/lib/instabox/activity.d";
 
-/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`) is its JSON form and an entry of a connected sandbox's mark.
+/// An ADE. Its id (`t3`, `cmux`, `orca`, `paradev`, `paseo`, `herdr`, `amp`, `rex`, `commandcode`) is its JSON form and an entry of a connected sandbox's mark.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Ade {
@@ -52,6 +54,9 @@ pub enum Ade {
     Herdr,
     Amp,
     Rex,
+    /// Its id is one word, as in the sandbox's mark, not `commandCode`.
+    #[serde(rename = "commandcode")]
+    CommandCode,
 }
 
 /// A platform the desktop side of an ADE runs on.
@@ -271,7 +276,7 @@ pub enum HostAdded {
     Failed(String),
 }
 
-/// An ADE that runs on the sandbox in a terminal (Herdr, Amp). `command` is what the SSH session
+/// An ADE that runs on the sandbox in a terminal (Herdr, Amp, Command Code). `command` is what the SSH session
 /// runs there.
 #[derive(Debug, Clone, Copy)]
 pub struct Terminal {
@@ -446,6 +451,7 @@ impl Ade {
             Ade::Herdr => herdr::ID,
             Ade::Amp => amp::ID,
             Ade::Rex => rex::ID,
+            Ade::CommandCode => commandcode::ID,
         }
     }
 
@@ -460,6 +466,7 @@ impl Ade {
             Ade::Herdr => herdr::NAME,
             Ade::Amp => amp::NAME,
             Ade::Rex => rex::NAME,
+            Ade::CommandCode => commandcode::NAME,
         }
     }
 
@@ -474,6 +481,7 @@ impl Ade {
             Ade::Herdr => herdr::SHORT_NAME,
             Ade::Amp => amp::SHORT_NAME,
             Ade::Rex => rex::SHORT_NAME,
+            Ade::CommandCode => commandcode::SHORT_NAME,
         }
     }
 
@@ -487,6 +495,7 @@ impl Ade {
             Ade::Herdr => herdr::PLATFORMS,
             Ade::Amp => amp::PLATFORMS,
             Ade::Rex => rex::PLATFORMS,
+            Ade::CommandCode => commandcode::PLATFORMS,
         }
     }
 
@@ -508,6 +517,7 @@ impl Ade {
             Ade::Herdr => herdr::DOWNLOAD_URL,
             Ade::Amp => amp::DOWNLOAD_URL,
             Ade::Rex => rex::DOWNLOAD_URL,
+            Ade::CommandCode => commandcode::DOWNLOAD_URL,
         }
     }
 
@@ -522,13 +532,14 @@ impl Ade {
             Ade::Herdr => herdr::URL_SCHEME,
             Ade::Amp => amp::URL_SCHEME,
             Ade::Rex => rex::URL_SCHEME,
+            Ade::CommandCode => commandcode::URL_SCHEME,
         }
     }
 
     // ---- this computer ----
 
     /// Where the desktop app is, if it is installed: T3's CLI, or the app of cmux, Orca, Paradev,
-    /// Paseo or Rex; for Herdr and Amp, the OpenSSH client.
+    /// Paseo or Rex; for Herdr, Amp and Command Code, the OpenSSH client.
     pub fn locate(self) -> Option<PathBuf> {
         match self {
             Ade::T3 => t3::locate(),
@@ -539,6 +550,7 @@ impl Ade {
             Ade::Herdr => herdr::locate(),
             Ade::Amp => amp::locate(),
             Ade::Rex => rex::locate(),
+            Ade::CommandCode => commandcode::locate(),
         }
     }
 
@@ -554,6 +566,7 @@ impl Ade {
             Ade::Herdr => herdr::version(path),
             Ade::Amp => amp::version(path),
             Ade::Rex => rex::version(path),
+            Ade::CommandCode => commandcode::version(path),
         }
     }
 
@@ -562,7 +575,7 @@ impl Ade {
     /// link). T3: the app gets no token from a link, so the path `locate` found stands. Orca:
     /// on macOS its identifier and signature, as the app InstaADE starts. Paradev: its
     /// identifier and signature (it gets the sandbox's SSH address with a token). Paseo and
-    /// Rex: as Orca (they read the sandbox's host with its token). Herdr and Amp: no app gets the
+    /// Rex: as Orca (they read the sandbox's host with its token). Herdr, Amp and Command Code: no app gets the
     /// token, only the OpenSSH client in the user's terminal, as with Open in Terminal. Herdr
     /// Desktop is checked on its own (`TerminalApp::verify`), and herdr-core, which reads the
     /// host, by its signature at the start of each step of its CLI (`herdr_desktop`).
@@ -577,15 +590,17 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => true,
             Ade::Rex => rex::verify(path),
+            Ade::CommandCode => true,
         }
     }
 
     /// What the app says when `locate` finds nothing: the desktop app is not installed, or for
-    /// Herdr and Amp, the OpenSSH client.
+    /// Herdr, Amp and Command Code, the OpenSSH client.
     pub fn missing(self) -> String {
         match self {
             Ade::Herdr => herdr::MISSING.to_string(),
             Ade::Amp => amp::MISSING.to_string(),
+            Ade::CommandCode => commandcode::MISSING.to_string(),
             _ => format!("{} is not installed. Install it first.", self.name()),
         }
     }
@@ -609,6 +624,7 @@ impl Ade {
             Ade::Herdr => herdr::parse_version(out),
             Ade::Amp => amp::parse_version(out),
             Ade::Rex => None,
+            Ade::CommandCode => commandcode::parse_version(out),
         }
     }
 
@@ -624,6 +640,7 @@ impl Ade {
             Ade::Herdr => false,
             Ade::Amp => false,
             Ade::Rex => false,
+            Ade::CommandCode => false,
         }
     }
 
@@ -643,6 +660,7 @@ impl Ade {
             Ade::Herdr => Some(herdr::VERSION_SCRIPT),
             Ade::Amp => Some(amp::VERSION_SCRIPT),
             Ade::Rex => None,
+            Ade::CommandCode => Some(commandcode::VERSION_SCRIPT),
         }
     }
 
@@ -652,7 +670,7 @@ impl Ade {
     /// reads whether the host runs. Paseo installs its CLI at `version` when the sandbox has
     /// none, runs its daemon as a service and installs its probe (`SshHost::setup`). Rex is
     /// installed when the sandbox lacks it, at the newest release of its channel, and its server
-    /// set up to start at boot (`SshHost::setup`). Herdr and Amp are installed when the sandbox
+    /// set up to start at boot (`SshHost::setup`). Herdr, Amp and Command Code are installed when the sandbox
     /// lacks them, at their latest release, and their version printed.
     pub fn setup_script(self, version: &str) -> String {
         match self {
@@ -664,6 +682,7 @@ impl Ade {
             Ade::Herdr => herdr::SETUP_SCRIPT.to_string(),
             Ade::Amp => amp::SETUP_SCRIPT.to_string(),
             Ade::Rex => rex::setup_script(version),
+            Ade::CommandCode => commandcode::SETUP_SCRIPT.to_string(),
         }
     }
 
@@ -681,6 +700,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::CommandCode => None,
         }
     }
 
@@ -696,6 +716,7 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => true,
             Ade::Rex => true,
+            Ade::CommandCode => true,
         }
     }
 
@@ -711,6 +732,7 @@ impl Ade {
             Ade::Herdr => false,
             Ade::Amp => false,
             Ade::Rex => false,
+            Ade::CommandCode => false,
         }
     }
 
@@ -725,6 +747,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::CommandCode => None,
         }
     }
 
@@ -740,6 +763,7 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::CommandCode => None,
         }
     }
 
@@ -756,12 +780,13 @@ impl Ade {
             Ade::Herdr => None,
             Ade::Amp => None,
             Ade::Rex => None,
+            Ade::CommandCode => None,
         }
     }
 
     /// True when the user runs agents such as Claude Code in a terminal on the sandbox through
     /// the ADE, so their first-run setup shows there. T3 and Paseo run the agents themselves.
-    /// Amp's terminal runs Amp, its own agent, and no shell.
+    /// The terminals of Amp and Command Code run their own agent, and no shell.
     pub fn agents_in_terminal(self) -> bool {
         match self {
             Ade::T3 => false,
@@ -772,6 +797,7 @@ impl Ade {
             Ade::Herdr => true,
             Ade::Amp => false,
             Ade::Rex => true,
+            Ade::CommandCode => false,
         }
     }
 
@@ -791,12 +817,13 @@ impl Ade {
             Ade::Herdr => Open::Terminal(herdr::TERMINAL),
             Ade::Amp => Open::Terminal(amp::TERMINAL),
             Ade::Rex => Open::SshHost(rex::SSH_HOST),
+            Ade::CommandCode => Open::Terminal(commandcode::TERMINAL),
         }
     }
 
     /// Which SSH token of the sandbox the ADE gets. Background for an app that stays connected
     /// on its own and sends heartbeats (cmux, Orca, Paseo, Rex), so an idle app does not keep the
-    /// sandbox awake. Ordinary for a login the user starts in a terminal (Herdr, Amp) and for
+    /// sandbox awake. Ordinary for a login the user starts in a terminal (Herdr, Amp, Command Code) and for
     /// Paradev, whose host reaches Paradev through its relay and uses the SSH address only to
     /// be set up. None: the ADE pairs and gets no token (T3). A terminal ADE's own app (Herdr
     /// Desktop) stays connected by itself, so its SSH host gets the background token.
@@ -810,6 +837,7 @@ impl Ade {
             Ade::Herdr => Some(Kind::Ordinary),
             Ade::Amp => Some(Kind::Ordinary),
             Ade::Rex => Some(Kind::Background),
+            Ade::CommandCode => Some(Kind::Ordinary),
         }
     }
 
@@ -923,7 +951,8 @@ mod tests {
                 Ade::Paseo,
                 Ade::Herdr,
                 Ade::Amp,
-                Ade::Rex
+                Ade::Rex,
+                Ade::CommandCode
             ]
         );
         assert_eq!(Ade::default(), Ade::T3);
@@ -935,6 +964,7 @@ mod tests {
         assert_eq!(Ade::from_id("herdr"), Some(Ade::Herdr));
         assert_eq!(Ade::from_id("amp"), Some(Ade::Amp));
         assert_eq!(Ade::from_id("rex"), Some(Ade::Rex));
+        assert_eq!(Ade::from_id("commandcode"), Some(Ade::CommandCode));
         assert_eq!(Ade::from_id("superset"), None, "one entry, by its new name");
         assert_eq!(Ade::from_id("other"), None);
         assert_eq!(Ade::from_id(""), None);
@@ -1289,6 +1319,51 @@ mod tests {
     }
 
     #[test]
+    fn command_code_parts() {
+        let a = Ade::CommandCode;
+        assert_eq!(
+            (a.id(), a.name(), a.short_name()),
+            ("commandcode", "Command Code", "Command Code")
+        );
+        // Its JSON form is its id, one word, as the UI and the sandbox's mark write it.
+        assert_eq!(serde_json::to_value(a).unwrap(), "commandcode");
+        assert_eq!(a.url_scheme(), "", "Command Code takes no links");
+        // Like Amp: it installs Command Code, which updates itself, but no service, probe or
+        // pinned version, so there is nothing to keep in step or reinstall. Reconnect runs the
+        // setup again.
+        assert!(!a.pins_local_version());
+        assert!(!a.reinstalls());
+        assert_eq!(a.port(), None);
+        assert_eq!(a.version_script(), Some(commandcode::VERSION_SCRIPT));
+        assert_eq!(a.stop_script(), None);
+        assert_eq!(a.probe(), None);
+        assert_eq!(a.probe_on_open(), None);
+        assert_eq!(a.refresh_script(), None);
+        assert!(a.setup_current(""));
+        assert!(!a.pairing_needs_setup("0.1.12", Some("0.1.12")));
+        assert_eq!(a.setup_script("ignored"), commandcode::SETUP_SCRIPT);
+        assert_eq!(a.parse_version("1.96.1\n").as_deref(), Some("1.96.1"));
+        let Open::Terminal(t) = a.open() else {
+            panic!("Command Code opens in a terminal")
+        };
+        assert_eq!(t.command, "command-code");
+        // The terminal runs Command Code, its own agent, not a shell where the user starts
+        // Claude Code.
+        assert!(!a.agents_in_terminal());
+        // The token goes to the OpenSSH client, not to an app to check, as for Herdr and Amp.
+        assert!(a.verify(Path::new("/nonexistent")));
+        assert_eq!(a.ssh_token(), Some(Kind::Ordinary));
+        assert_eq!(a.download_url(), Ade::Herdr.download_url());
+        assert_eq!(a.platforms(), Ade::Herdr.platforms());
+        assert_eq!(
+            a.runs_here(),
+            cfg!(any(target_os = "macos", windows, target_os = "linux"))
+        );
+        assert_eq!(a.missing(), commandcode::MISSING);
+        assert!(a.missing().starts_with("Command Code opens in a terminal"));
+    }
+
+    #[test]
     fn t3_runs_on_every_platform_the_app_ships_for_and_cmux_on_macos_only() {
         for p in [Platform::MacOs, Platform::Windows, Platform::Linux] {
             assert!(Ade::T3.platforms().contains(&p), "{p:?}");
@@ -1310,13 +1385,21 @@ mod tests {
             if rex::this_mac_runs_rex() {
                 all.push(Ade::Rex);
             }
+            all.push(Ade::CommandCode);
             assert_eq!(local(), all);
         }
         if cfg!(windows) {
             assert!(Ade::T3.runs_here() && !Ade::Cmux.runs_here() && !Ade::Paradev.runs_here());
             assert_eq!(
                 local(),
-                vec![Ade::T3, Ade::Orca, Ade::Paseo, Ade::Herdr, Ade::Amp],
+                vec![
+                    Ade::T3,
+                    Ade::Orca,
+                    Ade::Paseo,
+                    Ade::Herdr,
+                    Ade::Amp,
+                    Ade::CommandCode
+                ],
                 "no cmux, Paradev or Rex on Windows"
             );
         }
@@ -1324,8 +1407,8 @@ mod tests {
             assert!(Ade::T3.runs_here() && !Ade::Cmux.runs_here() && !Ade::Paradev.runs_here());
             assert_eq!(
                 local(),
-                vec![Ade::T3, Ade::Herdr, Ade::Amp],
-                "T3, Herdr and Amp on Linux"
+                vec![Ade::T3, Ade::Herdr, Ade::Amp, Ade::CommandCode],
+                "T3, Herdr, Amp and Command Code on Linux"
             );
         }
     }
@@ -1505,7 +1588,7 @@ mod tests {
         );
         assert_eq!(
             of(Some(Kind::Ordinary)),
-            [Ade::Paradev, Ade::Herdr, Ade::Amp]
+            [Ade::Paradev, Ade::Herdr, Ade::Amp, Ade::CommandCode]
         );
         assert_eq!(of(None), [Ade::T3]);
         for a in ALL {
