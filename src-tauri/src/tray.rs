@@ -96,6 +96,108 @@ pub struct TrayMemo(Mutex<Option<Vec<TrayRow>>>);
 #[derive(Default)]
 pub struct HiddenAt(Mutex<Option<Instant>>);
 
+/// How long after `start_window_drag` a compositor-grab `Focused(false)` is attributed to
+/// that drag (on Mutter Wayland it arrives in ~5–15 ms).
+#[cfg(any(target_os = "linux", test))]
+const DRAG_START_WINDOW: Duration = Duration::from_millis(500);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DragPhase {
+    #[default]
+    Idle,
+    /// `start_window_drag` ran; waiting for the compositor's grab-induced `Focused(false)`.
+    Pending(Instant),
+    /// The compositor took the drag grab and has not returned focus (`Focused(true)`) yet.
+    Active,
+}
+
+/// Pure state machine deciding when a Linux `Focused(false)` belongs to an in-flight
+/// interactive window drag or an in-process GTK popup grab (`<select>`, context menu) rather
+/// than the user switching away from the popover.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LinuxBlurState {
+    drag: DragPhase,
+    popup_suppressed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxBlurState {
+    fn begin_drag(&mut self, now: Instant) {
+        self.drag = DragPhase::Pending(now);
+    }
+
+    fn end_drag(&mut self) {
+        self.drag = DragPhase::Idle;
+    }
+
+    fn on_focus(&mut self) {
+        // Only end an *Active* drag once the compositor returns focus after the drag grab.
+        // Keep `Pending` intact: clicking an unfocused drag region (or Mutter's
+        // `meta_window_focus` inside `meta_window_drag_begin`) can deliver `Focused(true)`
+        // milliseconds before the drag grab's `Focused(false)`.
+        if self.drag == DragPhase::Active {
+            self.drag = DragPhase::Idle;
+        }
+        self.popup_suppressed = false;
+    }
+
+    fn on_hide(&mut self) {
+        self.drag = DragPhase::Idle;
+        self.popup_suppressed = false;
+    }
+
+    /// Returns `true` when `Focused(false)` should be suppressed instead of hiding the popover.
+    fn should_suppress_blur(&mut self, now: Instant, popup_grab: bool) -> bool {
+        if popup_grab {
+            self.popup_suppressed = true;
+            return true;
+        }
+        match self.drag {
+            DragPhase::Pending(started) if now.duration_since(started) < DRAG_START_WINDOW => {
+                self.drag = DragPhase::Active;
+                true
+            }
+            DragPhase::Pending(_) => {
+                self.drag = DragPhase::Idle;
+                false
+            }
+            DragPhase::Active => true,
+            DragPhase::Idle => false,
+        }
+    }
+
+    /// Called when GTK reports `WindowState::FOCUSED` cleared (compositor deactivated the
+    /// toplevel). Returns `true` if a previously suppressed drag/popup blur should now hide
+    /// the popover (e.g. Alt+Tab mid-drag or clicking another window while a `<select>` was open).
+    fn on_deactivated(&mut self) -> bool {
+        let suppressed = self.drag == DragPhase::Active || self.popup_suppressed;
+        self.drag = DragPhase::Idle;
+        self.popup_suppressed = false;
+        suppressed
+    }
+
+    /// Consumes `popup_suppressed` after an in-process GTK popup grab ends without returning
+    /// keyboard focus to the popover (handles compositors such as Niri that leave unfocused
+    /// windows in the `Activated` state).
+    fn take_popup_suppressed(&mut self) -> bool {
+        std::mem::take(&mut self.popup_suppressed)
+    }
+}
+
+/// Managed Linux blur-suppression state.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct LinuxBlurGuard(Mutex<LinuxBlurState>);
+
+#[cfg(target_os = "linux")]
+impl LinuxBlurGuard {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LinuxBlurState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// A rectangle in logical points, or in physical pixels where a function says so.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bounds {
@@ -305,6 +407,10 @@ fn place_popover(app: &AppHandle, w: &WebviewWindow, icon: Option<Rect>) {
 
 /// The user hid the popover: a next step holds it no longer (`Core::release_popover`).
 pub fn release(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    if let Some(guard) = app.try_state::<LinuxBlurGuard>() {
+        guard.lock().on_hide();
+    }
     if let Some(core) = app.try_state::<Arc<Core>>() {
         core.release_popover();
     }
@@ -317,6 +423,181 @@ pub fn hide_popover(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN_WINDOW) {
         let _ = w.hide();
     }
+}
+
+/// Starts a window drag from a `data-tauri-drag-region` on Linux, recording the drag before
+/// handing off to the compositor so its grab-induced `Focused(false)` does not hide the popover.
+#[tauri::command]
+pub fn start_window_drag(window: Window) {
+    #[cfg(target_os = "linux")]
+    if let Some(guard) = window.app_handle().try_state::<LinuxBlurGuard>() {
+        guard.lock().begin_drag(Instant::now());
+    }
+    let _ = window.start_dragging();
+}
+
+/// Clears a pending drag if the pointer button was released inside the webview before the
+/// compositor started a move grab (e.g. a quick click on empty header space).
+#[tauri::command]
+pub fn end_window_drag(app: AppHandle) {
+    #[cfg(target_os = "linux")]
+    if let Some(guard) = app.try_state::<LinuxBlurGuard>() {
+        guard.lock().end_drag();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+}
+
+/// Clears Linux drag/popup blur suppression once the compositor returns focus to the popover.
+#[cfg(target_os = "linux")]
+pub fn on_focus(window: &Window) {
+    if window.label() != MAIN_WINDOW {
+        return;
+    }
+    if let Some(guard) = window.app_handle().try_state::<LinuxBlurGuard>() {
+        guard.lock().on_focus();
+    }
+}
+
+/// Capture-phase drag-region listener on Linux: intercepts left single-clicks on
+/// `data-tauri-drag-region` before Tauri's bubble-phase `drag.js` so `start_window_drag`
+/// records the drag in Rust before `window.start_dragging()` triggers the compositor grab.
+#[cfg(target_os = "linux")]
+pub fn linux_drag_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    const SCRIPT: &str = r#"(function () {
+  const ATTR = 'data-tauri-drag-region';
+  const CLICKABLE = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'LABEL', 'SUMMARY']);
+  const ROLES = new Set(['button', 'link', 'menuitem', 'tab', 'checkbox', 'radio', 'switch', 'option']);
+  function isClickable(el) {
+    return CLICKABLE.has(el.tagName)
+      || (el.hasAttribute('contenteditable') && el.getAttribute('contenteditable') !== 'false')
+      || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')
+      || ROLES.has(el.getAttribute('role'));
+  }
+  function isDragRegion(path) {
+    for (const el of path) {
+      if (!(el instanceof HTMLElement)) continue;
+      const attr = el.getAttribute(ATTR);
+      if (isClickable(el) && attr === null) return false;
+      if (attr === null) continue;
+      if (attr === 'false') return false;
+      if (attr === 'deep') return true;
+      if (attr === '' || attr === 'true') return el === path[0];
+    }
+    return false;
+  }
+  let dragPending = false;
+  document.addEventListener('mousedown', (e) => {
+    if (e.button === 0 && e.detail === 1 && isDragRegion(e.composedPath())) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      dragPending = true;
+      window.__TAURI_INTERNALS__.invoke('start_window_drag');
+    }
+  }, true);
+  document.addEventListener('mouseup', () => {
+    if (!dragPending) return;
+    dragPending = false;
+    window.__TAURI_INTERNALS__.invoke('end_window_drag');
+  }, true);
+})();"#;
+    tauri::plugin::Builder::new("linux-drag")
+        .js_init_script(SCRIPT)
+        .build()
+}
+
+/// Whether an in-process GTK popup (such as a WebKitGTK `<select>` or context `GtkMenu`)
+/// currently holds the GTK grab for this window.
+#[cfg(target_os = "linux")]
+fn has_active_gtk_popup(main_window: &gtk::ApplicationWindow) -> bool {
+    use gtk::prelude::*;
+    let Some(grab) = gtk::grab_get_current() else {
+        return false;
+    };
+    let Some(toplevel) = grab
+        .toplevel()
+        .and_then(|w| w.downcast::<gtk::Window>().ok())
+    else {
+        return false;
+    };
+    toplevel.is_visible()
+        && toplevel.upcast_ref::<gtk::Widget>() != main_window.upcast_ref::<gtk::Widget>()
+        && gtk::prelude::GtkWindowExt::type_(&toplevel) == gtk::WindowType::Popup
+        && toplevel.transient_for().is_none_or(|parent| {
+            parent.upcast_ref::<gtk::Widget>() == main_window.upcast_ref::<gtk::Widget>()
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn should_suppress_linux_blur(window: &Window) -> bool {
+    let app = window.app_handle();
+    let Some(guard) = app.try_state::<LinuxBlurGuard>() else {
+        return false;
+    };
+    let popup_grab = window
+        .gtk_window()
+        .ok()
+        .is_some_and(|gtk_win| has_active_gtk_popup(&gtk_win));
+    guard
+        .lock()
+        .should_suppress_blur(Instant::now(), popup_grab)
+}
+
+/// Wires Linux GTK signals to catch focus losses that happen while a drag or popup grab was
+/// suppressing `Focused(false)`:
+/// - `window-state-event` (`WindowState::FOCUSED` cleared) catches Alt+Tab mid-drag or clicking
+///   another window while a native `<select>` popup is open on Mutter/KWin/EWMH WMs.
+/// - `grab-notify` catches dismissing a native `<select>` popup by clicking another window even
+///   on compositors (like Niri) that keep unfocused windows `Activated`.
+#[cfg(target_os = "linux")]
+pub fn watch_linux_blur(app: &AppHandle) {
+    use gtk::prelude::*;
+    let Some(w) = app.get_webview_window(MAIN_WINDOW) else {
+        return;
+    };
+    let Ok(gtk_win) = w.gtk_window() else {
+        return;
+    };
+
+    let h = app.clone();
+    gtk_win.connect_window_state_event(move |win, event| {
+        if win.is_visible()
+            && event
+                .changed_mask()
+                .contains(gtk::gdk::WindowState::FOCUSED)
+            && !event
+                .new_window_state()
+                .contains(gtk::gdk::WindowState::FOCUSED)
+            && h.try_state::<LinuxBlurGuard>()
+                .is_some_and(|g| g.lock().on_deactivated())
+            && let Some(w) = h.get_webview_window(MAIN_WINDOW)
+        {
+            hide_now_on_blur(&w.as_ref().window());
+        }
+        gtk::glib::Propagation::Proceed
+    });
+
+    let h = app.clone();
+    gtk_win.connect_grab_notify(move |win, was_grabbed| {
+        if !was_grabbed {
+            return;
+        }
+        let h = h.clone();
+        let win = win.clone();
+        // Wait briefly so the compositor can deliver `wl_keyboard::enter` (`Focused(true)`)
+        // when the user picks an option or presses Escape inside the popup.
+        gtk::glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            if !win.is_visible() || win.has_toplevel_focus() || has_active_gtk_popup(&win) {
+                return;
+            }
+            if h.try_state::<LinuxBlurGuard>()
+                .is_some_and(|g| g.lock().take_popup_suppressed())
+                && let Some(w) = h.get_webview_window(MAIN_WINDOW)
+            {
+                hide_now_on_blur(&w.as_ref().window());
+            }
+        });
+    });
 }
 
 /// A click on the menu bar icon hides a popover that shows, else shows it. Either way it ends
@@ -356,6 +637,25 @@ pub fn hide_on_blur(window: &Window) {
         .is_some_and(|core| core.holds_popover());
     if !hides_on_blur(window.label(), held) {
         return;
+    }
+    #[cfg(target_os = "linux")]
+    if should_suppress_linux_blur(window) {
+        return;
+    }
+    hide_now_on_blur(window);
+}
+
+fn hide_now_on_blur(window: &Window) {
+    let app = window.app_handle();
+    let held = app
+        .try_state::<Arc<Core>>()
+        .is_some_and(|core| core.holds_popover());
+    if !hides_on_blur(window.label(), held) || !window.is_visible().unwrap_or(false) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(guard) = app.try_state::<LinuxBlurGuard>() {
+        guard.lock().on_hide();
     }
     let _ = window.hide();
     *app.state::<HiddenAt>()
@@ -830,5 +1130,80 @@ mod tests {
         assert!(!hid_just_now(None, now));
         assert!(hid_just_now(Some(now), now + Duration::from_millis(100)));
         assert!(!hid_just_now(Some(now), now + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn linux_blur_is_suppressed_during_a_drag_and_restored_after_focus_returns() {
+        let mut guard = LinuxBlurState::default();
+        let t0 = Instant::now();
+        // Normal blur with no drag or popup hides the popover.
+        assert!(!guard.should_suppress_blur(t0, false));
+        // Starting a drag suppresses the compositor grab's blur, even for long drags.
+        // A focus-in event arriving between `begin_drag` and the drag grab's `Focused(false)`
+        // (e.g. Mutter's `meta_window_focus` in `meta_window_drag_begin`) must not clear Pending.
+        guard.begin_drag(t0);
+        guard.on_focus();
+        assert!(guard.should_suppress_blur(t0 + Duration::from_millis(10), false));
+        assert!(guard.should_suppress_blur(t0 + Duration::from_secs(5), false));
+        // Once the drag ends and focus returns, the next blur hides the popover again.
+        guard.on_focus();
+        assert!(!guard.should_suppress_blur(t0 + Duration::from_secs(6), false));
+    }
+
+    #[test]
+    fn linux_pending_drag_expires_when_compositor_does_not_blur_on_move() {
+        let mut guard = LinuxBlurState::default();
+        let t0 = Instant::now();
+        guard.begin_drag(t0);
+        // Compositors like Niri do not send Focused(false) during interactive move; once the
+        // start window elapses, a real focus loss hides the popover.
+        assert!(!guard.should_suppress_blur(t0 + DRAG_START_WINDOW, false));
+        // An explicit mouseup (`end_drag`) clears a pending drag immediately.
+        guard.begin_drag(t0);
+        guard.end_drag();
+        assert!(!guard.should_suppress_blur(t0 + Duration::from_millis(5), false));
+    }
+
+    #[test]
+    fn linux_blur_is_suppressed_for_a_gtk_popup_and_hides_on_deactivation_or_grab_release() {
+        let mut guard = LinuxBlurState::default();
+        let t0 = Instant::now();
+        // A GTK popup grab (native <select> or context menu) suppresses blur.
+        assert!(guard.should_suppress_blur(t0, true));
+        // Clicking another window while the popup is open clears activation and hides.
+        assert!(guard.on_deactivated());
+        // A second deactivation does not double-hide.
+        assert!(!guard.on_deactivated());
+
+        // On compositors that keep unfocused windows Activated (e.g. Niri), the grab-release
+        // fallback consumes `popup_suppressed` when focus does not return.
+        assert!(guard.should_suppress_blur(t0, true));
+        assert!(guard.take_popup_suppressed());
+        assert!(!guard.take_popup_suppressed());
+
+        // Picking an option returns focus and clears the suppressed flag so the fallback is a no-op.
+        assert!(guard.should_suppress_blur(t0, true));
+        guard.on_focus();
+        assert!(!guard.take_popup_suppressed());
+    }
+
+    #[test]
+    fn linux_deactivation_mid_drag_hides_the_popover_and_hide_resets_state() {
+        let mut guard = LinuxBlurState::default();
+        let t0 = Instant::now();
+        // Deactivation when no blur was suppressed does not trigger a duplicate hide.
+        assert!(!guard.on_deactivated());
+        // Switching windows mid-drag (e.g. Alt+Tab) deactivates the window and hides it.
+        guard.begin_drag(t0);
+        assert!(guard.should_suppress_blur(t0 + Duration::from_millis(10), false));
+        assert!(guard.on_deactivated());
+        assert!(!guard.should_suppress_blur(t0 + Duration::from_millis(20), false));
+
+        // Explicit hide (Escape / tray toggle) clears any active drag or popup state.
+        guard.begin_drag(t0);
+        assert!(guard.should_suppress_blur(t0 + Duration::from_millis(10), false));
+        guard.on_hide();
+        assert!(!guard.on_deactivated());
+        assert!(!guard.should_suppress_blur(t0 + Duration::from_millis(20), false));
     }
 }
