@@ -1287,14 +1287,20 @@ impl Accounts {
                 return Err(account_changed());
             };
             let asked = at.core.clone();
+            // Somebody whose session ended there, whom the user meant to sign in again.
+            let wanted = (at.login.clone()).filter(|_| at.user.is_some_and(|u| u != me.user_id));
             // One that may be somebody else, whom the keychain did not give, keeps its place.
             let is_me = |s: &&Slot| s.user == Some(me.user_id) && (s.id == from || !s.unsure());
             let signed_in = |s: &&Slot| is_me(s) && s.core.glance().signed_in;
             let mine = (g.slots.iter().find(signed_in)).or_else(|| g.slots.iter().find(is_me));
             let to = match mine {
                 Some(s) if s.core.glance().signed_in => {
+                    let aim = match wanted {
+                        Some(login) => format!("To sign in {login}"),
+                        None => "To add another account".into(),
+                    };
                     return Err(ErrorView::other(format!(
-                        "You are already signed in as {0} here, and so is your browser. To add another account, sign in again, click Copy sign-in link, and open the link in a private window.",
+                        "You are already signed in as {0} here, and so is your browser. {aim}, sign in again, click Copy sign-in link, and open the link in a private window.",
                         me.login
                     )));
                 }
@@ -2158,6 +2164,18 @@ pub(crate) mod tests {
         assert_eq!(list(&a), ["*alex SignedIn"]);
         assert_eq!(a.state().error, None);
         until("one session stays", || c.sessions_of(ALEX) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_second_sign_in_that_hits_another_account_names_the_one_that_was_wanted() {
+        let c = Computer::new().await;
+        let a = c.two().await;
+        c.end(BO);
+        a.shown().refresh(true).await;
+        until("bo is signed out", || !a.state().signed_in).await;
+        // The browser is still signed in as alex.
+        let e = c.sign_in(&a, ALEX).await.unwrap_err();
+        assert!(e.message.contains("To sign in bo, sign in again"), "{e:?}");
     }
 
     #[tokio::test]

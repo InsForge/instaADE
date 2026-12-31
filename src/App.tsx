@@ -80,14 +80,22 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   // The control the user switched with went with its screen. The keyboard goes on from the account
   // button of the new screen, from the first button of a sign-in, or from the picked ADE where
   // that is asked for.
-  const last = useRef(account);
+  // A screen that reads a sign-in has nothing to focus, so the keyboard goes on once it is back.
+  const starting = !!state?.starting;
+  const last = useRef({ account, starting });
+  const settled = useRef(false);
   useEffect(() => {
-    const switched = last.current !== "" && last.current !== account;
-    last.current = account;
-    if (switched && focusLost()) {
-      document.querySelector<HTMLElement>(".account-picker, .setup .sign-in button, .pick-ade-list [aria-checked='true']")?.focus();
+    const was = last.current;
+    const switched = was.account !== "" && was.account !== account;
+    const back = settled.current && was.starting && !starting;
+    last.current = { account, starting };
+    if (account && !starting) settled.current = true;
+    if ((switched || back) && focusLost()) {
+      const next = document.querySelector<HTMLElement>(".account-picker, .setup .sign-in button, .pick-ade-list [aria-checked='true']");
+      // The ADE that is picked may be at the end of a list: its question stays in view.
+      next?.focus({ preventScroll: true });
     }
-  }, [account]);
+  }, [account, starting]);
 
   return (
     <Popover

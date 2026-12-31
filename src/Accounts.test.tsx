@@ -470,13 +470,37 @@ test("an account whose session ended offers its sign-in, the others, and its rem
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Switch to bo" }));
   expect(calls("switch_account")).toEqual([{ account: BO.id }]);
+  // With another account here, the first click only asks, until the popover loses the focus.
   await userEvent.click(screen.getByRole("button", { name: "Remove alex" }));
+  act(() => void window.dispatchEvent(new Event("blur")));
+  await userEvent.click(screen.getByRole("button", { name: "Remove alex" }));
+  expect(calls("sign_out")).toEqual([]);
+  await userEvent.click(screen.getByRole("button", { name: "Confirm remove alex" }));
   expect(calls("sign_out")).toEqual([{ account: ALEX.id }]);
+});
+
+test("a confirm button in Settings gives its row's room to the name, and lets go on blur", async () => {
+  show(alex);
+  await userEvent.click(await screen.findByRole("button", { name: /^Settings/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Sign out bo" }));
+  expect(screen.queryByRole("button", { name: "Switch to bo" })).toBeNull();
+  act(() => void window.dispatchEvent(new Event("blur")));
+  expect(screen.getByRole("button", { name: "Switch to bo" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Sign out bo" })).toBeTruthy();
+});
+
+test("the keyboard goes on when a sign-in that was read again is back", async () => {
+  const refused = { ...adding, accountId: ALEX.id, keychainRefused: true, accounts: [{ ...ALEX, status: "unread" as const }] };
+  show(refused);
+  (await screen.findByRole("button", { name: "Try again" })).focus();
+  emit({ ...refused, seq: 4, starting: true, keychainRefused: false });
+  emit({ ...alex, seq: 5, accounts: [ALEX] });
+  expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Account alex" }));
 });
 
 test("a sign-in the keychain did not give is read again, and is not called signed out", async () => {
   show({ ...adding, accountId: ALEX.id, keychainRefused: true, accounts: [{ ...ALEX, status: "unread" }, BO] });
-  expect(await screen.findByText("InstaADE needs the keychain to sign in alex. Unlock it, then try again.")).toBeTruthy();
+  expect(await screen.findByText("InstaADE needs the keychain to sign in alex. Unlock it or allow InstaADE, then try again.")).toBeTruthy();
   // A new sign-in comes second, and the saved one is not removed by a slip.
   const primary = () => screen.getAllByRole("button").filter((b) => b.classList.contains("primary")).map((b) => b.textContent);
   expect(primary()).toEqual(["Try again"]);
@@ -485,7 +509,7 @@ test("a sign-in the keychain did not give is read again, and is not called signe
   expect(calls("read_sign_ins")).toHaveLength(1);
   // One account alone, which the server never named, and then its sign-in after the read.
   emit({ ...adding, seq: 4, accountId: ALEX.id, keychainRefused: true, accounts: [] });
-  expect(screen.getByText("InstaADE needs the keychain to sign you in. Unlock it, then try again.")).toBeTruthy();
+  expect(screen.getByText("InstaADE needs the keychain to sign you in. Unlock it or allow InstaADE, then try again.")).toBeTruthy();
   emit({ ...adding, seq: 5, accountId: ALEX.id, accounts: [] });
   expect(primary()).toEqual(["Sign in with GitHub", "Sign in with Google"]);
   // In the list of an account that works.

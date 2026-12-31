@@ -1437,6 +1437,7 @@ pre.banner-text {
   filter: invert(1);
 }
 .sign-in-code {
+  overflow-wrap: anywhere;
   margin-top: 4px;
   font-size: 12px;
   color: var(--muted);

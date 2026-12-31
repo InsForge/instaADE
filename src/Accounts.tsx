@@ -98,12 +98,24 @@ export function AccountSwitcher({ state, run, name }: { state: Accounts; run: Ru
   );
 }
 
+/** The account whose sign-out waits for its second click. None once the popover lost the focus,
+ * so no button stays armed while it is hidden. */
+function useAsked() {
+  const [asked, setAsked] = useState<string | null>(null);
+  useEffect(() => {
+    const forget = () => setAsked(null);
+    window.addEventListener("blur", forget);
+    return () => window.removeEventListener("blur", forget);
+  }, []);
+  return [asked, setAsked] as const;
+}
+
 /** Settings > Accounts: every account of this computer. All of them run at the same time. */
 export function AccountsSection({ state, run }: { state: Accounts; run: Run }) {
   const several = state.accounts.length > 1;
   // With others in the list, the first click only asks. When an account goes, the next row moves
   // under the pointer, so the second click of a double click must not count.
-  const [asked, setAsked] = useState<string | null>(null);
+  const [asked, setAsked] = useAsked();
   // The button that signed an account out goes with its row: the keyboard goes on from here.
   const add = useRef<HTMLButtonElement>(null);
   const count = useRef(state.accounts.length);
@@ -137,7 +149,8 @@ export function AccountsSection({ state, run }: { state: Accounts; run: Run }) {
                 {status && <span className="small muted">{status}</span>}
               </div>
               <div className="row-buttons">
-                {!shown && (
+                {/* Its room goes to the name while the longer button asks. */}
+                {!shown && !sure && (
                   <button
                     className="btn"
                     aria-label={out ? `Sign in again as ${name}` : `Switch to ${name}`}
@@ -170,7 +183,7 @@ export function AccountsSection({ state, run }: { state: Accounts; run: Run }) {
 /** What the sign-in is for, when it is not the first one on this computer. */
 export function signInPurpose(state: Accounts & Pick<AppState, "keychainRefused">): string | null {
   const own = shownIn(state);
-  if (state.keychainRefused) return `InstaADE needs the keychain to ${signThemIn(state)}. Unlock it, then try again.`;
+  if (state.keychainRefused) return `InstaADE needs the keychain to ${signThemIn(state)}. Unlock it or allow InstaADE, then try again.`;
   if (own) return own.login ? `You are signed out of ${own.login}.` : null;
   if (!state.accounts.length) return null;
   const signedIn = state.accounts.every((a) => a.status === "signedIn");
@@ -208,6 +221,9 @@ export function StartingExits({ state, run }: { state: Accounts; run: Run }) {
 export function SignInExits({ state, run }: { state: Accounts; run: Run }) {
   const own = shownIn(state);
   const others = state.accounts.filter((a) => a.id !== state.accountId);
+  const [asked, setAsked] = useAsked();
+  // With others here, a removal takes two clicks, as in Settings.
+  const sure = others.length > 0 && asked === own?.id;
   if (!own) {
     return others.length > 0 && (
       <button className="btn" onClick={() => run(() => cancelAddAccount())}>
@@ -219,8 +235,16 @@ export function SignInExits({ state, run }: { state: Accounts; run: Run }) {
     <>
       <Switches accounts={others} run={run} />
       {own.status === "signedOut" && (
-        <button className="btn" title={nameOf(own)} onClick={() => run(() => signOut(own.id))}>
-          <span className="selection-label">Remove {nameOf(own)}</span>
+        <button
+          className="btn"
+          title={nameOf(own)}
+          onClick={(e) => {
+            if (e.detail > 1) return;
+            setAsked(others.length > 0 && !sure ? own.id : null);
+            if (!others.length || sure) void run(() => signOut(own.id));
+          }}
+        >
+          <span className="selection-label">{sure ? "Confirm remove" : "Remove"} {nameOf(own)}</span>
         </button>
       )}
     </>
