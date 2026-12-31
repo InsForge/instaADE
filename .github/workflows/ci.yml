@@ -15,7 +15,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            crates/instaade
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run test
@@ -25,6 +27,12 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy -- -D warnings
+          cargo test
+      - name: instaade CLI checks
+        working-directory: crates/instaade
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
           cargo test
 
   windows:

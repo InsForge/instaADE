@@ -43,6 +43,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+The `instaade` CLI in `crates/instaade` is a workspace of its own, so it has its own checks:
+
+```bash
+cd crates/instaade
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Its tests run a fake `instabox` written in Python, so they need `python3` and Unix.
+
 - Add a test with every fix, in Rust for an action and in Vitest for the UI.
 - Keep `src/types.ts` in step with the Rust state. Rust serializes it in camelCase.
 - `main` takes changes only through pull requests. One approval and the `check` job are required.

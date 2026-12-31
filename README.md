@@ -100,6 +100,29 @@ Every **Open in** wakes the sandbox first.
 
 Is your favorite ADE missing? Add it, or ask for it in an issue. See [CONTRIBUTING.md](CONTRIBUTING.md#add-an-ade). For how InstaADE works with each ADE, see [docs/ades.md](docs/ades.md).
 
+## instaade CLI: profiles
+
+The `instabox` CLI has one sign-in. `instaade` keeps a folder for each account, so a personal and a company account work side by side in one terminal. It does not need the app. It runs `instabox` with `XDG_CONFIG_HOME` set to the folder of the profile, and plain `instabox` stays as it was.
+
+It has no release download yet. Build it from a clone, with [Rust](https://rustup.rs) and the [instabox CLI](https://instabox.sh) installed:
+
+```bash
+cargo install --path crates/instaade
+```
+
+```bash
+instaade profile login work          # instabox's own sign-in, in the folder of "work"
+instaade profile login personal
+instaade --profile work ls           # any instabox command, as one profile
+instaade profile use work            # or make one the default of instaade
+instaade ls --all                    # the sandboxes of every sign-in
+instaade ls --all -i                 # type to filter, Enter shows the SSH command
+```
+
+`instaade profile help` lists every command. `instaade profile rm` forgets a name and leaves its folder, with its sign-in and SSH keys, on disk.
+
+Profiles are for accounts that must stay separate, such as a personal and a company account. The [instabox terms](https://instabox.sh/terms) (section 2b) do not allow more accounts to get more out of the free plan.
+
 ## Troubleshooting
 
 - **No InstaADE icon in the macOS menu bar.** When the menu bar is crowded, the icon can hide behind the notch. Hold Command and drag the icon to the right to bring it back. You can also open InstaADE again from Applications, which shows the popover.
