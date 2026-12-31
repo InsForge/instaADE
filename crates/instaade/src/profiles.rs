@@ -392,12 +392,18 @@ fn keep_git_config(profiles: &Path, profile: &Path) {
         };
         match link.symlink_metadata() {
             Ok(found) if found.is_symlink() => {
-                if fs::read_link(&link).is_ok_and(|to| to == git) {
+                let old = fs::read_link(&link).unwrap_or_default();
+                if old == git {
                     return;
                 }
                 if let Err(e) = fs::remove_file(&link) {
                     return warn(e);
                 }
+                eprintln!(
+                    "instaade: note: {} no longer points to {}",
+                    link.display(),
+                    old.display()
+                );
             }
             Ok(_) => {
                 if git.is_dir() {
