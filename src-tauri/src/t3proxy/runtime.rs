@@ -538,6 +538,11 @@ impl Runtime {
         self.power.subscribe()
     }
 
+    /// The proxy is over: it does nothing more for its sandbox, and saves no cache.
+    pub(super) fn end(&self) {
+        self.set_power(Power::Missing);
+    }
+
     /// Missing is final.
     fn set_power(&self, p: Power) {
         let changed = self.power.send_if_modified(|cur| {

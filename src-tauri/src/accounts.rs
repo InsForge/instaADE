@@ -135,7 +135,7 @@ struct SavedAccount {
 fn read_saved(path: &Path) -> Result<Option<Saved>, String> {
     let unreadable = |reason: String| {
         format!(
-            "Could not read the list of accounts ({}): {reason}. It was left unchanged, so the other accounts do not show. Quit InstaADE, then repair or delete the file.",
+            "Could not read the list of accounts ({}): {reason}. It was left unchanged, so the other accounts do not show. Quit InstaADE, then repair the file. If you delete it, InstaADE forgets those accounts, but their sign-ins stay in the keychain.",
             path.display()
         )
     };
@@ -648,10 +648,13 @@ impl Accounts {
             let mut g = accounts.lock();
             g.learn();
             // One whose saved sign-in is not read yet may have any sandbox, also when no list has it.
-            let unread = g.main_unread.then_some(ProxyAccount {
+            // So may those of a list that could not be read.
+            let unknown = g.main_unread || g.unreadable.is_some();
+            let unread = unknown.then_some(ProxyAccount {
                 user: None,
                 login: None,
                 client: None,
+                unread: g.main_unread,
             });
             g.slots
                 .iter()
@@ -660,6 +663,7 @@ impl Accounts {
                     user: s.user.filter(|_| !s.unsure()),
                     login: s.login.clone(),
                     client: s.core.current_client(),
+                    unread: s.core.glance().unread,
                 })
                 .chain(unread)
                 .collect()
@@ -1178,13 +1182,14 @@ impl Accounts {
     /// list, or nothing would know that secret. The user can remove it again.
     pub async fn sign_out(&self, id: &str) -> Res<()> {
         let _one = self.changes.lock().await;
-        let (core, showed, next) = {
-            let g = self.lock();
-            let Some(core) = g.slot(id).map(|s| s.core.clone()) else {
+        let (core, showed, next, user) = {
+            let mut g = self.lock();
+            g.learn();
+            let Some((core, user)) = g.slot(id).map(|s| (s.core.clone(), s.user)) else {
                 return Ok(());
             };
             let showed = g.shown == id;
-            (core, showed, showed.then(|| g.next_to(id)).flatten())
+            (core, showed, showed.then(|| g.next_to(id)).flatten(), user)
         };
         // Another account shows first, so the sign-in does not flash.
         if let Some(next) = next {
@@ -1196,11 +1201,13 @@ impl Accounts {
         let r = core.sign_out().await;
         let kept = core.glance().saved;
         let r = r.and(self.settle_hosts());
+        let mut removed = false;
         let elsewhere = {
             let mut g = self.lock();
             let several = g.slots.len() > 1;
             if several && !kept {
                 g.take(id);
+                removed = true;
             } else if let Some(s) = g.slot_mut(id) {
                 s.leaving = false;
                 s.unnamed = kept;
@@ -1211,6 +1218,13 @@ impl Accounts {
             }
             g.shown != id
         };
+        // Its T3 pairings end too, unless another account here is that user or has the sandbox.
+        let others = self.cores();
+        let is_here = |u| self.lock().slots.iter().any(|s| s.user == Some(u));
+        if let Some(user) = user.filter(|u| removed && !is_here(*u)) {
+            let shared = |sandbox: &str| others.iter().any(|c| c.has_sandbox(sandbox));
+            core.release_t3_pairings(user, shared).await;
+        }
         self.send(None);
         // The user does not see the error line of that account. A success clears the line of the
         // screen they clicked on, and not that of the account that shows only now.
@@ -2897,6 +2911,13 @@ pub(crate) mod tests {
         let says = || a.state().error.unwrap().message.contains("accounts.json");
         assert_eq!(list(&a), ["*alex SignedIn"]);
         assert!(says(), "also after alex signed in");
+        // The list may name accounts that have pairings: the proxies are told one is unknown.
+        let proxies = (a.for_proxies())();
+        assert!(
+            proxies
+                .iter()
+                .any(|p| p.user.is_none() && p.client.is_none())
+        );
         a.shown().settle(Ok(())).unwrap();
         assert!(says(), "and after an action");
         c.end(ALEX);
@@ -3601,6 +3622,54 @@ pub(crate) mod tests {
             list(&a) == ["cara SignedIn", "*bo SignedIn"]
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn removing_an_account_ends_its_t3_pairings_and_keeps_their_ports() {
+        use crate::t3proxy::hub::{Instabox, MemoryTokenStore, TokenStore as _, quiet_port};
+        use crate::t3proxy::{Gate, Hub, runtime};
+        let c = Computer::new().await;
+        let a = c.two().await;
+        let dir = c.dir.path().join("t3");
+        let tokens = Arc::new(MemoryTokenStore::default());
+        let control = Arc::new(Instabox::new(a.for_proxies()));
+        let hub = Hub::new(
+            dir.clone(),
+            control,
+            tokens.clone(),
+            Default::default(),
+            true,
+        );
+        a.each(|core| core.set_t3_proxy(hub.clone(), Gate::Any));
+        let pairings = [("m-bo", BO), ("m-alex", ALEX)];
+        for (id, user) in pairings {
+            let record = runtime::Record {
+                id: id.into(),
+                port: quiet_port(),
+                upstream_url: "http://127.0.0.1:9".into(),
+                account: Some(user),
+                ..runtime::Record::default()
+            };
+            let path = runtime::record_path(&dir.join(id));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+            std::fs::write(dir.join(id).join("chats"), "cached").unwrap();
+            let token = r#"{"kind":"bearer","token":"tttttttttttttttttt"}"#;
+            tokens.save(id, token).unwrap();
+        }
+        hub.start_saved().await;
+        assert!(hub.runtime("m-bo").await.is_some());
+
+        a.sign_out(&id_of(&a, "bo")).await.unwrap();
+
+        assert!(hub.runtime("m-bo").await.is_none());
+        assert!(tokens.load("m-bo").unwrap().is_none());
+        assert!(!dir.join("m-bo").join("chats").exists());
+        assert!(runtime::record_path(&dir.join("m-bo")).exists());
+        // What is alex's stays as it was.
+        assert!(hub.runtime("m-alex").await.is_some());
+        assert!(tokens.load("m-alex").unwrap().is_some());
+        assert!(dir.join("m-alex").join("chats").exists());
     }
 
     #[tokio::test]

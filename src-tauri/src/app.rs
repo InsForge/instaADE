@@ -2157,6 +2157,13 @@ impl Core {
         let _ = self.t3_proxy.set((hub, gate));
     }
 
+    /// See `t3proxy::Hub::account_removed`.
+    pub async fn release_t3_pairings(&self, user: i64, shared: impl Fn(&str) -> bool) {
+        if let Some((hub, _)) = self.t3_proxy.get() {
+            hub.account_removed(user, shared).await;
+        }
+    }
+
     /// Starts the T3 proxies whose tokens the keychain did not give at launch.
     pub async fn start_t3_proxies(&self) {
         if let Some((hub, _)) = self.t3_proxy.get() {

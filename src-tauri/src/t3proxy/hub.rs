@@ -78,6 +78,8 @@ pub struct ProxyAccount {
     pub login: Option<String>,
     /// None while it is signed out, or its saved sign-in is not read yet.
     pub client: Option<Client>,
+    /// Its saved sign-in is not read yet, or the keychain did not give it: it is not signed out.
+    pub unread: bool,
 }
 
 /// Every account of this computer. Each proxied sandbox is one account's, and the proxies of
@@ -147,6 +149,7 @@ impl Instabox {
                 user: None,
                 login: None,
                 client: client(),
+                unread: false,
             }]
         }))
     }
@@ -193,6 +196,12 @@ impl Instabox {
             .map(|a| a.user)
             .collect();
         let owner_out = owner.is_some() && !signed_in.contains(&owner);
+        // Until the owner's sign-in is read, another account serves the sandbox and does not
+        // take it over.
+        let owner_unread = owner.is_some()
+            && accounts
+                .iter()
+                .any(|a| a.unread && (a.user == owner || a.user.is_none()));
         let away = accounts
             .iter()
             .find(|a| owner_out && a.user == owner)
@@ -209,7 +218,7 @@ impl Instabox {
             };
             match client.machine(id).await.map_err(read_failure) {
                 Ok(m) => {
-                    if let Some(user) = a.user {
+                    if let Some(user) = a.user.filter(|_| !owner_unread) {
                         self.set_owner(id, user);
                     }
                     return Ok((client, m));
@@ -574,6 +583,44 @@ impl Hub {
             return;
         }
         self.forget(id).await;
+    }
+
+    /// The user removed account `user` from this computer. Of the sandboxes it paired, those
+    /// that `shared` names stay, since another account here has them. The proxies of the others
+    /// end, and their upstream tokens, cached chats and images go. Each record stays, so a new
+    /// pairing uses the address that T3 Code saved.
+    pub async fn account_removed(&self, user: i64, shared: impl Fn(&str) -> bool) {
+        for record in self.records() {
+            let id = record.id.as_str();
+            if record.account != Some(user) || shared(id) {
+                continue;
+            }
+            let _starting = self.starting.lock().await;
+            if let Some(r) = self.running.lock().await.remove(id) {
+                r.runtime.end();
+                r.server.abort();
+            }
+            let dir = self.dir.join(id);
+            let kept = runtime::record_path(&dir);
+            for path in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = path.path();
+                if path == kept {
+                    continue;
+                }
+                let gone = if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if let Err(e) = gone {
+                    log_warn!("{id}: removing {}: {e}", path.display());
+                }
+            }
+            if let Err(e) = self.tokens.remove(id) {
+                log_warn!("{id}: removing its token: {e}");
+            }
+            log_info!("{id}: its account was removed; its proxy stopped");
+        }
     }
 
     /// The runtime of sandbox `id`, if its proxy runs.
@@ -1149,7 +1196,8 @@ mod tests {
         }
     }
 
-    /// Alex and bo on one computer, each with a sandbox. The last value holds who is signed out.
+    /// Alex and bo on one computer, each with a sandbox. The last value holds who is signed out,
+    /// and "<login> unread" for an account whose saved sign-in is not read.
     async fn two_people() -> (
         wiremock::MockServer,
         People,
@@ -1170,14 +1218,18 @@ mod tests {
         let out: Arc<Mutex<Vec<&'static str>>> = Arc::default();
         let away = out.clone();
         let control = Instabox::new(Arc::new(move || {
+            let away = away.lock().unwrap();
+            let is = |login: &str, how: &str| away.contains(&format!("{login} {how}").as_str());
             [(ALEX, "alex"), (BO, "bo")]
+                .into_iter()
                 .map(|(user, login)| ProxyAccount {
                     user: Some(user),
                     login: Some(login.into()),
-                    client: (!away.lock().unwrap().contains(&login))
+                    client: (!away.contains(&login) && !is(login, "unread"))
                         .then(|| Client::new(base.clone(), Arc::new(JustApproved(login.into())))),
+                    unread: is(login, "unread"),
                 })
-                .into()
+                .collect()
         }));
         (server, people, Arc::new(control), out)
     }
@@ -1261,6 +1313,19 @@ mod tests {
         control.wake("m_team").await.unwrap();
         assert_eq!(control.owner("m_team"), Some(ALEX));
         assert!(people.starts.lock().unwrap()[1].starts_with("alex "));
+    }
+
+    #[tokio::test]
+    async fn an_account_whose_sign_in_is_not_read_yet_keeps_its_sandboxes() {
+        let (_server, people, control, out) = two_people().await;
+        control.set_owner("m_team", ALEX);
+        for m in people.machines.lock().unwrap().values_mut() {
+            m.push("m_team".into());
+        }
+        out.lock().unwrap().push("alex unread");
+        control.wake("m_team").await.unwrap();
+        assert!(people.starts.lock().unwrap()[0].starts_with("bo "));
+        assert_eq!(control.owner("m_team"), Some(ALEX));
     }
 
     /// The proxy of a sandbox reads it on a timer, also while its account is signed out.
