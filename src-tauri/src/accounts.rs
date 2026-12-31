@@ -4256,8 +4256,25 @@ pub(crate) mod tests {
                                     must.remove(login);
                                 }
                             }
-                            // The only account may take a sign-in without a name.
-                            Do::Approve(_) if fails > 0 && before.len() < 2 => must.clear(),
+                            // A concurrent sign-out may leave only the account being
+                            // replaced before a sign-in without a name finishes.
+                            Do::Approve(_) if fails > 0 && !a.shown().glance().signed_in => {
+                                let id = &a.state().account_id;
+                                let others_remain = before.iter().any(|v| {
+                                    v.id != *id
+                                        && ![&x, &y].iter().any(
+                                            |op| matches!(op, Do::SignOut(gone) if gone == &v.id),
+                                        )
+                                });
+                                if !others_remain
+                                    && let Some(login) = before
+                                        .iter()
+                                        .find(|v| v.id == *id)
+                                        .and_then(|v| v.login.as_ref())
+                                {
+                                    must.remove(login);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -4305,6 +4322,11 @@ pub(crate) mod tests {
             assert!(must.is_subset(&here), "{after}: {must:?} not in {here:?}");
             must = here;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_sign_out_and_unnamed_approval_seed_70() {
+        anything_goes(70, 30).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
