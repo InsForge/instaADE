@@ -247,7 +247,7 @@ impl Store {
     pub fn apply_profile_env(&self, cmd: &mut Command, profile: Option<&str>) {
         match profile {
             Some(name) => {
-                keep_git_config(&self.xdg_home(name));
+                keep_git_config(&self.base_dir.join("profiles"), &self.xdg_home(name));
                 cmd.env("XDG_CONFIG_HOME", self.xdg_home(name))
                     .env_remove("INSTABOX_API_KEY")
                     .env_remove("INSTAADE_PROFILE");
@@ -372,7 +372,8 @@ pub fn config_dir() -> PathBuf {
 
 /// git reads its settings and its global ignore file below XDG_CONFIG_HOME. A profile that hid
 /// them would let `instabox push` upload files the user ignores, so the profile links to them.
-fn keep_git_config(profile: &Path) {
+/// The link follows the user's config folder of this run.
+fn keep_git_config(profiles: &Path, profile: &Path) {
     #[cfg(unix)]
     {
         let own = env_nonempty("XDG_CONFIG_HOME")
@@ -381,18 +382,43 @@ fn keep_git_config(profile: &Path) {
         let Some(git) = own.and_then(|c| std::path::absolute(c.join("git")).ok()) else {
             return;
         };
+        // Run from inside a profile, the user's own folder is not known: the link stays.
+        if git.starts_with(profiles) || !profile.is_dir() {
+            return;
+        }
         let link = profile.join("git");
+        let warn = |e: io::Error| {
+            eprintln!("instaade: warning: your git settings are not linked: {e}");
+        };
+        match link.symlink_metadata() {
+            Ok(found) if found.is_symlink() => {
+                if fs::read_link(&link).is_ok_and(|to| to == git) {
+                    return;
+                }
+                if let Err(e) = fs::remove_file(&link) {
+                    return warn(e);
+                }
+            }
+            Ok(_) => {
+                if git.is_dir() {
+                    eprintln!(
+                        "instaade: warning: {} hides your git settings in this profile",
+                        link.display()
+                    );
+                }
+                return;
+            }
+            Err(_) => {}
+        }
         if git.is_dir()
-            && profile.is_dir()
-            && link.symlink_metadata().is_err()
             && let Err(e) = std::os::unix::fs::symlink(&git, &link)
             && e.kind() != io::ErrorKind::AlreadyExists
         {
-            eprintln!("instaade: warning: your git settings are not linked: {e}");
+            warn(e);
         }
     }
     #[cfg(not(unix))]
-    let _ = profile;
+    let _ = (profiles, profile);
 }
 
 pub fn create_private_dir(path: &Path) -> io::Result<()> {

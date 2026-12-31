@@ -2,11 +2,12 @@ mod listing;
 mod profiles;
 mod terminal;
 
-use profiles::{Store, exit_status_code, is_self_bin, validate_name, validate_selector};
+use profiles::{Store, exit_status_code, has_bin, is_self_bin, validate_name, validate_selector};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::process::Stdio;
+use terminal::clean;
 
 const START: &str = "\
 instaade: instabox with one profile for each account
@@ -78,8 +79,24 @@ fn main() {
     std::process::exit(run(args));
 }
 
-/// instabox's global flags that take a value, so the value is not read as the command.
-const WITH_VALUE: [&str; 2] = ["--server", "--ca-cert"];
+/// The flags instabox takes before a command. The first two are followed by a value.
+const GLOBAL_FLAGS: [&str; 7] = [
+    "server",
+    "ca-cert",
+    "insecure-skip-verify",
+    "quiet",
+    "version",
+    "help",
+    "h",
+];
+const WITH_VALUE: usize = 2;
+
+/// The name of a flag, as instabox reads it: with one dash or two, with or without `=value`.
+fn flag_name(arg: &str) -> Option<&str> {
+    let name = arg.strip_prefix('-')?;
+    let name = name.strip_prefix('-').unwrap_or(name);
+    name.split('=').next().filter(|n| !n.is_empty())
+}
 
 struct Parsed {
     profile: Option<String>,
@@ -96,23 +113,32 @@ fn extract_profile(args: Vec<OsString>) -> Result<Parsed, String> {
     let mut profile: Option<String> = None;
     let mut rest: Vec<OsString> = Vec::with_capacity(args.len());
     let mut command: Option<usize> = None;
+    // The next argument is the value of a global flag, so it is not the command.
+    let mut value_next = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg.as_os_str() == OsStr::new("--") {
+            // instabox reads `-- logout` as `logout`: that must not pass as no command.
+            if command.is_none() {
+                return Err("write the instabox command before --".into());
+            }
             rest.push(arg);
             rest.extend(args.by_ref());
             break;
         }
         let text = arg.to_str().unwrap_or("");
-        let value = if text == "--profile" {
+        let is_profile = flag_name(text) == Some("profile");
+        let value = if is_profile && !text.contains('=') {
             Some(
                 args.next()
                     .ok_or("--profile needs a name")?
                     .into_string()
                     .map_err(|_| "profile name must be valid UTF-8")?,
             )
+        } else if is_profile {
+            text.split_once('=').map(|(_, name)| name.to_string())
         } else {
-            text.strip_prefix("--profile=").map(str::to_string)
+            None
         };
         if let Some(name) = value {
             if command.is_some_and(|at| rest.len() > at + 1) {
@@ -128,12 +154,20 @@ fn extract_profile(args: Vec<OsString>) -> Result<Parsed, String> {
             profile = Some(name);
             continue;
         }
-        let is_value = rest
-            .last()
-            .and_then(|a| a.to_str())
-            .is_some_and(|a| WITH_VALUE.contains(&a));
-        if command.is_none() && !is_value && !text.starts_with('-') {
-            command = Some(rest.len());
+        if value_next {
+            value_next = false;
+        } else if command.is_none() {
+            if text.starts_with('-') {
+                // An unknown flag could take the command for its value.
+                let Some(at) = flag_name(text)
+                    .and_then(|name| GLOBAL_FLAGS.iter().position(|known| *known == name))
+                else {
+                    return Err(format!("unknown flag {text} before the command"));
+                };
+                value_next = at < WITH_VALUE && !text.contains('=');
+            } else {
+                command = Some(rest.len());
+            }
         }
         rest.push(arg);
     }
@@ -191,10 +225,11 @@ fn run(args: Vec<OsString>) -> i32 {
 }
 
 /// Commands that say nothing about an account, so the default profile does not apply to them.
-fn needs_no_account(command: &str) -> bool {
+/// None: the arguments are global flags alone, such as `--version`.
+fn needs_no_account(command: Option<&str>) -> bool {
     matches!(
         command,
-        "" | "update" | "version" | "help" | "completion" | "skills"
+        None | Some("update" | "version" | "help" | "completion" | "skills")
     )
 }
 
@@ -233,7 +268,7 @@ fn dispatch(store: Store, args: Vec<OsString>) -> Result<i32, String> {
         if command == "profile" {
             return Ok(run_profile_cmd(&store, &rest[1..]));
         }
-        if own(&rest).any(|a| a == "--help" || a == "-h") {
+        if own(&rest).any(|a| matches!(flag_name(a), Some("help" | "h"))) {
             print!("{PROFILE_HELP}");
             return Ok(0);
         }
@@ -245,12 +280,12 @@ fn dispatch(store: Store, args: Vec<OsString>) -> Result<i32, String> {
     };
     let profile = match explicit {
         Some(name) => Some(name),
-        None if needs_no_account(command) => None,
+        None if needs_no_account(at.map(word)) => None,
         None => {
             let selected = store.selected()?;
             // Which account a command for another server is for, only the user knows.
             if let Some(name) = &selected
-                && own(&rest).any(|a| a == "--server" || a.starts_with("--server="))
+                && own(&rest).any(|a| flag_name(a) == Some("server"))
             {
                 return Err(format!(
                     "with --server, name the account: --profile {name}, or --profile @default for plain instabox"
@@ -370,6 +405,13 @@ fn profile_ls(store: &Store, args: &[String]) -> i32 {
         }
     };
 
+    if refresh && !has_bin(&store.bin) {
+        eprintln!(
+            "instaade: could not find {}. Install the instabox CLI from https://instabox.sh",
+            store.bin.to_string_lossy()
+        );
+        return 127;
+    }
     let mut rows = Vec::with_capacity(map.len());
     for (name, meta) in map.iter_mut() {
         if refresh
@@ -383,7 +425,7 @@ fn profile_ls(store: &Store, args: &[String]) -> i32 {
             "name": name,
             "email": meta.email,
             "userId": meta.user_id,
-            "signedIn": store.is_signed_in(name),
+            "signedIn": store.check_path(name).is_ok() && store.is_signed_in(name),
             "xdgHome": store.xdg_home(name).to_string_lossy(),
         }));
     }
@@ -415,7 +457,7 @@ fn profile_ls(store: &Store, args: &[String]) -> i32 {
         println!("{:<26}  {:<30}  SIGNED IN", "NAME", "EMAIL");
         for r in &rows {
             let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let email = r.get("email").and_then(|v| v.as_str()).unwrap_or("-");
+            let email = clean(r.get("email").and_then(|v| v.as_str()).unwrap_or("-"));
             let signed = if r.get("signedIn").and_then(|v| v.as_bool()).unwrap_or(false) {
                 "yes"
             } else {
@@ -454,6 +496,14 @@ fn profile_login(store: &Store, args: &[String]) -> i32 {
         eprintln!("instaade: usage: instaade profile login <name> [login flags...]");
         return 2;
     };
+    // Help must not create a profile under a name that was only typed to ask.
+    if args
+        .iter()
+        .any(|a| matches!(flag_name(a), Some("help" | "h")))
+    {
+        print!("{PROFILE_HELP}");
+        return 0;
+    }
     if let Err(e) = store.ensure_entry(name) {
         eprintln!("instaade: {e}");
         return 2;
@@ -522,9 +572,13 @@ fn profile_rm(store: &Store, args: &[String]) -> i32 {
         if store
             .selected()
             .is_ok_and(|s| s.as_deref() == Some(name.as_str()))
-            && let Err(e) = store.select(None)
         {
-            eprintln!("instaade: warning: {e}");
+            match store.select(None) {
+                Ok(()) => println!(
+                    "it was the default: instaade now uses the plain instabox sign-in (@default)"
+                ),
+                Err(e) => eprintln!("instaade: warning: {e}"),
+            }
         }
         println!(
             "removed profile '{name}' from profiles.json; its folder was left untouched: {}",

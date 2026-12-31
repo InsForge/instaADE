@@ -782,6 +782,57 @@ fn a_profile_flag_meant_for_the_sandbox_is_never_taken() {
 }
 
 #[test]
+fn no_argument_shape_drops_the_default_profile() {
+    let r = Rig::new();
+    ok(&r.run(&["profile", "add", "work"]));
+    ok(&r.run(&["profile", "use", "work"]));
+    for args in [
+        &["--", "logout"][..],
+        &["--quiet", "--", "rm", "box"],
+        &["--", "rm", "box", "--server", "https://example.test"],
+        &["--profile", "work", "--", "mcp", "init", "claude"],
+        &["logout", "-server", "https://example.test"],
+        &["rm", "box", "-server=https://example.test"],
+        &["--bogus", "value", "logout"],
+        &[
+            "-server",
+            "https://example.test",
+            "--profile",
+            "work",
+            "mcp",
+            "init",
+            "claude",
+        ],
+        &[
+            "--profile",
+            "work",
+            "-ca-cert",
+            "/tmp/ca",
+            "mcp",
+            "init",
+            "claude",
+        ],
+    ] {
+        let out = r.run(args);
+        assert_eq!(code(&out), 2, "{args:?}");
+    }
+    assert!(r.entries().is_empty());
+    let work = r.profile_xdg("work");
+    for args in [&["", "logout"][..], &["-quiet", "rm", "box"]] {
+        r.clear_log();
+        r.run(args);
+        assert_eq!(
+            r.entries()[0]["xdg"],
+            work.to_string_lossy().as_ref(),
+            "{args:?}"
+        );
+    }
+    r.clear_log();
+    ok(&r.run(&["-profile", "work", "ls"]));
+    assert_eq!(r.entries()[0]["xdg"], work.to_string_lossy().as_ref());
+}
+
+#[test]
 fn mcp_init_is_refused_for_a_profile() {
     let r = Rig::new();
     ok(&r.run(&["profile", "add", "work"]));
@@ -803,6 +854,34 @@ fn a_profile_keeps_the_git_settings_of_the_user() {
     assert_eq!(seen, ".env\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_git_link_follows_the_users_folder() {
+    let r = Rig::new();
+    let other = r.home.join("other");
+    for (dir, text) in [(&r.default_xdg, "mine"), (&other, "other")] {
+        fs::create_dir_all(dir.join("git")).unwrap();
+        fs::write(dir.join("git/ignore"), text).unwrap();
+    }
+    ok(&r.run(&["profile", "add", "work"]));
+    let seen = || fs::read_to_string(r.profile_xdg("work").join("git/ignore")).unwrap();
+    let other_env = other.to_string_lossy().into_owned();
+    ok(&r.run_env(
+        &["--profile", "work", "ls"],
+        &[("XDG_CONFIG_HOME", &other_env)],
+    ));
+    assert_eq!(seen(), "other");
+    ok(&r.run(&["--profile", "work", "ls"]));
+    assert_eq!(seen(), "mine");
+    // From inside a profile, the link stays as it is.
+    let inside = r.profile_xdg("work").to_string_lossy().into_owned();
+    ok(&r.run_env(
+        &["--profile", "work", "ls"],
+        &[("XDG_CONFIG_HOME", &inside)],
+    ));
+    assert_eq!(seen(), "mine");
+}
+
 #[test]
 fn names_from_the_server_cannot_steer_the_terminal() {
     let r = Rig::new();
@@ -811,7 +890,7 @@ fn names_from_the_server_cannot_steer_the_terminal() {
         &[("FAKE_LOGIN_EMAIL", "a\u{1b}[2J\u{202e}@b.test")],
     ));
     r.give_machine("work", "m_1", "org\u{1b}]0;x\u{7}");
-    for args in [&["accounts"][..], &["ls", "--all"]] {
+    for args in [&["accounts"][..], &["ls", "--all"], &["profile", "ls"]] {
         let out = stdout(&r.run(args));
         assert!(
             !out.contains('\u{1b}') && !out.contains('\u{202e}'),
@@ -892,4 +971,12 @@ fn a_linked_profile_folder_is_refused() {
     std::os::unix::fs::symlink(&elsewhere, r.profile_xdg("work")).unwrap();
     assert_eq!(code(&r.run(&["--profile", "work", "ls"])), 2);
     assert!(r.entries().is_empty());
+}
+
+#[test]
+fn asking_for_help_creates_no_profile() {
+    let r = Rig::new();
+    ok(&r.run(&["profile", "login", "typo", "--help"]));
+    assert!(r.entries().is_empty());
+    assert!(!r.profile_xdg("typo").exists());
 }
