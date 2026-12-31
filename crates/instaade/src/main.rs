@@ -38,7 +38,9 @@ With a profile:
                                         that profile's own folder, and without
                                         INSTABOX_API_KEY, which would hide the sign-in
   INSTAADE_PROFILE=<name> instaade ...  the same; --profile wins
-  --profile may stand before or after the instabox command, never after `--`
+  --profile stands before the instabox command or directly after it. Further on,
+  instaade stops with an error: put -- before a command for the sandbox.
+  With --server and a default profile, name the account with --profile.
 
 Profile commands:
   instaade profile login <name> [flags...]  create the profile and run `instabox login [flags...]`
@@ -47,7 +49,11 @@ Profile commands:
   instaade profile ls [--json] [--refresh]  list profiles; --refresh asks `instabox whoami`
   instaade profile path <name>              print the XDG_CONFIG_HOME of a profile
   instaade profile rm <name>                forget the name; the folder with its sign-in
-                                            and SSH keys stays
+                                            and SSH keys stays, and the same name finds it
+
+A profile does not reach into files that instabox writes for other programs: use
+`instaade --profile <name> mcp start` in an MCP client, not `mcp init`, and refresh
+a certificate of `ssh-config` with `instaade --profile <name> ssh-cert <sandbox>`.
 
 Files:
   $INSTAADE_CONFIG_HOME, else $XDG_CONFIG_HOME/instaade, else ~/.config/instaade.
@@ -63,59 +69,90 @@ instabox commands exit with instabox's own exit code. A wrong use of instaade ex
 ";
 
 fn main() {
+    // A closed pipe, as with `instaade ls --all | head -1`, ends the program without a panic.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     std::process::exit(run(args));
 }
 
-fn extract_profile(args: Vec<OsString>) -> Result<(Option<String>, Vec<OsString>), String> {
+/// instabox's global flags that take a value, so the value is not read as the command.
+const WITH_VALUE: [&str; 2] = ["--server", "--ca-cert"];
+
+struct Parsed {
+    profile: Option<String>,
+    /// The arguments for instabox, without `--profile`.
+    rest: Vec<OsString>,
+    /// Where the command stands in `rest`. None: flags alone.
+    command: Option<usize>,
+}
+
+/// Takes `--profile` out of the arguments and finds the command.
+/// `--profile` counts only before the command or directly after it: further on, it may belong to
+/// a command for the sandbox, so it stops with an error and is never guessed.
+fn extract_profile(args: Vec<OsString>) -> Result<Parsed, String> {
     let mut profile: Option<String> = None;
-    let mut rest = Vec::with_capacity(args.len());
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
+    let mut rest: Vec<OsString> = Vec::with_capacity(args.len());
+    let mut command: Option<usize> = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         if arg.as_os_str() == OsStr::new("--") {
-            rest.extend(args[i..].iter().cloned());
+            rest.push(arg);
+            rest.extend(args.by_ref());
             break;
         }
-        let s = arg.to_str();
-        if s == Some("--profile") {
+        let text = arg.to_str().unwrap_or("");
+        let value = if text == "--profile" {
+            Some(
+                args.next()
+                    .ok_or("--profile needs a name")?
+                    .into_string()
+                    .map_err(|_| "profile name must be valid UTF-8")?,
+            )
+        } else {
+            text.strip_prefix("--profile=").map(str::to_string)
+        };
+        if let Some(name) = value {
+            if command.is_some_and(|at| rest.len() > at + 1) {
+                return Err(
+                    "write --profile before the instabox command. If it is for a command in the sandbox, put -- before that command."
+                        .into(),
+                );
+            }
             if profile.is_some() {
                 return Err("--profile given more than once".into());
             }
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| "--profile needs a name".to_string())?
-                .clone()
-                .into_string()
-                .map_err(|_| "profile name must be valid UTF-8".to_string())?;
-            validate_selector(&val)?;
-            profile = Some(val);
-            i += 2;
+            validate_selector(&name)?;
+            profile = Some(name);
             continue;
         }
-        if let Some(eq) = s.and_then(|s| s.strip_prefix("--profile=")) {
-            if profile.is_some() {
-                return Err("--profile given more than once".into());
-            }
-            validate_selector(eq)?;
-            profile = Some(eq.to_string());
-            i += 1;
-            continue;
+        let is_value = rest
+            .last()
+            .and_then(|a| a.to_str())
+            .is_some_and(|a| WITH_VALUE.contains(&a));
+        if command.is_none() && !is_value && !text.starts_with('-') {
+            command = Some(rest.len());
         }
-        rest.push(arg.clone());
-        i += 1;
+        rest.push(arg);
     }
+    Ok(Parsed {
+        profile,
+        rest,
+        command,
+    })
+}
 
-    if profile.is_none()
-        && let Some(env_profile) = env::var_os("INSTAADE_PROFILE").filter(|v| !v.is_empty())
-    {
-        let name = env_profile
-            .into_string()
-            .map_err(|_| "INSTAADE_PROFILE must be valid UTF-8".to_string())?;
-        validate_selector(&name)?;
-        profile = Some(name);
-    }
-    Ok((profile, rest))
+fn env_profile() -> Result<Option<String>, String> {
+    let Some(name) = env::var_os("INSTAADE_PROFILE").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let name = name
+        .into_string()
+        .map_err(|_| "INSTAADE_PROFILE must be valid UTF-8")?;
+    validate_selector(&name)?;
+    Ok(Some(name))
 }
 
 fn exec_instabox(store: &Store, profile: Option<&str>, args: &[OsString]) -> i32 {
@@ -157,51 +194,70 @@ fn run(args: Vec<OsString>) -> i32 {
 fn needs_no_account(command: &str) -> bool {
     matches!(
         command,
-        "update" | "version" | "help" | "--help" | "--version" | "completion" | "skills"
+        "" | "update" | "version" | "help" | "completion" | "skills"
     )
+}
+
+/// The arguments before `--`, which instabox and instaade read as their own.
+fn own(args: &[OsString]) -> impl Iterator<Item = &str> {
+    args.iter()
+        .take_while(|a| *a != "--")
+        .filter_map(|a| a.to_str())
 }
 
 fn dispatch(store: Store, args: Vec<OsString>) -> Result<i32, String> {
     if is_self_bin(&store.bin) {
         return Err("INSTAADE_INSTABOX_BIN points to instaade itself".into());
     }
-    let (explicit, rest) = extract_profile(args)?;
+    let Parsed {
+        profile: flag,
+        rest,
+        command: at,
+    } = extract_profile(args)?;
     if rest.is_empty() {
         // The instabox npm launcher reads an empty command as a request to install.
         print!("{START}");
         return Ok(0);
     }
-    let command = rest.first().and_then(|a| a.to_str()).unwrap_or("");
-    if command == "profile" {
-        return Ok(run_profile_cmd(&store, &rest[1..]));
-    }
-    if command == "accounts" {
-        return listing::list(&store, &rest[1..], false);
-    }
-    if matches!(command, "ls" | "list")
-        && rest
-            .iter()
-            .skip(1)
-            .take_while(|s| *s != "--")
-            .any(|s| s == "--all" || s == "--all-profiles")
-    {
-        if explicit.is_some() && env::var_os("INSTAADE_PROFILE").is_none() {
-            return Err("Choose either --all or --profile".into());
+    let word = |i: usize| rest.get(i).and_then(|a| a.to_str()).unwrap_or("");
+    let command = at.map(word).unwrap_or("");
+    let all = matches!(command, "ls" | "list")
+        && own(&rest).any(|a| a == "--all" || a == "--all-profiles");
+    if command == "profile" || command == "accounts" || all {
+        if flag.is_some() {
+            return Err(format!("--profile does not go with `instaade {command}`"));
         }
-        return listing::list(&store, &rest[1..], true);
+        if at != Some(0) {
+            return Err(format!("write `{command}` first: instaade {command} ..."));
+        }
+        if command == "profile" {
+            return Ok(run_profile_cmd(&store, &rest[1..]));
+        }
+        if own(&rest).any(|a| a == "--help" || a == "-h") {
+            print!("{PROFILE_HELP}");
+            return Ok(0);
+        }
+        return listing::list(&store, &rest[1..], all);
     }
+    let explicit = match flag {
+        Some(name) => Some(name),
+        None => env_profile()?,
+    };
     let profile = match explicit {
         Some(name) => Some(name),
-        // A command for another server must not get the default profile's sign-in.
-        None if needs_no_account(command)
-            || rest
-                .iter()
-                .take_while(|s| *s != "--")
-                .any(|s| s == "--server" || s.to_string_lossy().starts_with("--server=")) =>
-        {
-            None
+        None if needs_no_account(command) => None,
+        None => {
+            let selected = store.selected()?;
+            // Which account a command for another server is for, only the user knows.
+            if let Some(name) = &selected
+                && own(&rest).any(|a| a == "--server" || a.starts_with("--server="))
+            {
+                return Err(format!(
+                    "with --server, name the account: --profile {name}, or --profile @default for plain instabox"
+                ));
+            }
+            selected
         }
-        None => store.selected()?,
     };
     let Some(name) = profile.filter(|n| n != "@default") else {
         return Ok(exec_instabox(&store, None, &rest));
@@ -209,7 +265,7 @@ fn dispatch(store: Store, args: Vec<OsString>) -> Result<i32, String> {
     validate_name(&name)?;
     let profiles = store.read_profiles()?;
     store.check_label(&profiles, &name)?;
-    if command == "login" {
+    if command == "login" && at == Some(0) {
         let mut login = vec![name];
         login.extend(str_args(&rest[1..])?);
         return Ok(profile_login(&store, &login));
@@ -218,6 +274,11 @@ fn dispatch(store: Store, args: Vec<OsString>) -> Result<i32, String> {
     if !profiles.contains_key(&name) {
         return Err(format!(
             "there is no profile '{name}'. Sign it in with: instaade profile login {name}"
+        ));
+    }
+    if command == "mcp" && at.is_some_and(|i| own(&rest[i + 1..]).any(|a| a == "init")) {
+        return Err(format!(
+            "`mcp init` writes a client config that does not keep the profile. Add the command `instaade --profile {name} mcp start` to your client instead."
         ));
     }
     Ok(exec_instabox(&store, Some(&name), &rest))
@@ -262,6 +323,11 @@ fn run_profile_cmd(store: &Store, raw: &[OsString]) -> i32 {
         print!("{PROFILE_HELP}");
         return 0;
     };
+    // `login` passes its flags on to instabox, so only its own place asks for this help.
+    if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
+        print!("{PROFILE_HELP}");
+        return 0;
+    }
     match sub {
         "help" | "--help" | "-h" => {
             print!("{PROFILE_HELP}");
@@ -306,7 +372,10 @@ fn profile_ls(store: &Store, args: &[String]) -> i32 {
 
     let mut rows = Vec::with_capacity(map.len());
     for (name, meta) in map.iter_mut() {
-        if refresh && let Some(info) = store.whoami(Some(name)) {
+        if refresh
+            && store.check_path(name).is_ok()
+            && let Some(info) = store.whoami(Some(name))
+        {
             meta.email = info.email;
             meta.user_id = info.user_id;
         }
@@ -368,8 +437,13 @@ fn profile_add(store: &Store, args: &[String]) -> i32 {
         eprintln!("instaade: {e}");
         return 2;
     }
+    let next = if store.is_signed_in(name) {
+        "Its folder was there already and has a sign-in.".to_string()
+    } else {
+        format!("Sign in with: instaade profile login {name}")
+    };
     println!(
-        "profile '{name}' ready (XDG_CONFIG_HOME={})\nSign in with: instaade --profile {name} login",
+        "profile '{name}' ready (XDG_CONFIG_HOME={})\n{next}",
         store.xdg_home(name).display()
     );
     0
@@ -398,7 +472,11 @@ fn profile_login(store: &Store, args: &[String]) -> i32 {
         Ok(s) => s,
         Err(e) => {
             eprintln!("instaade: could not run instabox login: {e}");
-            return 1;
+            return if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
         }
     };
     if !status.success() {

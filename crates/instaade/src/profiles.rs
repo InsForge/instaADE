@@ -134,7 +134,6 @@ impl Store {
             if !names.insert(name.to_ascii_lowercase()) {
                 return Err(format!("conflicting profile names for {name}"));
             }
-            self.check_path(name)?;
         }
         Ok(parsed.profiles)
     }
@@ -248,6 +247,7 @@ impl Store {
     pub fn apply_profile_env(&self, cmd: &mut Command, profile: Option<&str>) {
         match profile {
             Some(name) => {
+                keep_git_config(&self.xdg_home(name));
                 cmd.env("XDG_CONFIG_HOME", self.xdg_home(name))
                     .env_remove("INSTABOX_API_KEY")
                     .env_remove("INSTAADE_PROFILE");
@@ -357,7 +357,7 @@ pub fn validate_selector(name: &str) -> Result<(), String> {
 
 pub fn config_dir() -> PathBuf {
     let path = |k| env_nonempty(k).map(PathBuf::from);
-    path("INSTAADE_CONFIG_HOME").unwrap_or_else(|| {
+    let dir = path("INSTAADE_CONFIG_HOME").unwrap_or_else(|| {
         path("XDG_CONFIG_HOME")
             .unwrap_or_else(|| {
                 path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -365,7 +365,34 @@ pub fn config_dir() -> PathBuf {
                     .join(".config")
             })
             .join("instaade")
-    })
+    });
+    // instabox gets folders below it, which must not move with the current folder.
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
+/// git reads its settings and its global ignore file below XDG_CONFIG_HOME. A profile that hid
+/// them would let `instabox push` upload files the user ignores, so the profile links to them.
+fn keep_git_config(profile: &Path) {
+    #[cfg(unix)]
+    {
+        let own = env_nonempty("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env_nonempty("HOME").map(|h| PathBuf::from(h).join(".config")));
+        let Some(git) = own.and_then(|c| std::path::absolute(c.join("git")).ok()) else {
+            return;
+        };
+        let link = profile.join("git");
+        if git.is_dir()
+            && profile.is_dir()
+            && link.symlink_metadata().is_err()
+            && let Err(e) = std::os::unix::fs::symlink(&git, &link)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            eprintln!("instaade: warning: your git settings are not linked: {e}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = profile;
 }
 
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -464,6 +491,14 @@ pub fn exit_status_code(status: &ExitStatus) -> i32 {
         }
     }
     1
+}
+
+/// Whether `bin` is a program that can be started: a path to a file, or a name on PATH.
+pub fn has_bin(bin: &OsStr) -> bool {
+    if Path::new(bin).components().count() > 1 {
+        return Path::new(bin).is_file();
+    }
+    env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|d| d.join(bin).is_file())
 }
 
 pub fn is_self_bin(bin: &OsStr) -> bool {

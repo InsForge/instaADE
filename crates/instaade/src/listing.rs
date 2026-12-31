@@ -1,6 +1,6 @@
 use crate::{
-    profiles::{Store, Whoami},
-    terminal::{self, Loading},
+    profiles::{Store, Whoami, has_bin},
+    terminal::{self, Loading, clean},
 };
 use serde_json::{Value, json};
 use std::{
@@ -112,17 +112,16 @@ fn machines(
     Ok(rows)
 }
 
-fn workspaces(store: &Store, profile: Option<&str>) -> Workspaces {
-    let data = store
-        .query(profile, &["workspace", "ls"])
-        .unwrap_or(Value::Null);
-    data.get("orgs")
+fn workspaces(store: &Store, profile: Option<&str>) -> Result<Workspaces, String> {
+    let data = store.query(profile, &["workspace", "ls"])?;
+    Ok(data
+        .get("orgs")
         .unwrap_or(&data)
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|o| Some((o["id"].as_str()?.into(), o["name"].as_str()?.into())))
-        .collect()
+        .collect())
 }
 
 struct Login<'a> {
@@ -134,17 +133,33 @@ struct Login<'a> {
 pub fn list(store: &Store, args: &[OsString], show_machines: bool) -> Result<i32, String> {
     let opts = Options::parse(args, show_machines)?;
     let loading = Loading::new(opts.json, !opts.quiet);
+    if !has_bin(&store.bin) {
+        return Err(format!(
+            "could not find {}. Install the instabox CLI from https://instabox.sh",
+            store.bin.to_string_lossy()
+        ));
+    }
     let selected = store.selected()?;
     let profiles = store.read_profiles()?;
+    let mut errors = vec![];
+    let mut rows = vec![];
+    let mut identities: Vec<Value> = vec![];
+    let signed_out = |label: &str, email: Option<&str>| json!({"profile":label,"email":email,"signedIn":false,"aliases":[],"workspaces":[]});
     let mut jobs: Vec<Option<&str>> = Vec::new();
     if store.has_default_login() {
         jobs.push(None)
     }
-    jobs.extend(profiles.keys().map(|name| Some(name.as_str())));
+    for (name, meta) in &profiles {
+        if let Err(e) = store.check_path(name) {
+            errors.push(format!("{name}: {e}"));
+        } else if store.is_signed_in(name) {
+            jobs.push(Some(name.as_str()));
+            continue;
+        }
+        // A profile that nobody signed in is not a failure.
+        identities.push(signed_out(name, meta.email.as_deref()));
+    }
 
-    let mut errors = vec![];
-    let mut rows = vec![];
-    let mut identities: Vec<Value> = vec![];
     let mut seen = HashSet::new();
     let mut pending = Vec::new();
     let mut remaining: BTreeMap<_, _> = jobs
@@ -161,33 +176,33 @@ pub fn list(store: &Store, args: &[OsString], show_machines: bool) -> Result<i32
             loading.completed(last(&remaining));
         },
     );
-    // One account can have more than one sign-in here. Its machines are read once.
+    // One account can have more than one sign-in here: it is listed once. Each sign-in is read,
+    // since an API key may reach less than a sign-in of the same user.
     for (profile, me) in jobs.iter().copied().zip(checks) {
         let label = profile.unwrap_or("@default");
         let Some(me) = me else {
             errors.push(format!("{label}: sign-in unavailable"));
             let email = profile.and_then(|p| profiles[p].email.as_deref());
-            identities.push(
-                json!({"profile":label,"email":email,"signedIn":false,"aliases":[],"workspaces":[]}),
-            );
+            identities.push(signed_out(label, email));
             continue;
         };
         let email = me.email.unwrap_or_else(|| label.to_owned());
         let id = me.user_id.unwrap_or_else(|| email.clone());
-        if let Some(found) = identities.iter_mut().find(|r| r["userId"] == id) {
-            if let Some(aliases) = found["aliases"].as_array_mut() {
+        let index = if let Some(i) = identities.iter().position(|r| r["userId"] == id) {
+            if let Some(aliases) = identities[i]["aliases"].as_array_mut() {
                 aliases.push(json!(label));
             }
+            i
         } else {
             identities.push(json!({"profile":label,"email":email,"userId":id,"signedIn":true,"aliases":[],"workspaces":[]}));
-        }
-        if seen.insert(id) {
-            pending.push(Login {
-                profile,
-                email,
-                index: identities.len() - 1,
-            });
-        }
+            identities.len() - 1
+        };
+        seen.insert(id);
+        pending.push(Login {
+            profile,
+            email,
+            index,
+        });
     }
     let mut remaining: BTreeMap<_, _> = pending
         .iter()
@@ -202,12 +217,14 @@ pub fn list(store: &Store, args: &[OsString], show_machines: bool) -> Result<i32
             "Reading workspaces"
         },
     );
+    let mut shown = HashSet::new();
     let results = gather(
         &pending,
         |job| {
             let orgs = workspaces(store, job.profile);
             let result = if show_machines {
-                machines(store, job.profile, &job.email, &orgs, opts.org)
+                let names = orgs.as_ref().cloned().unwrap_or_default();
+                machines(store, job.profile, &job.email, &names, opts.org)
             } else {
                 Ok(vec![])
             };
@@ -219,14 +236,36 @@ pub fn list(store: &Store, args: &[OsString], show_machines: bool) -> Result<i32
             if !opts.interactive
                 && let Ok(group) = result
             {
-                loading.show_account(&pending[i].email, group)
+                let new: Vec<Value> = group
+                    .iter()
+                    .filter(|r| shown.insert(r["id"].to_string()))
+                    .cloned()
+                    .collect();
+                loading.show_account(&pending[i].email, &new)
             }
         },
     );
+    let mut listed = HashSet::new();
     for (job, (orgs, result)) in pending.into_iter().zip(results) {
-        identities[job.index]["workspaces"] = json!(orgs.values().collect::<Vec<_>>());
+        match orgs {
+            Ok(orgs) => {
+                let names = &mut identities[job.index]["workspaces"];
+                if let Some(names) = names.as_array_mut() {
+                    for name in orgs.values().map(|n| json!(n)) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", job.email)),
+        }
         match result {
-            Ok(group) => rows.extend(group),
+            Ok(group) => rows.extend(
+                group
+                    .into_iter()
+                    .filter(|r| listed.insert(r["id"].to_string())),
+            ),
             Err(e) => errors.push(format!("{}: {e}", job.email)),
         }
     }
@@ -246,7 +285,7 @@ pub fn list(store: &Store, args: &[OsString], show_machines: bool) -> Result<i32
         );
     }
     for message in &errors {
-        eprintln!("instaade: {message}")
+        eprintln!("instaade: {}", clean(message))
     }
     Ok(if errors.is_empty() { 0 } else { 1 })
 }
@@ -284,7 +323,7 @@ fn print_data(
             "ACCOUNT", "WORKSPACE", "STATE"
         );
         for r in data {
-            let get = |f: &str| r[f].as_str().unwrap_or("-");
+            let get = |f: &str| clean(r[f].as_str().unwrap_or("-"));
             println!(
                 "{:<28}  {:<26}  {:<14}  {}",
                 get("account"),
@@ -301,6 +340,7 @@ fn print_data(
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
+                    .map(clean)
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -317,7 +357,7 @@ fn print_data(
             println!(
                 "{} {:<28}  {:<25}  {}",
                 if r["active"] == true { "*" } else { " " },
-                r["email"].as_str().unwrap_or("-"),
+                clean(r["email"].as_str().unwrap_or("-")),
                 names,
                 status
             );

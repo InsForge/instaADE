@@ -11,10 +11,15 @@ pub fn available() -> bool {
         && std::env::var("TERM").as_deref() != Ok("dumb")
 }
 
-// Names come from the server. A control character must never become a terminal instruction.
-fn clean(s: &str) -> String {
+// Names come from the server. A control character must never become a terminal instruction, and
+// a direction mark must not change the order of what the line says.
+pub fn clean(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| match c {
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
         .collect()
 }
 

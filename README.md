@@ -102,9 +102,9 @@ Is your favorite ADE missing? Add it, or ask for it in an issue. See [CONTRIBUTI
 
 ## instaade CLI: profiles
 
-The `instabox` CLI has one sign-in. `instaade` keeps a folder for each account, so a personal and a company account work side by side in one terminal. It does not need the app. It runs `instabox` with `XDG_CONFIG_HOME` set to the folder of the profile, and plain `instabox` stays as it was.
+The `instabox` CLI has one sign-in. `instaade` keeps a folder for each account, so a personal and a company account work side by side in one terminal. It does not need the app. It runs on macOS and Linux. It runs `instabox` with `XDG_CONFIG_HOME` set to the folder of the profile, and plain `instabox` stays as it was. Your git settings stay in force: the profile folder links to them. Other programs that `instabox` starts on your computer see the profile folder as their config folder.
 
-It has no release download yet. Build it from a clone, with [Rust](https://rustup.rs) and the [instabox CLI](https://instabox.sh) installed:
+It has no release download yet. Build it from a clone, with [Rust](https://rustup.rs) 1.89 or later and the [instabox CLI](https://instabox.sh) installed:
 
 ```bash
 cargo install --path crates/instaade
@@ -118,6 +118,8 @@ instaade profile use work            # or make one the default of instaade
 instaade ls --all                    # the sandboxes of every sign-in
 instaade ls --all -i                 # type to filter, Enter shows the SSH command
 ```
+
+`--profile` stands before the `instabox` command. A profile does not reach into files that `instabox` writes for other programs: in an MCP client, use the command `instaade --profile work mcp start`, not `mcp init`.
 
 `instaade profile help` lists every command. `instaade profile rm` forgets a name and leaves its folder, with its sign-in and SSH keys, on disk.
 

@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "instaade: the instabox CLI with named profiles, one for each account"
 license = "MIT"
 edition = "2024"
+rust-version = "1.89"
 publish = false
 
 # A workspace of its own, so a build of the CLI never touches the app's target dir or lockfile.
@@ -19,3 +20,6 @@ indicatif = { version = "0.18", default-features = false, features = ["unicode-w
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

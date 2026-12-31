@@ -68,6 +68,9 @@ if cmd == "login":
     print("logged in")
     sys.exit(0)
 
+if cmd == "workspace" and os.environ.get("FAKE_WORKSPACE_FAIL") == "1":
+    sys.exit(1)
+
 if cmd == "ls":
     if os.environ.get("WAIT_FOR_FIRST_ROW") and Path(xdg).name == "slow":
         import time
@@ -713,12 +716,9 @@ fn the_default_profile_keeps_to_commands_of_an_account_and_goes_with_its_name() 
     ok(&r.run(&["profile", "add", "work"]));
     ok(&r.run(&["profile", "use", "work"]));
     let own = r.default_xdg.to_string_lossy().into_owned();
-    for args in [
-        &["version"][..],
-        &["ls", "--server", "https://example.test"],
-    ] {
+    for args in [&["version"][..], &["--version"]] {
         r.clear_log();
-        r.run_env(args, &[("INSTABOX_API_KEY", "ibk_secret")]);
+        r.run(args);
         assert_eq!(r.entries()[0]["xdg"], own, "{args:?}");
     }
     r.clear_log();
@@ -731,6 +731,139 @@ fn the_default_profile_keeps_to_commands_of_an_account_and_goes_with_its_name() 
     r.clear_log();
     r.run(&["create"]);
     assert_eq!(r.entries()[0]["xdg"], own);
+}
+
+#[test]
+fn another_server_never_drops_the_default_profile_quietly() {
+    let r = Rig::new();
+    ok(&r.run(&["profile", "add", "work"]));
+    ok(&r.run(&["profile", "use", "work"]));
+    for args in [
+        &["rm", "box", "--server", "https://example.test"][..],
+        &["logout", "--server=https://example.test"],
+        &["--server", "https://example.test", "rm", "box"],
+    ] {
+        let out = r.run(args);
+        assert_eq!(code(&out), 2, "{args:?}");
+        assert!(stderr(&out).contains("--profile work"));
+    }
+    assert!(r.entries().is_empty());
+    ok(&r.run(&[
+        "--profile",
+        "work",
+        "ls",
+        "--server",
+        "https://example.test",
+    ]));
+}
+
+#[test]
+fn a_profile_flag_meant_for_the_sandbox_is_never_taken() {
+    let r = Rig::new();
+    for name in ["work", "prod"] {
+        ok(&r.run(&["profile", "add", name]));
+    }
+    ok(&r.run(&["profile", "use", "work"]));
+    for args in [
+        &["exec", "box", "aws", "s3", "ls", "--profile", "prod"][..],
+        &["ssh", "box", "--profile", "prod"],
+        &["ls", "--json", "--profile=prod"],
+    ] {
+        let out = r.run(args);
+        assert_eq!(code(&out), 2, "{args:?}");
+        assert!(stderr(&out).contains("--profile before"));
+    }
+    assert!(r.entries().is_empty());
+    ok(&r.run(&["ssh", "--profile", "prod", "box"]));
+    assert_eq!(
+        r.entries()[0]["xdg"],
+        r.profile_xdg("prod").to_string_lossy().as_ref()
+    );
+}
+
+#[test]
+fn mcp_init_is_refused_for_a_profile() {
+    let r = Rig::new();
+    ok(&r.run(&["profile", "add", "work"]));
+    let out = r.run(&["--profile", "work", "mcp", "init", "claude"]);
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("instaade --profile work mcp start"));
+    assert!(r.entries().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profile_keeps_the_git_settings_of_the_user() {
+    let r = Rig::new();
+    fs::create_dir_all(r.default_xdg.join("git")).unwrap();
+    fs::write(r.default_xdg.join("git/ignore"), ".env\n").unwrap();
+    ok(&r.run(&["profile", "add", "work"]));
+    ok(&r.run(&["--profile", "work", "ls"]));
+    let seen = fs::read_to_string(r.profile_xdg("work").join("git/ignore")).unwrap();
+    assert_eq!(seen, ".env\n");
+}
+
+#[test]
+fn names_from_the_server_cannot_steer_the_terminal() {
+    let r = Rig::new();
+    ok(&r.run_env(
+        &["profile", "login", "work"],
+        &[("FAKE_LOGIN_EMAIL", "a\u{1b}[2J\u{202e}@b.test")],
+    ));
+    r.give_machine("work", "m_1", "org\u{1b}]0;x\u{7}");
+    for args in [&["accounts"][..], &["ls", "--all"]] {
+        let out = stdout(&r.run(args));
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_profile_without_a_sign_in_is_not_a_failure() {
+    let r = Rig::new();
+    ok(&r.run(&["profile", "add", "later"]));
+    let out = r.run(&["accounts", "--json"]);
+    ok(&out);
+    assert_eq!(json_out(&out)[0]["signedIn"], false);
+    ok(&r.run(&["ls", "--all", "--json"]));
+}
+
+#[test]
+fn a_workspace_list_that_fails_is_reported() {
+    let r = Rig::new();
+    ok(&r.run(&["profile", "login", "work"]));
+    let out = r.run_env(
+        &["ls", "--all", "--org", "team", "--json"],
+        &[("FAKE_WORKSPACE_FAIL", "1")],
+    );
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("workspace ls"));
+}
+
+#[test]
+fn a_name_that_was_removed_says_that_its_folder_is_signed_in() {
+    let r = Rig::new();
+    ok(&r.run(&["profile", "login", "work"]));
+    ok(&r.run(&["profile", "rm", "work"]));
+    let out = r.run(&["profile", "add", "work"]);
+    assert!(stdout(&out).contains("has a sign-in"), "{}", stdout(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn one_linked_profile_does_not_stop_the_others() {
+    let r = Rig::new();
+    for name in ["bad", "work"] {
+        ok(&r.run(&["profile", "add", name]));
+    }
+    fs::remove_dir(r.profile_xdg("bad")).unwrap();
+    std::os::unix::fs::symlink(&r.home, r.profile_xdg("bad")).unwrap();
+    ok(&r.run(&["--profile", "work", "ls"]));
+    ok(&r.run(&["profile", "ls"]));
+    assert_eq!(code(&r.run(&["ls", "--all", "--json"])), 1);
+    ok(&r.run(&["profile", "rm", "bad"]));
 }
 
 #[cfg(unix)]
