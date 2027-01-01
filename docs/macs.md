@@ -16,7 +16,7 @@ Click **New sandbox**, then **macOS**. Pick a size and how you pay:
 - **Per minute**: you pay while the Mac runs.
 - **24-hour minimum**: cheaper by the hour, but you pay for 24 hours at least, also when you stop or delete the Mac early. **Create Mac** works once you accept that.
 
-The prices in the form come from instabox. You can start from one of your macOS snapshots. One of a Mac Large needs a Mac Large. You can also set environment variables: add them one by one, or paste a `.env` file into a name. InstaADE sends them with the create and does not store them.
+The prices in the form come from instabox. You can start from one of your macOS snapshots. A snapshot of a Mac Large needs a Mac Large. You can also set environment variables: add them one by one, or paste a `.env` file into a name. InstaADE sends them with the create and does not store them.
 
 When no Mac is free, the new one waits in line and starts by itself. Its row shows its place. **Leave queue** takes it out; a Mac that never ran is deleted then.
 

@@ -89,7 +89,7 @@ The app sends one script for every system, and the sandbox runs its own part. Ea
 
 On a [Windows sandbox](windows.md), whose shell is Git Bash:
 
-- T3's Windows build goes to `C:\t3`, with `~/bin/t3` linked to it.
+- T3's Windows build goes to `C:\t3`, and `~/bin/t3` is a small script that runs it.
 - A scheduled task, `t3-instabox`, runs T3 in the desktop session, which Windows signs in to at each boot. It throws T3's output away, since it holds pairing codes.
 - Each start writes the sandbox's id to Git Bash's `/etc/machine-id`, which T3's folder is named after, so a sandbox made from a snapshot gets a T3 of its own.
 - The idle check is `src-tauri/assets/t3-probe-windows`, as Windows has no python3. InstaADE runs it before it updates T3. Auto sleep does not ask it.

@@ -248,6 +248,22 @@ describe("billing questions", () => {
     expect(calls("start_mac")).toEqual([{ id: "m", billing: "minimum" }]);
   });
 
+  test("a start without a price on offer cannot go ahead", async () => {
+    await show([mac({ needsBilling: true }, { state: "stopped" })], { mac: null });
+    await click("Start mac-1");
+    expect(screen.getByText(/price is not available/)).toBeTruthy();
+    expect(button("Start Mac").disabled).toBe(true);
+  });
+
+  test("while a question is open, what is behind it takes no focus", async () => {
+    await show([mac(minimum())]);
+    await click("Stop mac-1");
+    expect(row("mac-1").closest("[inert]")).toBeTruthy();
+    expect(screen.getByRole("dialog").closest("[inert]")).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expect(document.querySelector("[inert]")).toBeNull();
+  });
+
   test("Escape closes the question and not the popover, and a Mac that is gone takes it along", async () => {
     const state = await show([mac(minimum())]);
     await click("Stop mac-1");

@@ -17,7 +17,7 @@ try {
   throw e;
 }
 const { DatabaseSync } = require("node:sqlite");
-const { n } = new DatabaseSync(`${userdata}/statev2.sqlite`, { readOnly: true })
+const { n } = new DatabaseSync(`${userdata}/statev2.sqlite`, { readOnly: true, timeout: 2000 })
   .prepare(
     "SELECT count(*) AS n FROM orchestration_v2_projection_runs r" +
       " LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id" +

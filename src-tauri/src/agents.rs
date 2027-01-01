@@ -332,11 +332,11 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent, os: Os) -> bool 
 /// runs it, else node, and both give the same values, but for the order of keys that look like
 /// integers, which node, like Claude Code, puts first.
 ///
-/// Windows has neither. There a signed-in Claude Code's file is an object with keys, so the flag
-/// goes in front of them.
+/// Windows has neither, but Git Bash brings perl. There a signed-in Claude Code's file is an
+/// object with keys, so a flag that is missing goes in front of them.
 const ONBOARDING_COMMAND: &str = r#"if [ -n "${MSYSTEM:-}" ]; then
   grep -q '"hasCompletedOnboarding": *true' ~/.claude.json ||
-    sed -i '0,/{/s//{ "hasCompletedOnboarding": true,/' ~/.claude.json
+    perl -0pi -e 's/("hasCompletedOnboarding"\s*:\s*)\w+/$1true/ or s/\{/{ "hasCompletedOnboarding": true,/' ~/.claude.json
 elif command -v python3 >/dev/null 2>&1; then
 python3 - <<'__ONBOARDING_EOF__'
 import contextlib, errno, json, math, os, re, stat, sys, time
@@ -1787,6 +1787,33 @@ fs.openSync = (file, flags, ...rest) => {{
         std::fs::write(bin.join(tool), wrapper).unwrap();
         std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
         Some(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_marks_the_first_run_done_once_whatever_the_flag_was() {
+        for before in [
+            r#"{"a": {"b": 1}}"#,
+            r#"{"a": {"b": 1}, "hasCompletedOnboarding":false}"#,
+            r#"{"hasCompletedOnboarding": true, "a": {"b": 1}}"#,
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            std::fs::write(&file, before).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-c", ONBOARDING_COMMAND])
+                .env("HOME", home.path())
+                .env("MSYSTEM", "UCRT64")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text.matches("hasCompletedOnboarding").count(), 1, "{text}");
+            assert_eq!(
+                read_json(&file),
+                serde_json::json!({"a": {"b": 1}, "hasCompletedOnboarding": true})
+            );
+        }
     }
 
     /// The names in `dir` that start with `.claude.json.`: temp files left behind.

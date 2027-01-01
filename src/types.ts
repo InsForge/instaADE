@@ -356,7 +356,7 @@ export interface AppState {
   sizes: SizeChoice[];
   sleepChoices: SleepChoice[];
   snapshots: SnapshotView[];
-  /** null: the workspace has no macOS sandboxes to offer, so New sandbox has Linux only. */
+  /** null: no macOS sandboxes to offer. */
   mac: MacOffer | null;
   /** null: no Windows sandboxes to offer. */
   windows: WindowsOffer | null;

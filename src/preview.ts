@@ -438,7 +438,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "start_mac": {
       const id = String(args.id);
       const mac = state.sandboxes.find((s) => s.id === id)?.mac;
-      if (mac) setSandbox(id, { state: "running", mac: lease(mac.sizeName, args.billing ?? mac.billing) });
+      if (mac) setSandbox(id, { state: "running", mac: args.billing ? lease(mac.sizeName, args.billing) : mac });
       break;
     }
     case "stop_mac": {

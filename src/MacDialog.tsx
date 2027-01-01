@@ -53,9 +53,14 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
 
   useEffect(() => {
     const before = document.activeElement;
+    // What is behind it takes no clicks and no Tab.
+    const scrim = box.current?.parentElement;
+    const behind = [...(scrim?.parentElement?.children ?? [])].filter((e) => e !== scrim && !e.hasAttribute("inert"));
+    behind.forEach((e) => e.setAttribute("inert", ""));
     // Focusing scrolls the popover, which clips but still scrolls.
     box.current?.focus({ preventScroll: true });
     return () => {
+      behind.forEach((e) => e.removeAttribute("inert"));
       if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
     };
   }, []);
@@ -74,7 +79,7 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
 
   let title: string;
   let body: ReactNode;
-  let action: { label: string; danger?: boolean; run: () => void };
+  let action: { label: string; danger?: boolean; off?: boolean; run: () => void };
   if (ask === "start") {
     const size = sizeOf(offer, m);
     const minimumOnly = size?.minuteUsd === null;
@@ -82,10 +87,13 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
     const perMinute: Choice<MacBilling> = {
       value: "perMinute",
       title: "Per minute",
-      note: size?.minuteUsd ? `${usd(size.minuteUsd)} a minute, no minimum` : "No minimum",
+      note: size?.minuteUsd ? `${usd(size.minuteUsd)} a minute, no minimum` : undefined,
     };
     title = `Start ${s.name}`;
-    body = (
+    // Without its price, nothing starts that costs money.
+    body = !size ? (
+      <p className="soft">Its price is not available right now. Try again later.</p>
+    ) : (
       <>
         <p className="soft">Its last 24-hour period is over. Choose how to pay for this start.</p>
         <Choices
@@ -97,13 +105,13 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
             {
               value: "minimum",
               title: "24-hour minimum",
-              note: size && `${usd(size.hourUsd)} an hour. You pay at least ${usd(size.minimumUsd)}, even if you stop it early.`,
+              note: `${usd(size.hourUsd)} an hour. You pay at least ${usd(size.minimumUsd)}, even if you stop it early.`,
             },
           ]}
         />
       </>
     );
-    action = { label: "Start Mac", run: () => onStart(billing) };
+    action = { label: "Start Mac", off: !size, run: () => onStart(billing) };
   } else {
     const stop = ask === "stop";
     const end = minimumEnd(s);
@@ -157,6 +165,7 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
           </button>
           <button
             className={`btn md ${action.danger ? "danger" : "primary"}`}
+            disabled={action.off}
             onClick={() => {
               onClose();
               action.run();
