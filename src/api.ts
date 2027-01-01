@@ -31,7 +31,7 @@ export const createSandbox = (a: {
   autoSuspendAfterSeconds?: number;
   /** The ADE to set up; none: a plain sandbox. */
   ade?: AdeId;
-  /** A macOS sandbox: how it is paid, and its environment variables. None: Linux. */
+  /** A macOS sandbox: how it is paid, and its environment variables. None for any other. */
   mac?: { billing: MacBilling; env: Record<string, string> };
   windows?: boolean;
   /** A GPU sandbox: a `gpu` of the offer's choices. */
@@ -69,7 +69,7 @@ export const stopMac = (id: string, now: boolean) => invoke<void>("stop_mac", { 
 export const deleteMacAtMinimum = (id: string) => invoke<void>("delete_mac_at_minimum", { id });
 /** Cancels the stop or delete that waits for the end of a Mac's 24-hour minimum. */
 export const cancelMacSchedule = (id: string) => invoke<void>("cancel_mac_schedule", { id });
-/** Takes a Mac out of the line for a free one. */
+/** Takes a Mac or GPU sandbox out of the line for a free one. */
 export const leaveQueue = (id: string) => invoke<void>("leave_queue", { id });
 export const deleteSandbox = (id: string) => invoke<void>("delete", { id });
 export const resize = (id: string, vcpus: number, memMiB: number) => invoke<void>("resize", { id, vcpus, memMiB });

@@ -17,8 +17,13 @@ run)
   cd "$(get WorkingDirectory)"
   u=$(get User)
   install -d -m 0700 -o "$u" -g "$u" "/run/user/$u"
-  until setpriv --reuid "$u" --regid "$u" --init-groups env $(get Environment) "$(get ExecStart)"; do sleep 3; done
-  exit ;;
+  s=0
+  while now=$(date +%s); do
+    [ $((now - s)) -lt 300 ] || s=$now k=0
+    [ $((k += 1)) -le 10 ] || exit 1
+    ! setpriv --reuid "$u" --regid "$u" --init-groups env $(get Environment) "$(get ExecStart)" || exit 0
+    sleep 3
+  done ;;
 stop | restart)
   for s in TERM KILL; do
     ! up || pkill "-$s" -s "$(cat "$p")" || :

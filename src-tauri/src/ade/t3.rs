@@ -114,8 +114,9 @@ const PROBE_EOF: &str = "INSTABOX_PROBE_EOF";
 
 /// A GPU sandbox on a cloud VM (gVisor) has no systemd. There, this gives the script after it a
 /// `systemctl` of its own: `enable` writes a hook that instabox runs at each boot, which reads
-/// the unit, runs it and starts it again when it fails. The hook also gives the sandbox the
-/// `/etc/machine-id` it lacks, another one in each sandbox made from its snapshot.
+/// the unit, runs it and starts it again when it fails, up to the units' limit of 10 starts in
+/// 5 minutes. The hook also gives the sandbox the `/etc/machine-id` it lacks, another one in
+/// each sandbox made from its snapshot.
 pub const NO_SYSTEMD: &str = include_str!("../../assets/no-systemd.sh");
 
 /// The preload `t3 serve` loads through NODE_OPTIONS, written to the sandbox by the setup. The

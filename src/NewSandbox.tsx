@@ -242,7 +242,10 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                   <label htmlFor="sb-gpu" className="section-label">
                     GPU
                   </label>
-                  <select id="sb-gpu" className="select wide" value={choice.gpu} onChange={(e) => setPickedGpu(e.target.value)}>
+                  <select id="sb-gpu" className="select wide" value={choice.gpu} onChange={(e) => {
+                    setPickedGpu(e.target.value);
+                    setPickedSize("");
+                  }}>
                     {choices.map((c) => (
                       <option key={c.gpu} value={c.gpu}>
                         {c.name} · {usd(c.hourUsd)} an hour

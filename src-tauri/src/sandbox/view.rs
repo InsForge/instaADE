@@ -390,7 +390,7 @@ pub fn gpu_offer(templates: &[Template], snapshots: &[&Snapshot], free: bool) ->
             let Some(usd) = g.hour_usd.filter(|_| !g.sizes.is_empty()) else {
                 continue;
             };
-            choices.extend(g.counts.iter().map(|&count| {
+            choices.extend(g.counts.iter().filter(|c| **c > 0).map(|&count| {
                 let size = |s: &TemplateSpec| MachineSpec {
                     vcpus: s.vcpus * count,
                     mem_mib: s.mem_mib * count,
@@ -1062,7 +1062,7 @@ mod tests {
             template(
                 "gpu",
                 serde_json::json!([
-                    {"type": "t4", "sizes": sizes, "counts": [1, 2], "hourUSD": 0.5, "default": true},
+                    {"type": "t4", "sizes": sizes, "counts": [0, 1, 2], "hourUSD": 0.5, "default": true},
                     {"type": "l4", "sizes": sizes, "counts": [1], "default": true},
                 ]),
             ),

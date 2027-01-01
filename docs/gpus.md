@@ -14,7 +14,7 @@ When no GPU is free, the sandbox waits in line for up to 24 hours and starts by 
 
 ## What is different from Linux
 
-- The size comes with the GPU and cannot change. For more GPUs, save a snapshot and create a sandbox with more of them from it.
+- Each GPU has its own sizes, most of them just one. The size cannot change later. For more GPUs, save a snapshot and create a sandbox with more of them from it.
 - Some GPUs, such as the RTX 4090 and RTX 5090, cannot pause. **Stop** takes the place of **Pause**, and auto sleep stops the sandbox: its files stay, and what runs on it ends. The form says so when you pick one.
 - Auto sleep also watches the GPU, so a job on it keeps the sandbox awake.
 

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import fixture from "./fixtures/state.json";
+import { agentKey } from "./common";
 import { clock, envError, parseEnv, when } from "./mac";
 import { modeKey } from "./mode";
 import type { AppState, GpuView, MacView, SandboxView } from "./types";
@@ -18,6 +19,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import App from "./App";
+import { rowLine } from "./SandboxList";
 
 const ahead = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
 const perMinute: MacView = {
@@ -333,6 +335,16 @@ describe("GPU", () => {
     expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "s7", gpu: "t4:2", vcpus: 14 }]);
   });
 
+  test("a size picked for one GPU does not come back with it", async () => {
+    const sizes = [offered[0].sizes[0], { label: "44 vCPU / 144 GB", vcpus: 44, memMiB: 147456 }];
+    await open({ gpu: { ...gpu, choices: [{ ...metal, sizes }, ...offered] } });
+    await pick("GPU", "rtx4090");
+    await click("44 vCPU / 144 GB");
+    await pick("GPU", "t4:2");
+    await pick("GPU", "rtx4090");
+    expect(screen.getByRole("button", { name: sizes[0].label }).getAttribute("aria-pressed")).toBe("true");
+  });
+
   test("the GPU does not follow to Linux", async () => {
     await open();
     await click("Linux");
@@ -352,6 +364,19 @@ describe("GPU", () => {
     expect(screen.getByText(/^Paradev does not work with GPU sandboxes yet/)).toBeTruthy();
     await click("Create sandbox");
     expect(calls("create_sandbox")[0].ade).toBeUndefined();
+  });
+
+  test("in an ADE it cannot have, its row has no line in place of the ADE's", () => {
+    const signedOut = { [agentKey("x", "claude")]: false };
+    const state = { ...(fixture as AppState), progress: null };
+    expect(rowLine(box(), state, signedOut, "instabox")?.kind).toBe("agent");
+    expect(rowLine(box(), state, signedOut, "paradev")).toBeNull();
+  });
+
+  test("an ADE is not installed on one that is pausing", async () => {
+    await show([box({ state: "pausing", ades: [] })], { gpu });
+    await userEvent.click(screen.getByText("gpu-1"));
+    expect(button("Install T3 Code").disabled).toBe(true);
   });
 
   test("one that can pause does, and has no resize", async () => {
@@ -455,6 +480,13 @@ describe("parseEnv", () => {
       { name: "F", value: "a=b#c" },
     ]);
     expect(parseEnv("just a name")).toEqual([]);
+    // Text after the closing quote is not dropped.
+    expect(parseEnv('A="x"y\nB=\'x\'y # z\nC="x" # y\r\nD=\'x\'#y')).toEqual([
+      { name: "A", value: '"x"y' },
+      { name: "B", value: "'x'y" },
+      { name: "C", value: "x" },
+      { name: "D", value: "x" },
+    ]);
   });
 
   test("keeps a name the API refuses, for the form to say so", () => {

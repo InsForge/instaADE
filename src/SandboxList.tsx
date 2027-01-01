@@ -49,7 +49,7 @@ export function rowLine(s: SandboxView, state: AppState, agents: AgentCache, mod
   // Updates belong to the installed ADE, independently of the selected mode.
   if (s.updatePending && !s.desktopBehind) return { kind: "update" };
   if (s.desktopBehind) return { kind: "desktopBehind" };
-  if (mode !== "instabox" && canHave(s, mode)) return { kind: hasAde(s, mode) ? "open" : "install", ade: mode };
+  if (mode !== "instabox") return canHave(s, mode) ? { kind: hasAde(s, mode) ? "open" : "install", ade: mode } : null;
   if (s.state === "running") {
     const a = AGENTS.find((x) => agents[agentKey(s.id, x.id)] === false);
     if (a) return { kind: "agent", agent: a.id, label: a.label };

@@ -2993,6 +2993,11 @@ impl Core {
         m.map_or(Os::Linux, Machine::os)
     }
 
+    /// Refuses an ADE that sandbox `id` cannot run, also one it is marked with.
+    fn can_have(&self, id: &str, ade: Ade) -> Res<()> {
+        runs_on(self.os(id), self.gpu(id).is_some(), ade)
+    }
+
     /// The GPU part of sandbox `id`, as last listed.
     fn gpu(&self, id: &str) -> Option<view::GpuView> {
         let i = self.lock();
@@ -3131,7 +3136,7 @@ impl Core {
             Ok(a) => a,
             Err(e) => return self.settle_in(account, Err(e)),
         };
-        if let Err(e) = runs_on(self.os(id), self.gpu(id).is_some(), ade) {
+        if let Err(e) = self.can_have(id, ade) {
             return self.settle_in(account, Err(e));
         }
         let version = match self.desktop_version(ade).await {
@@ -3298,7 +3303,9 @@ impl Core {
             (ready, ade, ade.and_then(|a| i.sync_version(a)))
         });
         let (client, account, ade, version) = match snapshot {
-            Ok((client, account, (true, Some(ade), version))) => (client, account, ade, version),
+            Ok((client, account, (true, Some(ade), version))) if self.can_have(id, ade).is_ok() => {
+                (client, account, ade, version)
+            }
             // `open_in_ade` notes its error and turns it into Ok when the sandbox was deleted.
             _ => return self.connect_sandbox_now(id, asked).await,
         };
@@ -4404,6 +4411,9 @@ impl Core {
             }
             None => return self.settle_in(account, Err(unknown_ade())),
         };
+        if let Err(e) = self.can_have(id, ade) {
+            return self.settle_in(account, Err(e));
+        }
         if !has {
             return self.settle_in(
                 account,
@@ -7868,7 +7878,8 @@ mod tests {
         let base = Url::parse(&server.uri()).unwrap();
         let m = |state: &str, queue: serde_json::Value| {
             serde_json::json!({
-                "id": "m1", "name": "n", "state": state, "orgId": "org-me", "metadata": {},
+                "id": "m1", "name": "n", "state": state, "orgId": "org-me",
+                "metadata": {"instabox-ades": "paradev,amp"},
                 "template": {"id": "gpu-metal"}, "queue": queue,
                 "spec": {"vcpus": 12, "memMiB": 24576, "gpus": 1, "gpuType": "rtx4090"}
             })
@@ -7917,6 +7928,12 @@ mod tests {
         core.pause("m1").await.unwrap();
         core.resume("m1").await.unwrap();
         assert_eq!(core.state().error, None);
+        // Marked with Paradev elsewhere, it still does not open there, and does not wake for it.
+        let asked = server.received_requests().await.unwrap().len();
+        let e = core.open_in_ade("m1", Some(Ade::Paradev)).await;
+        let text = "Paradev is not available on GPU sandboxes yet";
+        assert_eq!(e.unwrap_err().message, text);
+        assert_eq!(server.received_requests().await.unwrap().len(), asked);
     }
 
     #[test]

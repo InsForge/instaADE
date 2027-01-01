@@ -99,7 +99,7 @@ export const Close = () => (
   </svg>
 );
 
-/** Stops a Mac, in the grey of the pause and play images beside it. */
+/** Stops a sandbox that cannot pause, in the grey of the pause and play images beside it. */
 export const Stop = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="#a3a3a3" aria-hidden="true">
     <rect x="6.5" y="6.5" width="11" height="11" rx="1.5" />

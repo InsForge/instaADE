@@ -15,4 +15,4 @@ Click **New sandbox**, then **Windows**. Pick a size, or start from one of your 
 - SSH and the terminal, in Git Bash.
 - Claude Code, Codex and GitHub's CLI. A new sandbox has none of them, so the first sign-in installs each with `winget`.
 
-Windows has no idle probe: auto sleep goes by CPU, the desktop and open connections. An agent that waits quietly for a long time does not keep the sandbox awake by itself.
+On Windows, auto sleep goes only by CPU, the desktop and open connections. It does not ask T3 or an agent whether it is busy. An agent that waits quietly for a long time does not keep the sandbox awake by itself.

@@ -332,11 +332,35 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent, os: Os) -> bool 
 /// runs it, else node, and both give the same values, but for the order of keys that look like
 /// integers, which node, like Claude Code, puts first.
 ///
-/// Windows has neither, but Git Bash brings perl. There a signed-in Claude Code's file is an
-/// object with keys, so a flag that is missing goes in front of them.
+/// Windows has neither, but Git Bash brings perl. It takes the same lock and compares before
+/// the rename too, but tries once. A flag that is missing goes in front of the file's keys.
 const ONBOARDING_COMMAND: &str = r#"if [ -n "${MSYSTEM:-}" ]; then
-  grep -q '"hasCompletedOnboarding": *true' ~/.claude.json ||
-    perl -0pi -e 's/("hasCompletedOnboarding"\s*:\s*)\w+/$1true/ or s/\{/{ "hasCompletedOnboarding": true,/' ~/.claude.json
+  grep -qs '"hasCompletedOnboarding": *true' ~/.claude.json || perl -e '
+my ($file, $held, $tries) = ($ARGV[0], 0, 0);
+my ($lock, $temp) = ("$file.lock", "$file.$$");
+END { if ($held) { unlink $temp; rmdir $lock } }
+until ($held = mkdir $lock) {
+  rmdir $lock if time - ((stat $lock)[9] // time) > 10;
+  die "$lock is held: left as it is\n" if ++$tries > 20;
+  select undef, undef, undef, 0.1;
+}
+sub text {
+  return "{}" unless -e $file;
+  open my $in, "<", $file or die "$file: $!\n";
+  local $/;
+  return <$in> // "";
+}
+my $old = text();
+my $new = $old;
+$new =~ s/("hasCompletedOnboarding"\s*:\s*)\w+/$1true/
+  or $new =~ s/^\s*\{(\s*\})?/"{ \"hasCompletedOnboarding\": true" . ($1 || ",")/e
+  or die "$file is not an object: left as it is\n";
+open my $out, ">", $temp or die "$temp: $!\n";
+print $out $new;
+close $out or die "$temp: $!\n";
+text() eq $old or die "$file changed: left as it is\n";
+rename $temp, $file or die "$file: $!\n";
+' ~/.claude.json
 elif command -v python3 >/dev/null 2>&1; then
 python3 - <<'__ONBOARDING_EOF__'
 import contextlib, errno, json, math, os, re, stat, sys, time
@@ -1792,28 +1816,61 @@ fs.openSync = (file, flags, ...rest) => {{
     #[cfg(unix)]
     #[test]
     fn windows_marks_the_first_run_done_once_whatever_the_flag_was() {
-        for before in [
-            r#"{"a": {"b": 1}}"#,
-            r#"{"a": {"b": 1}, "hasCompletedOnboarding":false}"#,
-            r#"{"hasCompletedOnboarding": true, "a": {"b": 1}}"#,
+        let done = serde_json::json!({"hasCompletedOnboarding": true});
+        let kept = serde_json::json!({"a": {"b": 1}, "hasCompletedOnboarding": true});
+        for (before, after) in [
+            (None, &done),
+            (Some("{}"), &done),
+            (Some(r#"{"a": {"b": 1}}"#), &kept),
+            (
+                Some(r#"{"a": {"b": 1}, "hasCompletedOnboarding":false}"#),
+                &kept,
+            ),
+            (
+                Some(r#"{"hasCompletedOnboarding": true, "a": {"b": 1}}"#),
+                &kept,
+            ),
         ] {
             let home = tempfile::tempdir().unwrap();
             let file = home.path().join(".claude.json");
-            std::fs::write(&file, before).unwrap();
-            let out = std::process::Command::new("sh")
-                .args(["-c", ONBOARDING_COMMAND])
-                .env("HOME", home.path())
-                .env("MSYSTEM", "UCRT64")
-                .output()
-                .unwrap();
+            if let Some(before) = before {
+                std::fs::write(&file, before).unwrap();
+            }
+            let out = mark_on_windows(home.path());
             assert!(out.status.success(), "{out:?}");
             let text = std::fs::read_to_string(&file).unwrap();
             assert_eq!(text.matches("hasCompletedOnboarding").count(), 1, "{text}");
-            assert_eq!(
-                read_json(&file),
-                serde_json::json!({"a": {"b": 1}, "hasCompletedOnboarding": true})
-            );
+            assert_eq!(&read_json(&file), after);
+            assert!(temp_files(home.path()).is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    fn mark_on_windows(home: &std::path::Path) -> std::process::Output {
+        std::process::Command::new("sh")
+            .args(["-c", ONBOARDING_COMMAND])
+            .env("HOME", home)
+            .env("MSYSTEM", "UCRT64")
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_leaves_the_file_to_who_holds_its_lock_unless_it_is_stale() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".claude.json");
+        let lock = home.path().join(".claude.json.lock");
+        std::fs::write(&file, r#"{"a": 1}"#).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(!mark_on_windows(home.path()).status.success());
+        assert_eq!(read_json(&file), serde_json::json!({"a": 1}));
+        assert!(lock.exists());
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        let dir = std::fs::File::open(&lock).unwrap();
+        dir.set_modified(old).unwrap();
+        assert!(mark_on_windows(home.path()).status.success());
+        assert!(!lock.exists());
     }
 
     /// The names in `dir` that start with `.claude.json.`: temp files left behind.

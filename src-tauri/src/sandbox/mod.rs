@@ -200,9 +200,22 @@ fn cooldown_or_api(e: api::Error, machine: Option<&Machine>) -> SandboxError {
     }
 }
 
-/// Polls the machine every 2 s until it is running.
-async fn wait_state_running(client: &Client, id: &str) -> Result<Machine, SandboxError> {
-    let deadline = Instant::now() + WAKE_WAIT;
+/// How long the sandbox may take to run.
+fn start_wait(m: &Machine) -> Duration {
+    if m.is_mac() || m.spec.gpu.is_some() {
+        MAC_WAIT
+    } else {
+        WAKE_WAIT
+    }
+}
+
+/// Polls the machine every 2 s until it is running, for `overall` at most.
+async fn wait_state_running(
+    client: &Client,
+    id: &str,
+    overall: Duration,
+) -> Result<Machine, SandboxError> {
+    let deadline = Instant::now() + overall;
     loop {
         let m = client.machine(id).await?;
         match m.state.as_str() {
@@ -234,7 +247,9 @@ pub async fn ensure_running(client: &Client, id: &str) -> Result<Machine, Sandbo
         "stopped" | "stopping" if machine.is_mac() => return Err(SandboxError::MacStopped),
         "suspended" | "suspending" => Action::Resume,
         "stopped" | "stopping" => Action::Start,
-        "creating" | "starting" | "resuming" => return wait_state_running(client, id).await,
+        "creating" | "starting" | "resuming" => {
+            return wait_state_running(client, id, start_wait(&machine)).await;
+        }
         other => {
             return Err(local_err(
                 "machine_not_running",
@@ -262,11 +277,7 @@ pub async fn ensure_running(client: &Client, id: &str) -> Result<Machine, Sandbo
         }
         Err(e) => return Err(e.into()),
     };
-    let wait = match machine.spec.gpu {
-        Some(_) => MAC_WAIT,
-        None => WAKE_WAIT,
-    };
-    let machine = wait_op(client, &op, wait).await?;
+    let machine = wait_op(client, &op, start_wait(&machine)).await?;
     if machine.waits_in_line() {
         return Err(SandboxError::InLine);
     }
@@ -305,6 +316,22 @@ mod tests {
             SandboxError::NewerThanDesktop(Ade::T3).to_string(),
             "This sandbox runs a newer T3 than this computer. Update T3 Code here first."
         );
+    }
+
+    #[test]
+    fn a_mac_or_a_gpu_gets_longer_to_start() {
+        let m = |template: &str, spec: serde_json::Value| -> Machine {
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "name": "n", "state": "starting", "orgId": "o", "metadata": {},
+                "template": {"id": template}, "spec": spec
+            }))
+            .unwrap()
+        };
+        let plain = serde_json::json!({"vcpus": 2, "memMiB": 4096});
+        let gpu = serde_json::json!({"vcpus": 7, "memMiB": 24576, "gpus": 1, "gpuType": "t4"});
+        assert_eq!(start_wait(&m("agent-browser", plain.clone())), WAKE_WAIT);
+        assert_eq!(start_wait(&m(api::MAC_TEMPLATE, plain)), MAC_WAIT);
+        assert_eq!(start_wait(&m("gpu", gpu)), MAC_WAIT);
     }
 
     #[test]
