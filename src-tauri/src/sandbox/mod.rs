@@ -10,7 +10,7 @@ use chrono::Utc;
 use tokio::time::Instant;
 
 use crate::ade::Ade;
-use crate::api::{self, Action, Client, Machine, Operation, Os};
+use crate::api::{self, Action, Client, Machine, Operation, Os, StartRequest};
 
 /// Why a create, wake or connect did not finish. `Display` is written for people.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,9 +34,9 @@ pub enum SandboxError {
     NoReinstall(Ade),
     /// A Mac starts only when the user starts it: each start leases a Mac, which costs money.
     MacStopped,
-    /// No Mac is free, so the sandbox waits in line for one and starts by itself.
-    MacWaiting,
-    /// The ADE is not set up on macOS or Windows sandboxes yet.
+    /// No Mac or GPU is free, so the sandbox waits in line for one and starts by itself.
+    InLine,
+    /// The ADE is not set up on macOS, Windows or (`Os::Linux`) GPU sandboxes yet.
     NotOn(Os, Ade),
     Api(api::Error),
 }
@@ -74,12 +74,16 @@ impl fmt::Display for SandboxError {
                 )
             }
             SandboxError::MacStopped => write!(f, "This Mac is stopped. Start it first."),
-            SandboxError::MacWaiting => write!(
+            SandboxError::InLine => write!(
                 f,
-                "No Mac is free right now. This one is in line and starts by itself."
+                "None is free right now. This sandbox is in line and starts by itself."
             ),
             SandboxError::NotOn(os, ade) => {
-                let os = if *os == Os::Mac { "Macs" } else { "Windows" };
+                let os = match os {
+                    Os::Mac => "Macs",
+                    Os::Windows => "Windows",
+                    Os::Linux => "GPU sandboxes",
+                };
                 write!(f, "{} is not available on {os} yet", ade.name())
             }
             SandboxError::Api(e) if e.is_network() => f.write_str(crate::errors::NO_CONNECTION),
@@ -105,7 +109,8 @@ const RETRY_PAUSE: Duration = if cfg!(test) {
 const MUTATE_ATTEMPTS: usize = 3;
 pub const CREATE_WAIT: Duration = Duration::from_secs(600);
 pub const WAKE_WAIT: Duration = Duration::from_secs(300);
-/// A Mac's disk is copied to the Mac it gets, which can take several minutes.
+/// A Mac's disk is copied to the Mac it gets, which can take several minutes. A GPU sandbox's
+/// too.
 pub const MAC_WAIT: Duration = Duration::from_secs(1800);
 
 pub(crate) fn new_key() -> String {
@@ -218,13 +223,14 @@ async fn wait_state_running(client: &Client, id: &str) -> Result<Machine, Sandbo
 }
 
 /// Returns the machine once it is running. Wakes a suspended machine, starts a
-/// stopped one, and waits out one that is already on its way up. It never starts a stopped
-/// Mac, as that leases one: only the user's own Start does (`lifecycle::start_mac`).
+/// stopped one, and waits out one that is already on its way up. With no GPU free, a GPU
+/// sandbox is `InLine` for one. It never starts a stopped Mac, as that leases one: only the
+/// user's own Start does (`lifecycle::start_mac`).
 pub async fn ensure_running(client: &Client, id: &str) -> Result<Machine, SandboxError> {
     let machine = client.machine(id).await?;
     let action = match machine.state.as_str() {
         "running" => return Ok(machine),
-        "stopped" | "stopping" if machine.waits_for_mac() => return Err(SandboxError::MacWaiting),
+        "stopped" | "stopping" if machine.waits_in_line() => return Err(SandboxError::InLine),
         "stopped" | "stopping" if machine.is_mac() => return Err(SandboxError::MacStopped),
         "suspended" | "suspending" => Action::Resume,
         "stopped" | "stopping" => Action::Start,
@@ -237,7 +243,18 @@ pub async fn ensure_running(client: &Client, id: &str) -> Result<Machine, Sandbo
         }
     };
     let key = new_key();
-    let op = match retry_transient(|| client.action(id, action, &key)).await {
+    let start = match machine.spec.gpu {
+        Some(_) => StartRequest::gpu(),
+        None => StartRequest::default(),
+    };
+    let op = match retry_transient(|| async {
+        match action {
+            Action::Start => client.start(id, &start, &key).await,
+            _ => client.action(id, action, &key).await,
+        }
+    })
+    .await
+    {
         Ok(op) => op,
         Err(e) if e.code == "machine_cooldown" => {
             let fresh = client.machine(id).await.ok();
@@ -245,7 +262,15 @@ pub async fn ensure_running(client: &Client, id: &str) -> Result<Machine, Sandbo
         }
         Err(e) => return Err(e.into()),
     };
-    wait_op(client, &op, WAKE_WAIT).await
+    let wait = match machine.spec.gpu {
+        Some(_) => MAC_WAIT,
+        None => WAKE_WAIT,
+    };
+    let machine = wait_op(client, &op, wait).await?;
+    if machine.waits_in_line() {
+        return Err(SandboxError::InLine);
+    }
+    Ok(machine)
 }
 
 #[cfg(test)]

@@ -31,7 +31,7 @@ pub struct TrayRow {
 pub enum TrayAction {
     Pause,
     Resume,
-    /// A Mac stops and starts; it cannot pause.
+    /// A Mac stops and starts; it cannot pause. Some GPU sandboxes cannot either.
     StopMac,
     StartMac,
 }
@@ -96,6 +96,10 @@ pub fn tray_rows(state: &AppState) -> Vec<TrayRow> {
             ade: open_target(s).0,
             action: match s.state {
                 state if s.mac.is_some() => s.mac.as_ref().and_then(|m| mac_action(state, m)),
+                _ if s.gpu.as_ref().is_some_and(|g| g.queue.is_some()) => None,
+                ViewState::Running if s.gpu.as_ref().is_some_and(|g| g.stops) => {
+                    Some(TrayAction::StopMac)
+                }
                 ViewState::Running => Some(TrayAction::Pause),
                 ViewState::Paused | ViewState::Stopped => Some(TrayAction::Resume),
                 _ => None,
@@ -546,6 +550,7 @@ mod tests {
             role: None,
             mac: None,
             windows: false,
+            gpu: None,
         }
     }
 
@@ -586,7 +591,7 @@ mod tests {
         assert_eq!(action(ViewState::Stopped, |m| m.needs_billing = true), None);
         assert_eq!(
             action(ViewState::Stopped, |m| m.queue =
-                Some(crate::sandbox::view::MacQueueView { position: None })),
+                Some(crate::sandbox::view::QueueView { position: None })),
             None
         );
         assert_eq!(action(ViewState::Creating, |_| {}), None);
@@ -637,6 +642,39 @@ mod tests {
         assert_eq!(rows[0].action, Some(TrayAction::Pause));
         assert_eq!(rows[1].action, Some(TrayAction::Resume));
         assert_eq!(rows[2].action, None);
+    }
+
+    #[test]
+    fn a_gpu_sandbox_stops_when_it_cannot_pause_and_waits_in_line_alone() {
+        let action = |state, stops, queue| {
+            let mut s = row("g", state);
+            s.gpu = Some(crate::sandbox::view::GpuView {
+                name: "T4".into(),
+                stops,
+                queue,
+                queue_expired: false,
+            });
+            let sandboxes = vec![s];
+            tray_rows(&AppState {
+                sandboxes,
+                ..AppState::default()
+            })[0]
+                .action
+        };
+        assert_eq!(
+            action(ViewState::Running, false, None),
+            Some(TrayAction::Pause)
+        );
+        assert_eq!(
+            action(ViewState::Running, true, None),
+            Some(TrayAction::StopMac)
+        );
+        assert_eq!(
+            action(ViewState::Stopped, true, None),
+            Some(TrayAction::Resume)
+        );
+        let queue = Some(crate::sandbox::view::QueueView { position: None });
+        assert_eq!(action(ViewState::Stopped, true, queue), None);
     }
 
     #[test]

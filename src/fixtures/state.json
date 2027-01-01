@@ -66,7 +66,8 @@
       "desktopBehind": false,
       "role": null,
       "mac": null,
-      "windows": false
+      "windows": false,
+      "gpu": null
     },
     {
       "id": "e",
@@ -87,7 +88,8 @@
       "desktopBehind": false,
       "role": null,
       "mac": null,
-      "windows": false
+      "windows": false,
+      "gpu": null
     },
     {
       "id": "f",
@@ -108,7 +110,8 @@
       "desktopBehind": false,
       "role": null,
       "mac": null,
-      "windows": false
+      "windows": false,
+      "gpu": null
     },
     {
       "id": "g",
@@ -129,7 +132,8 @@
       "desktopBehind": true,
       "role": null,
       "mac": null,
-      "windows": false
+      "windows": false,
+      "gpu": null
     },
     {
       "id": "m",
@@ -162,7 +166,8 @@
         "queueExpired": false,
         "needsBilling": false
       },
-      "windows": false
+      "windows": false,
+      "gpu": null
     },
     {
       "id": "w",
@@ -183,7 +188,37 @@
       "desktopBehind": false,
       "role": null,
       "mac": null,
-      "windows": true
+      "windows": true,
+      "gpu": null
+    },
+    {
+      "id": "x",
+      "name": "name-x",
+      "state": "stopped",
+      "size": "14 vCPU / 48 GB",
+      "connected": false,
+      "ades": [],
+      "t3Version": null,
+      "free": false,
+      "autoSleep": {
+        "seconds": 900,
+        "label": "After 15 min"
+      },
+      "runLeftMinutes": null,
+      "cooldownMinutes": null,
+      "updatePending": false,
+      "desktopBehind": false,
+      "role": null,
+      "mac": null,
+      "windows": false,
+      "gpu": {
+        "name": "2 × T4",
+        "stops": false,
+        "queue": {
+          "position": 2
+        },
+        "queueExpired": false
+      }
     }
   ],
   "sizes": [
@@ -268,6 +303,45 @@
       }
     ],
     "licenseVcpuHourUsd": 0.04
+  },
+  "gpu": {
+    "allowed": false,
+    "choices": [
+      {
+        "gpu": "t4",
+        "name": "T4",
+        "hourUsd": 0.49,
+        "stops": false,
+        "sizes": [
+          {
+            "vcpus": 7,
+            "memMiB": 24576,
+            "label": "7 vCPU / 24 GB"
+          }
+        ]
+      },
+      {
+        "gpu": "t4:2",
+        "name": "2 × T4",
+        "hourUsd": 0.98,
+        "stops": false,
+        "sizes": [
+          {
+            "vcpus": 14,
+            "memMiB": 49152,
+            "label": "14 vCPU / 48 GB"
+          }
+        ]
+      }
+    ],
+    "snapshots": [
+      {
+        "id": "s7",
+        "name": "snap-s7",
+        "gpu": "t4:2",
+        "size": "14 vCPU / 48 GB"
+      }
+    ]
   },
   "mcp": {
     "claudeCode": true,

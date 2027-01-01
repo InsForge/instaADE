@@ -31,10 +31,12 @@ const DEFAULT_NAME: &str = "bridge-e2e-1";
 const START: MachineSpec = MachineSpec {
     vcpus: 2,
     mem_mib: 4096,
+    gpu: None,
 };
 const RESIZED: MachineSpec = MachineSpec {
     vcpus: 4,
     mem_mib: 8192,
+    gpu: None,
 };
 const START_SLEEP: i64 = 600;
 const NEW_SLEEP: i64 = 900;
@@ -262,6 +264,7 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
         auto_suspend_after_seconds: Some(START_SLEEP),
         org_id: None,
         mac: None,
+        gpu: None,
     };
     let t = Instant::now();
     let label = format!("create_and_connect Standard {sandbox}");

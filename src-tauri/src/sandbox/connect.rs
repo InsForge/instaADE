@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use crate::ade::{Ade, Host, HostState, Open, SETUP_EXIT_BUSY};
 use crate::api::{
-    Client, CreateMachineRequest, ExecRequest, ExecResult, MAC_TEMPLATE, MachineSpec,
-    StartMacRequest, UpdateMachineRequest, WINDOWS_TEMPLATE,
+    Client, CreateMachineRequest, ExecRequest, ExecResult, MAC_TEMPLATE, MachineSpec, StartRequest,
+    UpdateMachineRequest, WINDOWS_TEMPLATE,
 };
 use crate::sandbox::sync::{Refresh, SyncOutcome, refresh, sync_if_pairing_needs_it};
 use crate::sandbox::view::mark;
@@ -31,7 +31,7 @@ pub enum Source {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewMac {
     /// How it is paid, and whether it waits in line when no Mac is free.
-    pub start: StartMacRequest,
+    pub start: StartRequest,
     pub env: BTreeMap<String, String>,
 }
 
@@ -44,6 +44,8 @@ pub struct NewSandbox {
     pub org_id: Option<String>,
     /// Some: a macOS sandbox.
     pub mac: Option<NewMac>,
+    /// Some: a GPU sandbox (`CreateMachineRequest::gpu`).
+    pub gpu: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,8 +152,8 @@ pub async fn create_and_connect(
     install_and_pair(client, ade, &id, desktop_version, &progress).await
 }
 
-/// Creates a sandbox with no ADE and waits until it runs. Returns its id. A Mac that waits in
-/// line for a free one is `MacWaiting`: it exists, and starts by itself later.
+/// Creates a sandbox with no ADE and waits until it runs. Returns its id. One that waits
+/// in line for a free Mac or GPU is `InLine`: it exists, and starts by itself later.
 pub async fn create(
     client: &Client,
     req: &NewSandbox,
@@ -160,10 +162,13 @@ pub async fn create(
     check_free_limit(client, req.org_id.as_deref()).await?;
     progress(Step::Creating);
     let mac = req.mac.as_ref();
+    let gpu = req.gpu.is_some();
     let body = CreateMachineRequest {
         name: req.name.clone(),
         template_id: match req.source {
             Source::Standard if mac.is_some() => Some(MAC_TEMPLATE.to_string()),
+            // The server picks the template that has the GPU.
+            Source::Standard if gpu => None,
             Source::Standard => Some("agent-browser".to_string()),
             Source::Windows => Some(WINDOWS_TEMPLATE.to_string()),
             Source::Snapshot(_) => None,
@@ -178,15 +183,24 @@ pub async fn create(
         auto_suspend_after_seconds: req.auto_suspend_after_seconds,
         org_id: req.org_id.clone(),
         env: mac.map(|m| m.env.clone()).unwrap_or_default(),
-        mac: mac.map(|m| m.start.clone()).unwrap_or_default(),
+        gpu: req.gpu.clone(),
+        start: match mac {
+            Some(m) => m.start.clone(),
+            None if gpu => StartRequest::gpu(),
+            None => StartRequest::default(),
+        },
     };
     let key = new_key();
     let op = retry_transient(|| client.create(&body, &key)).await?;
     progress(Step::Created(op.machine_id.clone()));
-    let wait = if mac.is_some() { MAC_WAIT } else { CREATE_WAIT };
+    let wait = if mac.is_some() || gpu {
+        MAC_WAIT
+    } else {
+        CREATE_WAIT
+    };
     let machine = wait_op(client, &op, wait).await?;
-    if machine.waits_for_mac() {
-        return Err(SandboxError::MacWaiting);
+    if machine.waits_in_line() {
+        return Err(SandboxError::InLine);
     }
     Ok(machine.id)
 }
@@ -738,10 +752,12 @@ mod tests {
             spec: MachineSpec {
                 vcpus: 2,
                 mem_mib: 4096,
+                gpu: None,
             },
             auto_suspend_after_seconds: Some(1800),
             org_id: None,
             mac: None,
+            gpu: None,
         }
     }
 
@@ -2370,10 +2386,11 @@ mod tests {
             spec: MachineSpec {
                 vcpus: 6,
                 mem_mib: 12288,
+                gpu: None,
             },
             auto_suspend_after_seconds: None,
             mac: Some(NewMac {
-                start: StartMacRequest::new(Some(crate::api::MacBilling::PerMinute), true),
+                start: StartRequest::mac(Some(crate::api::MacBilling::PerMinute), true),
                 env: BTreeMap::from([("API_URL".into(), "https://x.test".into())]),
             }),
             ..req()
@@ -2442,6 +2459,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_gpu_create_names_its_gpu_alone_and_waits_in_line() {
+        for (source, from) in [
+            (Source::Standard, serde_json::json!({})),
+            (
+                Source::Snapshot("s1".into()),
+                serde_json::json!({"snapshotId": "s1"}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            me(&server, "pro").await;
+            let mut body = serde_json::json!({
+                "name": req().name, "gpu": "t4:2", "autoSuspendAfterSeconds": 1800,
+                "vcpus": req().spec.vcpus, "memMiB": req().spec.mem_mib,
+                "queue": {"maxWaitSeconds": 86400}
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(from.as_object().unwrap().clone());
+            let mut m = machine("stopped", serde_json::json!({}));
+            m["queue"] = serde_json::json!({"id": "gq_1", "state": "queued", "position": 1});
+            Mock::given(method("POST"))
+                .and(path("/v1/machines"))
+                .and(wiremock::matchers::body_json(body))
+                .respond_with(ResponseTemplate::new(202).set_body_json(op("succeeded", Some(m))))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let gpu = NewSandbox {
+                source,
+                gpu: Some("t4:2".into()),
+                ..req()
+            };
+            let e = create(&client(&server), &gpu, &|_| {}).await.unwrap_err();
+            assert_eq!(e, SandboxError::InLine);
+        }
+    }
+
+    #[tokio::test]
     async fn a_mac_in_line_is_made_but_gets_no_ade_yet() {
         let server = MockServer::start().await;
         me(&server, "pro").await;
@@ -2472,7 +2527,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(e, SandboxError::MacWaiting);
+        assert_eq!(e, SandboxError::InLine);
         assert_eq!(
             *steps.lock().unwrap(),
             vec![Step::Creating, Step::Created("m1".into())]

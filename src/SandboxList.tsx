@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
-import { agentSignIn, cancelMacSchedule, isBrowserPreview, leaveMacQueue, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
+import { agentSignIn, cancelMacSchedule, isBrowserPreview, leaveQueue, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
 import type { Agent } from "./api";
 import { AdeMissing } from "./AdeCards";
 import { AdeBadge, adeName, connectedHere, hasAde, localAde } from "./ades";
@@ -8,8 +8,8 @@ import type { Mode } from "./ades";
 import { AGENTS, agentKey, cap, dotState, isAsleep, Line, notReady, openExternal, sandboxLabel, StateDot, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
 import { GitHubStep } from "./GitHubSignIn";
-import { AppleMark, ExternalLink, Gear, Plus, Stop, WindowsMark } from "./icons";
-import { canHave, macLine } from "./mac";
+import { ExternalLink, Gear, Plus, Stop, SystemMark } from "./icons";
+import { canHave, statusLine, stops, systemOf, waitsInLine } from "./mac";
 import pauseIcon from "./assets/machine-card/pause.svg";
 import dotsIcon from "./assets/machine-card/dots.svg";
 import runningIcon from "./assets/machine-card/status.svg";
@@ -88,8 +88,8 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
   const busy = notReady(s);
   const adeNeedsUpdate = s.updatePending || s.desktopBehind;
   const [powerPending, setPowerPending] = useState(false);
-  const powerLabel = s.state === "running" ? (s.mac ? "Stop" : "Pause") : s.mac ? "Start" : "Resume";
-  const note = s.mac && macLine(s.mac);
+  const powerLabel = s.state === "running" ? (stops(s) ? "Stop" : "Pause") : stops(s) ? "Start" : "Resume";
+  const note = statusLine(s);
   const changePower = () => {
     if (powerPending) return;
     setPowerPending(true);
@@ -108,7 +108,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           {s.state === "running" ? <img className="machine-state-dot" src={runningIcon} alt="" /> : <StateDot state={dotState(s)} />}
           <span className="row-text">
             <span className="row-title">
-              {s.mac ? <AppleMark /> : s.windows && <WindowsMark />}
+              <SystemMark system={systemOf(s)} />
               <span className="name" title={s.name}>{s.name}</span>
               <span className="state">{sandboxLabel(s)}</span>
             </span>
@@ -117,7 +117,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
         <div className="row-controls">
           {!s.role && (s.state === "running" || isAsleep(s)) && (
             <button className="icon-btn" aria-label={`${powerLabel} ${s.name}`} title={powerLabel} disabled={powerPending} onClick={changePower}>
-              {s.mac && s.state === "running" ? <Stop /> : <img src={s.state === "running" ? pauseIcon : playIcon} alt="" />}
+              {stops(s) && s.state === "running" ? <Stop /> : <img src={s.state === "running" ? pauseIcon : playIcon} alt="" />}
             </button>
           )}
           <button
@@ -131,12 +131,12 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           </button>
         </div>
       </div>
-      {s.role ? <RoleLine s={s} onOrbs={onOrbs} /> : s.mac?.queue ? (
+      {s.role ? <RoleLine s={s} onOrbs={onOrbs} /> : waitsInLine(s) ? (
         <div className="machine-ade-row">
           <div className="machine-ade-summary">
             <span className="machine-ade-status">{note}</span>
           </div>
-          <button className="btn sm" onClick={() => run(() => leaveMacQueue(s.id))}>
+          <button className="btn sm" onClick={() => run(() => leaveQueue(s.id))}>
             Leave queue
           </button>
         </div>
@@ -165,8 +165,8 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           </button>
         ) : null}
       </div>}
-      {note && !s.mac?.queue && (
-        <Line tone={s.mac?.queueExpired ? "amber" : "muted"} text={note}>
+      {note && !waitsInLine(s) && (
+        <Line tone={(s.mac ?? s.gpu)?.queueExpired ? "amber" : "muted"} text={note}>
           {s.mac?.canCancel && (
             <button className="btn sm" onClick={() => run(() => cancelMacSchedule(s.id))}>
               {s.mac.deletesAt ? "Cancel delete" : "Cancel stop"}

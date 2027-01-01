@@ -22,7 +22,7 @@ use crate::ade::{
 };
 use crate::agents::{self, Agent};
 use crate::api::{
-    Client, Credentials, MacBilling, Machine, MachineSpec, Me, Org, Os, Snapshot, StartMacRequest,
+    Client, Credentials, MacBilling, Machine, MachineSpec, Me, Org, Os, Snapshot, StartRequest,
     Template, WINDOWS_TEMPLATE,
 };
 use crate::auth::{self, Provider, Session};
@@ -561,6 +561,8 @@ pub struct AppState {
     pub mac: Option<view::MacOffer>,
     /// The same for Windows.
     pub windows: Option<WindowsOffer>,
+    /// The same for GPU sandboxes.
+    pub gpu: Option<view::GpuOffer>,
     pub mcp: McpStatus,
     pub progress: Option<ProgressView>,
     /// The old app (Instabox.app) left next to this one, offered to move to the Trash.
@@ -903,6 +905,7 @@ fn windows_offer(d: &Data, org_id: Option<&str>, free: bool) -> Option<WindowsOf
         .map(|s| MachineSpec {
             vcpus: s.vcpus,
             mem_mib: s.mem_mib,
+            gpu: None,
         })
         .collect();
     (!specs.is_empty()).then(|| WindowsOffer {
@@ -918,7 +921,7 @@ fn windows_offer(d: &Data, org_id: Option<&str>, free: bool) -> Option<WindowsOf
 }
 
 /// Ready snapshots of a Linux template in the selected org. Unknown template or org shows,
-/// except a macOS or Windows one, which their offers list.
+/// except a macOS, Windows or GPU one, which their offers list.
 pub fn snapshot_views(
     snapshots: &[Snapshot],
     templates: &[Template],
@@ -927,6 +930,7 @@ pub fn snapshot_views(
     ready_snapshots(snapshots, org_id)
         .into_iter()
         .filter(|s| Os::of_template(&s.template.id) == Os::Linux)
+        .filter(|s| s.default_spec.as_ref().is_none_or(|d| d.gpu.is_none()))
         .filter(|s| template_is_linux(templates, &s.template.id))
         .map(SnapshotView::from)
         .collect()
@@ -1089,11 +1093,9 @@ impl AppState {
             .map(|(_, step)| *step);
         self.sandboxes = sandbox_views(d, org_id.as_deref(), now);
         self.snapshots = snapshot_views(&d.snapshots, &d.templates, org_id.as_deref());
-        self.mac = view::mac_offer(
-            &d.templates,
-            &ready_snapshots(&d.snapshots, org_id.as_deref()),
-            tier == "free",
-        );
+        let ready = ready_snapshots(&d.snapshots, org_id.as_deref());
+        self.mac = view::mac_offer(&d.templates, &ready, tier == "free");
+        self.gpu = view::gpu_offer(&d.templates, &ready, tier == "free");
         self.windows = windows_offer(d, org_id.as_deref(), tier == "free");
         self.tier = tier;
         self.org_id = org_id;
@@ -1386,6 +1388,8 @@ pub struct CreateArgs {
     pub mac: Option<CreateMac>,
     /// A Windows sandbox, also one from a snapshot.
     pub windows: bool,
+    /// Some: a GPU sandbox, with this type and count (`GpuChoice::gpu`).
+    pub gpu: Option<String>,
 }
 
 /// What the user picks only for a macOS sandbox.
@@ -1621,22 +1625,28 @@ fn about_ade(e: &ErrorView) -> bool {
     )
 }
 
-/// Only T3 Code is set up on macOS and Windows sandboxes so far.
-fn runs_on(os: Os, ade: Ade) -> Res<()> {
-    if os == Os::Linux || ade == Ade::T3 {
+/// Only T3 Code is set up on macOS and Windows sandboxes so far. Paradev's host and Rex's server
+/// need systemd for the user, which most GPU sandboxes lack.
+fn runs_on(os: Os, gpu: bool, ade: Ade) -> Res<()> {
+    let runs = match os {
+        Os::Linux => !gpu || !matches!(ade, Ade::Paradev | Ade::Rex),
+        Os::Mac | Os::Windows => ade == Ade::T3,
+    };
+    if runs {
         Ok(())
     } else {
         Err(SandboxError::NotOn(os, ade).into())
     }
 }
 
-/// A create's result with a Mac that waits in line (`MacWaiting`) as made: it is in the list.
+/// A create's result with a Mac or GPU sandbox that waits in line (`InLine`) as made: it is in
+/// the list.
 fn made_or_waiting(
     r: Result<String, SandboxError>,
     id: Option<&str>,
 ) -> Result<String, SandboxError> {
     match (r, id) {
-        (Err(SandboxError::MacWaiting), Some(id)) => Ok(id.to_string()),
+        (Err(SandboxError::InLine), Some(id)) => Ok(id.to_string()),
         (r, _) => r,
     }
 }
@@ -2983,6 +2993,13 @@ impl Core {
         m.map_or(Os::Linux, Machine::os)
     }
 
+    /// The GPU part of sandbox `id`, as last listed.
+    fn gpu(&self, id: &str) -> Option<view::GpuView> {
+        let i = self.lock();
+        let s = i.state.sandboxes.iter().find(|s| s.id == id);
+        s.and_then(|s| s.gpu.clone())
+    }
+
     /// Whether the server lets a Mac wait in line for a free one.
     fn mac_queue(&self) -> bool {
         self.lock().data.me.as_ref().is_some_and(|m| m.mac_queue)
@@ -3012,7 +3029,7 @@ impl Core {
             None => Os::Linux,
         };
         if let Some(ade) = a.ade
-            && let Err(e) = runs_on(os, ade)
+            && let Err(e) = runs_on(os, a.gpu.is_some(), ade)
         {
             return self.settle_in(account, Err(e));
         }
@@ -3045,13 +3062,15 @@ impl Core {
             spec: MachineSpec {
                 vcpus: a.vcpus,
                 mem_mib: a.mem_mib,
+                gpu: None,
             },
             auto_suspend_after_seconds: a.auto_suspend_after_seconds,
             org_id,
             mac: a.mac.map(|m| NewMac {
-                start: StartMacRequest::new(Some(m.billing), self.mac_queue()),
+                start: StartRequest::mac(Some(m.billing), self.mac_queue()),
                 env: m.env,
             }),
+            gpu: a.gpu,
         };
         self.begin_progress("create", "creating", None, a.ade, account);
         // The new sandbox's id, once the create is accepted: the user may delete it while the
@@ -3073,8 +3092,8 @@ impl Core {
         };
         let r = connect::create_and_connect(&client, ade, &req, &version, &progress).await;
         let id = made.get().map(String::as_str);
-        if let (Err(SandboxError::MacWaiting), Some(id)) = (&r, id) {
-            // It is in the list, in line for a Mac. The user connects the ADE once it runs.
+        if let (Err(SandboxError::InLine), Some(id)) = (&r, id) {
+            // It is in the list, in line for a Mac or GPU. The user connects the ADE once it runs.
             return self
                 .finish_create(Ok(id.to_string()), Some(id), account)
                 .await;
@@ -3112,7 +3131,7 @@ impl Core {
             Ok(a) => a,
             Err(e) => return self.settle_in(account, Err(e)),
         };
-        if let Err(e) = runs_on(self.os(id), ade) {
+        if let Err(e) = runs_on(self.os(id), self.gpu(id).is_some(), ade) {
             return self.settle_in(account, Err(e));
         }
         let version = match self.desktop_version(ade).await {
@@ -5370,7 +5389,11 @@ impl Core {
         self.act(account, std::future::ready(r)).await
     }
 
+    /// Pauses the sandbox. A GPU sandbox that cannot pause stops.
     pub async fn pause(self: &Arc<Self>, id: &str) -> Res<()> {
+        if self.gpu(id).is_some_and(|g| g.stops) {
+            return self.stop_mac(id, false).await;
+        }
         let (client, account) = self.signed_in()?;
         self.act(account, async {
             lifecycle::pause(&client, id).await.map_err(ErrorView::from)
@@ -5379,7 +5402,8 @@ impl Core {
     }
 
     /// Wakes the sandbox. A connected one also gets its ADE brought in step with the desktop:
-    /// the one that keeps in step (T3), whatever other ADEs it has.
+    /// the one that keeps in step (T3), whatever other ADEs it has. With no GPU free, a GPU
+    /// sandbox waits in line, which is no error.
     pub async fn resume(self: &Arc<Self>, id: &str) -> Res<()> {
         // Only a sandbox connected from this computer, to an ADE this build knows, gets its
         // ADE synced after a resume.
@@ -5393,18 +5417,19 @@ impl Core {
         let r = async {
             match &sync {
                 Some((ade, v)) => {
-                    let o = lifecycle::resume(&client, *ade, id, v)
-                        .await
-                        .map_err(ErrorView::from)?;
+                    let o = lifecycle::resume(&client, *ade, id, v).await?;
                     if let Some(o) = o {
                         self.record_sync(id, v, Some(&o), account);
                     }
                     Ok(())
                 }
-                None => sandbox::ensure_running(&client, id)
-                    .await
-                    .map(|_| ())
-                    .map_err(ErrorView::from),
+                None => sandbox::ensure_running(&client, id).await.map(|_| ()),
+            }
+        };
+        let r = async {
+            match r.await {
+                Err(SandboxError::InLine) => Ok(()),
+                r => r.map_err(ErrorView::from),
             }
         };
         self.act(account, r).await
@@ -5449,8 +5474,8 @@ impl Core {
         .await
     }
 
-    /// Takes a Mac out of the line for a free one.
-    pub async fn leave_mac_queue(self: &Arc<Self>, id: &str) -> Res<()> {
+    /// Takes a Mac or GPU sandbox out of the line for a free one.
+    pub async fn leave_queue(self: &Arc<Self>, id: &str) -> Res<()> {
         let (client, account) = self.signed_in()?;
         self.act(account, async {
             lifecycle::leave_queue(&client, id)
@@ -5578,6 +5603,7 @@ impl Core {
                 .map(|s| crate::api::MachineSpec {
                     vcpus: s.vcpus,
                     mem_mib: s.mem_mib,
+                    gpu: None,
                 })
                 .collect::<Vec<_>>();
             (i.state.org_id.clone(), i.state.orbs.allowed, sizes)
@@ -6565,6 +6591,7 @@ mod tests {
         MachineSpec {
             vcpus: v,
             mem_mib: m,
+            gpu: None,
         }
     }
 
@@ -6621,6 +6648,28 @@ mod tests {
         .unwrap()
     }
 
+    /// A GPU template as the API sends it.
+    fn gpu_template() -> Template {
+        serde_json::from_value(serde_json::json!({
+            "id": "gpu", "os": "linux", "gpu": true, "creatable": true, "latest": true,
+            "defaultSpec": {"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 20},
+            "gpuTypes": [{
+                "type": "t4", "model": "Tesla T4", "memGiB": 16, "hourUSD": 0.49, "default": true,
+                "sizes": [{"vcpus": 7, "memMiB": 24576, "persistentDiskGiB": 200}],
+                "maxPerMachine": 2, "counts": [1, 2], "queued": 0,
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// Two T4.
+    fn gpu_spec() -> MachineSpec {
+        serde_json::from_value(serde_json::json!({
+            "vcpus": 14, "memMiB": 49152, "gpus": 2, "gpuType": "t4"
+        }))
+        .unwrap()
+    }
+
     /// The macOS template as the API sends it.
     fn mac_template() -> Template {
         serde_json::from_value(serde_json::json!({
@@ -6669,13 +6718,13 @@ mod tests {
             templates: vec![
                 template("agent-browser", None, None),
                 template("mac", Some("macos"), None),
-                template("gpu", None, Some("gpu")),
+                template("pooled", None, Some("pool")),
             ],
             machines: vec![
                 machine("a", "org-me", "agent-browser", "running", true),
                 machine("b", "org-team", "agent-browser", "running", true),
                 machine("c", "org-me", "mac", "running", false),
-                machine("d", "org-me", "gpu", "suspended", false),
+                machine("d", "org-me", "pooled", "suspended", false),
                 machine("e", "org-me", "agent-browser", "suspended", true),
                 machine("f", "org-me", "agent-browser", "running", false),
                 machine("g", "org-me", "custom-unknown", "running", false),
@@ -6750,6 +6799,19 @@ mod tests {
         win.spec = spec(8, 16384);
         d.machines.push(win);
         d.snapshots.push(snap("s6", "ready", "windows", None));
+        // A GPU sandbox in line for its GPUs.
+        d.templates.push(gpu_template());
+        let mut gpu = machine("x", "org-me", "gpu", "stopped", false);
+        gpu.spec = gpu_spec();
+        gpu.mac.queue = Some(crate::api::MacQueue {
+            id: "gq_1".into(),
+            state: "queued".into(),
+            position: Some(2),
+        });
+        d.machines.push(gpu);
+        let mut from_gpu = snap("s7", "ready", "gpu", None);
+        from_gpu.default_spec = Some(gpu_spec());
+        d.snapshots.push(from_gpu);
         let mut s = AppState::default();
         s.apply(&d, now());
         s.signed_in = true;
@@ -6874,6 +6936,7 @@ mod tests {
             "snapshots",
             "mac",
             "windows",
+            "gpu",
             "mcp",
             "progress",
             "oldApp",
@@ -7795,6 +7858,65 @@ mod tests {
         });
         core.delete("m1").await.unwrap();
         assert_eq!(core.state().progress, None);
+    }
+
+    #[tokio::test]
+    async fn a_gpu_sandbox_that_cannot_pause_stops_and_one_in_line_resumed() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let base = Url::parse(&server.uri()).unwrap();
+        let m = |state: &str, queue: serde_json::Value| {
+            serde_json::json!({
+                "id": "m1", "name": "n", "state": state, "orgId": "org-me", "metadata": {},
+                "template": {"id": "gpu-metal"}, "queue": queue,
+                "spec": {"vcpus": 12, "memMiB": 24576, "gpus": 1, "gpuType": "rtx4090"}
+            })
+        };
+        let none = serde_json::Value::Null;
+        let running = m("running", none.clone());
+        let listed = serde_json::json!({"machines": [running], "nextCursor": null});
+        let op = |machine| {
+            serde_json::json!({
+                "id": "op1", "machineId": "m1", "type": "stop", "state": "succeeded",
+                "machine": machine
+            })
+        };
+        let queued = m("stopped", serde_json::json!({"id": "gq_1"}));
+        for (verb, at, status, body, times) in [
+            ("GET", "/v1/machines", 200, listed, 1..),
+            (
+                "GET",
+                "/v1/machines/m1",
+                200,
+                m("stopped", none.clone()),
+                1..,
+            ),
+            (
+                "POST",
+                "/v1/machines/m1/stop",
+                202,
+                op(m("stopped", none)),
+                1..,
+            ),
+            ("POST", "/v1/machines/m1/start", 202, op(queued), 1..),
+        ] {
+            Mock::given(method(verb))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(times)
+                .mount(&server)
+                .await;
+        }
+        let core = launching_core(&base, &Arc::default());
+        sign_in_as(&core, &base, 1);
+        core.update(|i| {
+            i.data.machines = vec![serde_json::from_value(running).unwrap()];
+            i.rebuild();
+        });
+        core.pause("m1").await.unwrap();
+        core.resume("m1").await.unwrap();
+        assert_eq!(core.state().error, None);
     }
 
     #[test]
@@ -9539,7 +9661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ade_that_does_not_run_on_macs_or_windows_makes_none() {
+    async fn an_ade_that_does_not_run_on_a_system_makes_none() {
         let (server, base) = cmux_server(serde_json::json!({})).await;
         let (core, _) = core_full(
             base.clone(),
@@ -9552,7 +9674,13 @@ mod tests {
             billing: MacBilling::PerMinute,
             env: BTreeMap::new(),
         };
-        for (mac, on) in [(Some(mac), "Macs"), (None, "Windows")] {
+        let gpu = Some("t4".to_string());
+        for (mac, gpu, ade, on) in [
+            (Some(mac), None, Ade::Cmux, "Macs"),
+            (None, None, Ade::Cmux, "Windows"),
+            (None, gpu.clone(), Ade::Paradev, "GPU sandboxes"),
+            (None, gpu, Ade::Rex, "GPU sandboxes"),
+        ] {
             let e = core
                 .create_sandbox(CreateArgs {
                     name: "new-1".into(),
@@ -9560,16 +9688,20 @@ mod tests {
                     vcpus: 6,
                     mem_mib: 12288,
                     auto_suspend_after_seconds: None,
-                    ade: Some(Ade::Cmux),
-                    windows: mac.is_none(),
+                    ade: Some(ade),
+                    windows: mac.is_none() && gpu.is_none(),
+                    gpu,
                     mac,
                 })
                 .await
                 .unwrap_err();
-            assert_eq!(e.message, format!("cmux is not available on {on} yet"));
+            let name = ade.name();
+            assert_eq!(e.message, format!("{name} is not available on {on} yet"));
         }
         let r = requests(&server).await;
         assert!(!r.contains(&"POST /v1/machines".to_string()), "{r:?}");
+        assert!(runs_on(Os::Linux, true, Ade::Cmux).is_ok());
+        assert!(runs_on(Os::Linux, false, Ade::Paradev).is_ok());
     }
 
     #[tokio::test]
@@ -9591,6 +9723,7 @@ mod tests {
             ade: None,
             mac: None,
             windows: false,
+            gpu: None,
         })
         .await
         .unwrap();
@@ -10166,6 +10299,7 @@ mod tests {
                 ade: Some(Ade::T3),
                 mac: None,
                 windows: false,
+                gpu: None,
             })
             .await
             .unwrap_err();
@@ -11209,7 +11343,7 @@ mod tests {
             ErrorView::from(SandboxError::Timeout),
             ErrorView::from(SandboxError::FreeLimit),
             ErrorView::from(SandboxError::MacStopped),
-            ErrorView::from(SandboxError::MacWaiting),
+            ErrorView::from(SandboxError::InLine),
         ] {
             let r = p.core.settle_in(account, Err::<(), _>(kept.clone()));
             p.core.note_ade_error(account, &r);
@@ -12851,6 +12985,7 @@ mod tests {
             ade: Some(Ade::Herdr),
             mac: None,
             windows: false,
+            gpu: None,
         })
         .await
         .unwrap();
@@ -13314,6 +13449,7 @@ mod tests {
             ade: Some(Ade::Amp),
             mac: None,
             windows: false,
+            gpu: None,
         })
         .await
         .unwrap();
@@ -13786,6 +13922,7 @@ mod tests {
                 ade: Some(Ade::Herdr),
                 mac: None,
                 windows: false,
+                gpu: None,
             })
             .await
             .unwrap_err();
@@ -14877,6 +15014,7 @@ mod tests {
                 ade: Some(Ade::Orca),
                 mac: None,
                 windows: false,
+                gpu: None,
             })
             .await
             .unwrap();
@@ -15330,6 +15468,7 @@ mod tests {
                     ade: Some(Ade::Orca),
                     mac: None,
                     windows: false,
+                    gpu: None,
                 })
                 .await
                 .unwrap_err();
@@ -15942,6 +16081,7 @@ mod tests {
                 ade: Some(Ade::Paseo),
                 mac: None,
                 windows: false,
+                gpu: None,
             })
             .await
             .unwrap();
@@ -16204,6 +16344,7 @@ mod tests {
                 ade: Some(Ade::Paseo),
                 mac: None,
                 windows: false,
+                gpu: None,
             })
             .await
         })
@@ -17523,6 +17664,7 @@ mod tests {
                 ade: Some(Ade::Orca),
                 mac: None,
                 windows: false,
+                gpu: None,
             })
             .await
             .unwrap();

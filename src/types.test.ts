@@ -23,6 +23,7 @@ describe("AppState fixture", () => {
         "snapshots",
         "mac",
         "windows",
+        "gpu",
         "mcp",
         "progress",
         "oldApp",

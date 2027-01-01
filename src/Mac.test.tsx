@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import fixture from "./fixtures/state.json";
 import { clock, envError, parseEnv, when } from "./mac";
 import { modeKey } from "./mode";
-import type { AppState, MacView, SandboxView } from "./types";
+import type { AppState, GpuView, MacView, SandboxView } from "./types";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a), isTauri: () => true }));
@@ -68,8 +68,8 @@ describe("New sandbox", () => {
     await userEvent.click(screen.getAllByRole("button", { name: "New sandbox" })[0]);
   };
 
-  test("without Macs or Windows on offer, the form has Linux only", async () => {
-    await open({ mac: null, windows: null });
+  test("without Macs, Windows or GPUs on offer, the form has Linux only", async () => {
+    await open({ mac: null, windows: null, gpu: null });
     expect(screen.queryByText("System")).toBeNull();
     expect(button("Create sandbox").disabled).toBe(false);
   });
@@ -176,7 +176,7 @@ describe("the list", () => {
     expect(within(row("mac-1")).getByText("#2 in line · starts by itself")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Start mac-1" })).toBeNull();
     await click("Leave queue");
-    expect(calls("leave_mac_queue")).toEqual([{ id: "m" }]);
+    expect(calls("leave_queue")).toEqual([{ id: "m" }]);
   });
 
   test("a scheduled stop shows when, and can be cancelled", async () => {
@@ -290,6 +290,103 @@ describe("details", () => {
     expect(calls("open_url")).toEqual([{ url: "https://dashboard.instabox.sh/machines?open=m&tab=computer&mode=desktop" }]);
     await click("Stop");
     expect(screen.getByRole("dialog", { name: "Stop mac-1?" })).toBeTruthy();
+  });
+});
+
+describe("GPU", () => {
+  const offered = fixture.gpu.choices;
+  const metal = { ...offered[0], gpu: "rtx4090", name: "RTX 4090", hourUsd: 0.59, stops: true };
+  const gpu = { ...fixture.gpu, allowed: true, choices: [...offered, metal] };
+  const box = (over: Partial<SandboxView> = {}, g: Partial<GpuView> = {}): SandboxView => ({
+    ...mac({}, { id: "x", name: "gpu-1", size: "7 vCPU / 24 GB" }), mac: null, gpu: { name: "T4", stops: false, queue: null, queueExpired: false, ...g }, ...over,
+  });
+  const open = async (over: Partial<AppState> = {}) => {
+    await show([box()], { gpu, ...over });
+    await userEvent.click(screen.getAllByRole("button", { name: "New sandbox" })[0]);
+    await click("GPU");
+  };
+  const pick = (label: string, value: string) => userEvent.selectOptions(screen.getByLabelText(label), value);
+
+  test("a new one sends its GPU with the size that comes with it", async () => {
+    await open();
+    expect(screen.getByRole("option", { name: "2 × T4 · $0.98 an hour" })).toBeTruthy();
+    await pick("GPU", "t4:2");
+    await click("Create sandbox");
+    expect(calls("create_sandbox")).toEqual([
+      { name: "gpu-2", snapshotId: undefined, vcpus: 14, memMiB: 49152, autoSuspendAfterSeconds: 1800, ade: "t3", gpu: "t4:2" },
+    ]);
+  });
+
+  test("the form says which GPU stops in place of pausing", async () => {
+    await open();
+    expect(screen.queryByText(/cannot pause/)).toBeNull();
+    await pick("GPU", "rtx4090");
+    expect(screen.getByText(/It cannot pause/)).toBeTruthy();
+  });
+
+  test("a snapshot keeps its GPU type, and brings its count in place of an earlier pick", async () => {
+    await open();
+    await pick("GPU", "rtx4090");
+    await click("My snapshot");
+    expect(screen.queryByRole("option", { name: /RTX 4090/ })).toBeNull();
+    await click("Create sandbox");
+    expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "s7", gpu: "t4:2", vcpus: 14 }]);
+  });
+
+  test("the GPU does not follow to Linux", async () => {
+    await open();
+    await click("Linux");
+    await click("Create sandbox");
+    expect(calls("create_sandbox")[0].gpu).toBeUndefined();
+  });
+
+  test("a plan without GPUs creates none", async () => {
+    await open({ tier: "free", gpu: { ...gpu, allowed: false } });
+    expect(screen.getByText("GPUs need the Pro plan")).toBeTruthy();
+    expect(button("Create sandbox").disabled).toBe(true);
+  });
+
+  test("Paradev is not set up on one, and the form says so", async () => {
+    mode("paradev");
+    await open({ ades: [{ ...(fixture as AppState).ades[0], id: "paradev", name: "Paradev" }] });
+    expect(screen.getByText(/^Paradev does not work with GPU sandboxes yet/)).toBeTruthy();
+    await click("Create sandbox");
+    expect(calls("create_sandbox")[0].ade).toBeUndefined();
+  });
+
+  test("one that can pause does, and has no resize", async () => {
+    await show([box()], { gpu });
+    const items = await menu("gpu-1");
+    expect(items).toContain("Pause");
+    expect(items.join()).not.toMatch(/Resize|desktop/);
+  });
+
+  test("one that cannot pause stops and starts", async () => {
+    await show([box({}, { stops: true })], { gpu });
+    await click("Stop gpu-1");
+    expect(calls("pause")).toEqual([{ id: "x" }]);
+    act(() => emit({ ...(structuredClone(fixture) as AppState), progress: null, sandboxes: [box({ state: "stopped" }, { stops: true })] }));
+    await click("Start gpu-1");
+    expect(calls("resume")).toEqual([{ id: "x" }]);
+  });
+
+  test("one in line shows its place, can leave, and opens nowhere yet", async () => {
+    await show([box({ state: "stopped" }, { queue: { position: 2 } })], { gpu });
+    expect(within(row("gpu-1")).getByText("Waiting for a GPU")).toBeTruthy();
+    expect(within(row("gpu-1")).getByText("#2 in line · starts by itself")).toBeTruthy();
+    expect(await menu("gpu-1")).not.toContain("Resume");
+    expect((screen.getByRole("menuitem", { name: /T3 Code$/ }) as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.click(within(row("gpu-1")).getByRole("button", { name: "Leave queue" }));
+    expect(calls("leave_queue")).toEqual([{ id: "x" }]);
+  });
+
+  test("its details show the GPU and that no GPU came free", async () => {
+    await show([box({ state: "stopped" }, { queueExpired: true })], { gpu });
+    await userEvent.click(screen.getByText("gpu-1"));
+    expect(screen.getByText("T4 · 7 vCPU / 24 GB")).toBeTruthy();
+    expect(screen.getByText("No GPU came free. Resume it to wait in line again.")).toBeTruthy();
+    expect(screen.queryByLabelText("Size")).toBeNull();
+    expect(screen.getByLabelText("Auto sleep")).toBeTruthy();
   });
 });
 

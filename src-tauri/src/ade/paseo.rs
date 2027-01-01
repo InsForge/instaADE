@@ -220,7 +220,7 @@ fi"#,
 /// so the setup never waits for an idle Paseo.
 const SETUP_TEMPLATE: &str = r##"set -eu
 v=__VERSION__
-if ! command -v paseo >/dev/null 2>&1; then
+__NO_SYSTEMD__if ! command -v paseo >/dev/null 2>&1; then
   command -v npm >/dev/null 2>&1 || { echo "Paseo needs Node.js and npm on the sandbox" >&2; exit 1; }
   npm install -g --no-fund --no-audit "@getpaseo/cli@$v"
   command -v paseo >/dev/null 2>&1 || { echo "npm installed Paseo, but paseo is not on the PATH" >&2; exit 1; }
@@ -287,6 +287,7 @@ pub fn setup_script(version: &str) -> String {
     );
     let probe = PROBE.script.strip_suffix('\n').unwrap_or(PROBE.script);
     SETUP_TEMPLATE
+        .replace("__NO_SYSTEMD__", t3::NO_SYSTEMD)
         .replace("__VERSION__", version)
         .replace("__PORT__", &DAEMON_PORT.to_string())
         .replace("__PROBE_EOF__", PROBE_EOF)

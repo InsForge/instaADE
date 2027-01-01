@@ -4,7 +4,7 @@ import {
   agentStatus,
   cancelMacSchedule,
   copyT3PairingLink,
-  leaveMacQueue,
+  leaveQueue,
   openSsh,
   pairAgain,
   pause,
@@ -25,7 +25,7 @@ import { Check, Copy, Plus, Terminal } from "./icons";
 import claudeLogo from "./assets/agents/claude-code.svg";
 import codexLogo from "./assets/agents/codex.svg";
 import { GitHubSection, GitHubStep } from "./GitHubSignIn";
-import { billingText, canHave, desktopUrl, macLine, minimumEnd, sizesFor } from "./mac";
+import { billingText, canHave, desktopUrl, minimumEnd, sizesFor, statusLine, stops, waitsInLine } from "./mac";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
 import TerminalOpen from "./TerminalOpen";
@@ -110,6 +110,28 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
   );
 }
 
+/** What its status line says, with the button that changes it. */
+function StatusRow({ s, run }: { s: SandboxView; run: Run }) {
+  const line = statusLine(s);
+  if (!line) return null;
+  return (
+    <div className="group-row">
+      <span className={`small ${(s.mac ?? s.gpu)?.queueExpired ? "amber" : "muted"}`}>{line}</span>
+      {waitsInLine(s) ? (
+        <button className="btn" onClick={() => run(() => leaveQueue(s.id))}>
+          Leave queue
+        </button>
+      ) : (
+        s.mac?.canCancel && (
+          <button className="btn" onClick={() => run(() => cancelMacSchedule(s.id))}>
+            {s.mac.deletesAt ? "Cancel delete" : "Cancel stop"}
+          </button>
+        )
+      )}
+    </div>
+  );
+}
+
 /** The power of a Mac. It starts and stops, and has one size, no auto sleep, and a price. */
 function MacPower({ s, run, onMacPower }: { s: SandboxView; run: Run; onMacPower: Props["onMacPower"] }) {
   const mac = s.mac!;
@@ -118,7 +140,6 @@ function MacPower({ s, run, onMacPower }: { s: SandboxView; run: Run; onMacPower
     setPending(true);
     void onMacPower(s).finally(() => setPending(false));
   };
-  const line = macLine(mac);
   return (
     <>
       <div className="group-row plain">
@@ -131,22 +152,7 @@ function MacPower({ s, run, onMacPower }: { s: SandboxView; run: Run; onMacPower
         <span>Billing</span>
         <span className="small muted">{billingText(mac)}</span>
       </div>
-      {line && (
-        <div className="group-row">
-          <span className={`small ${mac.queueExpired ? "amber" : "muted"}`}>{line}</span>
-          {mac.queue ? (
-            <button className="btn" onClick={() => run(() => leaveMacQueue(s.id))}>
-              Leave queue
-            </button>
-          ) : (
-            mac.canCancel && (
-              <button className="btn" onClick={() => run(() => cancelMacSchedule(s.id))}>
-                {mac.deletesAt ? "Cancel delete" : "Cancel stop"}
-              </button>
-            )
-          )}
-        </div>
-      )}
+      <StatusRow s={s} run={run} />
       {(s.state === "running" || isAsleep(s)) && (
         <div className="group-row">
           <span>{s.state === "running" ? "Stop now" : "Start now"}</span>
@@ -243,6 +249,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
               </div>
               {s.mac ? <MacPower s={s} run={run} onMacPower={onMacPower} /> : (
                 <>
+                  <StatusRow s={s} run={run} />
                   <div className="group-row">
                     <label htmlFor={sleepId}>Auto sleep</label>
                     <select id={sleepId} className="select" value={sleepValue} disabled={free} onChange={(e) => pickSleep(Number(e.target.value))}>
@@ -258,7 +265,14 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                       ))}
                     </select>
                   </div>
-                  <div className="group-row">
+                  {s.gpu ? (
+                    <div className="group-row plain">
+                      <span>Size</span>
+                      <span className="small muted">
+                        {s.gpu.name} · {s.size}
+                      </span>
+                    </div>
+                  ) : <div className="group-row">
                     <label htmlFor={sizeId}>Size</label>
                     <select id={sizeId} className="select" value={newSize} disabled={free} onChange={(e) => setNewSize(e.target.value)}>
                       {!sizes.some((z) => z.label === s.size) && (
@@ -272,7 +286,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                         </option>
                       ))}
                     </select>
-                  </div>
+                  </div>}
                   {resizePending && (
                     <div className="group-row">
                       <span className="small amber">Restarts the sandbox</span>
@@ -301,17 +315,17 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                   )}
                   {running && (
                     <div className="group-row">
-                      <span>Pause now</span>
+                      <span>{stops(s) ? "Stop" : "Pause"} now</span>
                       <button className="btn" onClick={() => run(() => pause(s.id))}>
-                        Pause
+                        {stops(s) ? "Stop" : "Pause"}
                       </button>
                     </div>
                   )}
                   {isAsleep(s) && (
                     <div className="group-row">
-                      <span>Resume now</span>
+                      <span>{stops(s) ? "Start" : "Resume"} now</span>
                       <button className="btn" onClick={() => run(() => resume(s.id))}>
-                        Resume
+                        {stops(s) ? "Start" : "Resume"}
                       </button>
                     </div>
                   )}
@@ -372,7 +386,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           </section>
 
           {ade && !has && (
-            <button className="btn primary lg" disabled={!!s.mac && notReady(s)} onClick={() => onConnect(s.id, ade)}>
+            <button className="btn primary lg" disabled={(!!s.mac && notReady(s)) || waitsInLine(s)} onClick={() => onConnect(s.id, ade)}>
               Install {adeName(state, ade)}
             </button>
           )}

@@ -39,6 +39,7 @@ const sample: AppState = {
   snapshots: [{ id: "s1", name: "snap-s1" }],
   mac: null,
   windows: null,
+  gpu: null,
   mcp: { claudeCode: true, codex: false },
   progress: null,
   oldApp: null,
@@ -68,6 +69,7 @@ const box: SandboxView = {
   role: null,
   mac: null,
   windows: false,
+  gpu: null,
 };
 
 type Answer = (args: Record<string, unknown>) => unknown;
@@ -153,6 +155,7 @@ test("fixture and sample have the same nested keys", () => {
       snapshots: [{ id: "", name: "", largeOnly: false }],
     },
     windows: { allowed: true, sizes: sample.sizes, snapshots: sample.snapshots, licenseVcpuHourUsd: 1 },
+    gpu: { allowed: true, choices: [{ gpu: "", name: "", hourUsd: 1, stops: false, sizes: sample.sizes }], snapshots: [{ id: "", name: "", gpu: "", size: "" }] },
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },

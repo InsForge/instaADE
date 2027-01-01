@@ -16,6 +16,19 @@ pub struct MachineSpec {
     pub vcpus: u32,
     #[serde(rename = "memMiB")]
     pub mem_mib: u32,
+    /// None without a GPU.
+    #[serde(flatten)]
+    pub gpu: Option<GpuSpec>,
+}
+
+/// The GPUs of a sandbox. Each type brings its own vCPUs and memory, which cannot change.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GpuSpec {
+    /// Such as `t4`.
+    #[serde(rename = "gpuType")]
+    pub kind: String,
+    #[serde(rename = "gpus")]
+    pub count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -62,6 +75,9 @@ pub const MAC_TEMPLATE: &str = "macos";
 /// The same for Windows.
 pub const WINDOWS_TEMPLATE: &str = "windows";
 
+/// How the ids of the templates start whose GPUs are not shared.
+pub const GPU_METAL_TEMPLATE: &str = "gpu-metal";
+
 /// What a sandbox runs, as far as the app tells them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -90,14 +106,21 @@ impl Machine {
         self.os() == Os::Mac
     }
 
-    /// The Mac waits in line for a free Mac. It is `stopped` until it gets one.
-    pub fn waits_for_mac(&self) -> bool {
-        self.is_mac() && self.mac.queue.is_some() && self.state != "running"
+    /// It waits in line for a free Mac or GPU. It is `stopped` until it gets one.
+    pub fn waits_in_line(&self) -> bool {
+        self.mac.queue.is_some() && self.state != "running"
+    }
+
+    /// A GPU sandbox that has the whole GPU, whose memory cannot be saved: it stops in place of
+    /// pausing, also when idle.
+    pub fn is_gpu_metal(&self) -> bool {
+        self.spec.gpu.is_some() && self.template.id.starts_with(GPU_METAL_TEMPLATE)
     }
 }
 
-/// What the API says only of a macOS sandbox, or means only there. A field that does not read
-/// counts as absent, so that no Mac can keep the list of sandboxes from loading.
+/// What the API says only of a macOS sandbox, or means only there. GPU sandboxes share `queue`
+/// and `last_error`. A field that does not read counts as absent, so that no Mac can keep the
+/// list of sandboxes from loading.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MacFields {
@@ -165,7 +188,7 @@ pub struct MacLease {
     pub minute_usd: Option<f64>,
 }
 
-/// A Mac's place in the line for a free Mac.
+/// A place in the line for a free Mac or GPU.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MacQueue {
@@ -291,6 +314,26 @@ pub struct Template {
     /// What the Windows license costs, on top of vCPU and memory.
     #[serde(rename = "licenseVCPUHourUSD", default, deserialize_with = "lenient")]
     pub license_vcpu_hour_usd: Option<f64>,
+    /// The GPUs a sandbox of it can have. Only GPU templates have some.
+    #[serde(default, deserialize_with = "lenient")]
+    pub gpu_types: Option<Vec<GpuType>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuType {
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The sizes a sandbox with one GPU can have. With more GPUs, as many times that.
+    pub sizes: Vec<TemplateSpec>,
+    /// How many GPUs a sandbox can have.
+    pub counts: Vec<u32>,
+    /// Of each GPU, on top of vCPU and memory.
+    #[serde(rename = "hourUSD", default)]
+    pub hour_usd: Option<f64>,
+    /// A create that names only the GPU gets this template.
+    #[serde(default)]
+    pub default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -352,9 +395,13 @@ pub struct CreateMachineRequest {
     /// Environment variables of every command and login shell on the sandbox.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// How a Mac is paid, and whether it waits in line for one. Empty for any other sandbox.
+    /// The GPU type, such as `t4`, or `t4:2` for two.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    /// How a Mac is paid, and whether a Mac or GPU sandbox waits in line for one. Empty for any
+    /// other sandbox.
     #[serde(flatten)]
-    pub mac: StartMacRequest,
+    pub start: StartRequest,
 }
 
 /// How the user pays for a Mac.
@@ -366,27 +413,42 @@ pub enum MacBilling {
     Minimum,
 }
 
-/// Body of a Mac's start, and its part of a create. The server refuses a create that names no
-/// billing, or both. A start may name none while the Mac keeps what it has.
+/// Body of a start, and its part of a create. Only a Mac's names a billing: the server refuses
+/// its create with none, or both. A start may name none while the Mac keeps what it has.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StartMacRequest {
+pub struct StartRequest {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mac_per_minute: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub accept_minimum_lease: bool,
-    /// Waits in line when no Mac is free, and starts by itself. Only with `Me::mac_queue`.
+    /// Waits in line when no Mac or GPU is free, and starts by itself. For a Mac only with
+    /// `Me::mac_queue`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueueRequest>,
 }
 
-/// The server's defaults: wait up to 7 days, then start.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct QueueRequest {}
+#[serde(rename_all = "camelCase")]
+pub struct QueueRequest {
+    /// None: the server's default, which is 7 days for a Mac and an hour for a GPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_wait_seconds: Option<u32>,
+}
 
-impl StartMacRequest {
-    pub fn new(billing: Option<MacBilling>, queue: bool) -> Self {
-        StartMacRequest {
+impl StartRequest {
+    /// Of a GPU sandbox. It waits for a GPU as long as the server lets it: 24 hours.
+    pub fn gpu() -> Self {
+        StartRequest {
+            queue: Some(QueueRequest {
+                max_wait_seconds: Some(86_400),
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn mac(billing: Option<MacBilling>, queue: bool) -> Self {
+        StartRequest {
             mac_per_minute: billing == Some(MacBilling::PerMinute),
             accept_minimum_lease: billing == Some(MacBilling::Minimum),
             queue: queue.then(QueueRequest::default),

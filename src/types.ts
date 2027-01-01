@@ -68,9 +68,23 @@ export interface SandboxView {
   mac: MacView | null;
   /** A Windows sandbox: everything of a Linux one, its own sizes, and a desktop. */
   windows: boolean;
+  /** What only a Linux sandbox with a GPU has. Its size cannot change. */
+  gpu: GpuView | null;
 }
 
 /** perMinute: no minimum. minimum: cheaper by the hour, paid for at least 24 hours. */
+/** A sandbox's GPU and its place in line (Rust: `sandbox::view::GpuView`). */
+export interface GpuView {
+  /** Such as "T4", or "2 × T4". */
+  name: string;
+  /** It stops in place of pausing, also when idle. */
+  stops: boolean;
+  /** Set while it waits in line for a free GPU. position: 1 is next; null when not known. */
+  queue: { position: number | null } | null;
+  /** Its last wait in line ended with no GPU. */
+  queueExpired: boolean;
+}
+
 export type MacBilling = "perMinute" | "minimum";
 
 /** A macOS sandbox's lease, schedule and place in line (Rust: `sandbox::view::MacView`). */
@@ -103,6 +117,17 @@ export interface WindowsOffer {
   snapshots: SnapshotView[];
   /** What the license adds for each vCPU and hour, when the API tells. */
   licenseVcpuHourUsd: number | null;
+}
+
+/** What a new GPU sandbox can be (Rust: `sandbox::view::GpuOffer`). */
+export interface GpuOffer {
+  /** The plan includes GPUs. */
+  allowed: boolean;
+  /** Each GPU type with each count it can have, the cheapest first. gpu: what the create asks for,
+   * such as "t4" or "t4:2". hourUsd: of all its GPUs, on top of vCPU and memory. */
+  choices: { gpu: string; name: string; hourUsd: number; stops: boolean; sizes: SizeChoice[] }[];
+  /** gpu and size: what it was saved from. A sandbox from it keeps the GPU type. */
+  snapshots: (SnapshotView & { gpu: string; size: string })[];
 }
 
 /** A size a new Mac can have, and its prices. */
@@ -360,6 +385,8 @@ export interface AppState {
   mac: MacOffer | null;
   /** null: no Windows sandboxes to offer. */
   windows: WindowsOffer | null;
+  /** null: no GPU sandboxes to offer. */
+  gpu: GpuOffer | null;
   mcp: McpStatus;
   progress: ProgressView | null;
   oldApp: OldAppView | null;

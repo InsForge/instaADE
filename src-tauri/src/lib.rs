@@ -293,7 +293,7 @@ pub fn run() {
             commands::stop_mac,
             commands::delete_mac_at_minimum,
             commands::cancel_mac_schedule,
-            commands::leave_mac_queue,
+            commands::leave_queue,
             commands::resize,
             commands::set_auto_sleep,
             commands::orbs_set_up,

@@ -1,13 +1,13 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { cancelMacSchedule, leaveMacQueue, openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
+import { cancelMacSchedule, leaveQueue, openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
 import { copyText, isAsleep, isFree, notReady, openExternal } from "./common";
 import type { Run } from "./common";
 import { Check, ChevronDown, ChevronRight } from "./icons";
-import { canHave, desktopUrl, minimumEnd, sizesFor } from "./mac";
+import { canHave, desktopUrl, minimumEnd, sizesFor, stops, waitsInLine } from "./mac";
 import type { AdeId, AppState, SandboxView } from "./types";
 
 interface Props {
@@ -213,7 +213,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       {ade && !s.role && <Sep />}
       {mac && s.state === "running" && <Item onClick={macPower}>Stop</Item>}
       {mac && isAsleep(s) && <Item onClick={macPower}>Start</Item>}
-      {mac?.queue && <Item onClick={() => act(() => leaveMacQueue(s.id))}>Leave queue</Item>}
+      {waitsInLine(s) && <Item onClick={() => act(() => leaveQueue(s.id))}>Leave queue</Item>}
       {mac?.canCancel && <Item onClick={() => act(() => cancelMacSchedule(s.id))}>{mac.deletesAt ? "Cancel delete" : "Cancel stop"}</Item>}
       {(mac || s.windows) && s.state === "running" && (
         <Item
@@ -225,8 +225,8 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           Open desktop
         </Item>
       )}
-      {!linux ? null : s.state === "running" ? <Item onClick={() => act(() => pause(s.id))}>Pause</Item> : isAsleep(s) && <Item onClick={() => act(() => resume(s.id))}>Resume</Item>}
-      {linux && subItem("size", "Resize", s.size)}
+      {!linux ? null : s.state === "running" ? <Item onClick={() => act(() => pause(s.id))}>{stops(s) ? "Stop" : "Pause"}</Item> : isAsleep(s) && <Item onClick={() => act(() => resume(s.id))}>{stops(s) ? "Start" : "Resume"}</Item>}
+      {linux && !s.gpu && subItem("size", "Resize", s.size)}
       {sub === "size" && (
         <div role="group" aria-label="Sizes" className="menu-sub">
           <p id={hint} className="menu-hint">

@@ -60,6 +60,7 @@ pub async fn create_sandbox(
     ade: Option<Ade>,
     mac: Option<CreateMac>,
     windows: Option<bool>,
+    gpu: Option<String>,
 ) -> Res<()> {
     core.inner()
         .clone()
@@ -72,6 +73,7 @@ pub async fn create_sandbox(
             ade,
             mac,
             windows: windows.unwrap_or(false),
+            gpu,
         })
         .await
 }
@@ -214,10 +216,10 @@ pub async fn cancel_mac_schedule(core: Shared<'_>, id: String) -> Res<()> {
     core.inner().clone().cancel_scheduled(&id).await
 }
 
-/// Takes a Mac out of the line for a free one.
+/// Takes a Mac or GPU sandbox out of the line for a free one.
 #[tauri::command]
-pub async fn leave_mac_queue(core: Shared<'_>, id: String) -> Res<()> {
-    core.inner().clone().leave_mac_queue(&id).await
+pub async fn leave_queue(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().leave_queue(&id).await
 }
 
 #[tauri::command]

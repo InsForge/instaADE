@@ -26,7 +26,7 @@ The UI never calls the instabox API itself. Every action on a sandbox, the accou
 3. UI changes reload at once. Rust changes rebuild and restart the app.
 
 - On a Mac with a notch, a full menu bar hides the icon behind the notch. Make room in the menu bar, or use the popover that opens on launch.
-- `bun run dev` shows the popover with sample data at `http://localhost:1420`. `?macs=on` adds macOS and Windows sandboxes to it.
+- `bun run dev` shows the popover with sample data at `http://localhost:1420`. `?macs=on` adds macOS, Windows and GPU sandboxes to it.
 - `INSTABOX_API_URL` points the app at another API. `INSTABOX_API_KEY` signs in with an API key instead of the browser.
 
 ## Before a pull request

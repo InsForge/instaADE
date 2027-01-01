@@ -95,6 +95,15 @@ On a [Windows sandbox](windows.md), whose shell is Git Bash:
 - The idle check is `src-tauri/assets/t3-probe-windows`, as Windows has no python3. InstaADE runs it before it updates T3. Auto sleep does not ask it.
 - T3 works in `~/workspace`.
 
+### On a GPU sandbox
+
+Most [GPU sandboxes](gpus.md) have no systemd and an empty `/etc/machine-id`. There, a small script (`src-tauri/assets/no-systemd.sh`) takes systemd's place for T3 and Paseo:
+
+- It installs the same service file, and a hook in `/usr/local/lib/instabox/data-init.d` that instabox runs at each boot. The hook runs the service and starts it again when it fails.
+- Each start writes an id made from the sandbox's own to `/etc/machine-id`, which T3's folder is named after, so a sandbox made from a snapshot gets a T3 of its own.
+
+On any other Linux sandbox the script does nothing.
+
 ### Local proxy
 
 T3 Code keeps a WebSocket open to the sandbox's published port, and instabox counts an open connection to a published port as use, so a sandbox with T3 Code open never sleeps. The local proxy fixes this. It is on by default for the T3 Code versions it was tried with. InstaADE started with `INSTAADE_T3_PROXY=0` in its environment runs no proxy and pairs as before.

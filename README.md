@@ -54,6 +54,7 @@ You need macOS, Windows (x64), or Linux (x64 or arm64), an [instabox](https://in
 
 - Create a sandbox or connect one you already have
 - Create [macOS](docs/macs.md) and [Windows](docs/windows.md) sandboxes too, and use them in T3 Code or over SSH
+- Create [GPU](docs/gpus.md) sandboxes, and wait in line when no GPU is free
 - **Install** or **Open in** your ADE on each sandbox, and use several ADEs on one sandbox
 - Sandboxes sleep when idle, also with cmux, Orca, Paseo or Rex open, and stay awake while an agent works
 - Pause, resume, resize and set auto sleep

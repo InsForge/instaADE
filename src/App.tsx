@@ -8,8 +8,8 @@ import type { AgentCache, OnAgentStatus } from "./common";
 import Details from "./Details";
 import ErrorNotice from "./ErrorNotice";
 import AppBackground from "./hero/AppBackground";
-import { AppleMark, Back, WindowsMark } from "./icons";
-import { minimumEnd } from "./mac";
+import { Back, SystemMark } from "./icons";
+import { minimumEnd, systemOf } from "./mac";
 import MacDialog from "./MacDialog";
 import type { MacAsk } from "./MacDialog";
 import MainHeader from "./MainHeader";
@@ -337,7 +337,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         <button className="icon-btn hd" aria-label="Back to sandboxes" onClick={back}>
           <Back />
         </button>
-        {sandbox?.mac ? <AppleMark size={13} /> : sandbox?.windows && <WindowsMark size={13} />}
+        {sandbox && <SystemMark system={systemOf(sandbox)} size={13} />}
         <span className="top-title">{title}</span>
       </header>
     );

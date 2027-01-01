@@ -3,7 +3,7 @@
 
 use crate::ade::{Ade, SETUP_EXIT_BUSY, parse_probe};
 use crate::api::{
-    Action, Client, ExecRequest, MacBilling, PatchResult, StartMacRequest, UpdateMachineRequest,
+    Action, Client, ExecRequest, MacBilling, PatchResult, StartRequest, UpdateMachineRequest,
 };
 use crate::sandbox::connect::{SETUP_TIMEOUT_SECS, setup_failure};
 use crate::sandbox::sync::{SyncOutcome, sync};
@@ -63,15 +63,15 @@ pub async fn start_mac(
     billing: Option<MacBilling>,
     queue: bool,
 ) -> Result<bool, SandboxError> {
-    let req = StartMacRequest::new(billing, queue);
+    let req = StartRequest::mac(billing, queue);
     let key = new_key();
-    let op = retry_transient(|| client.start_mac(id, &req, &key)).await?;
+    let op = retry_transient(|| client.start(id, &req, &key)).await?;
     let m = wait_op(client, &op, MAC_WAIT).await?;
-    Ok(!m.waits_for_mac())
+    Ok(!m.waits_in_line())
 }
 
-/// Stops a Mac. Inside its 24-hour minimum the stop is scheduled for the end of it, unless
-/// `now`.
+/// Stops a Mac, or a GPU sandbox that cannot pause. Inside a Mac's 24-hour minimum the stop is
+/// scheduled for the end of it, unless `now`.
 pub async fn stop_mac(client: &Client, id: &str, now: bool) -> Result<(), SandboxError> {
     let key = new_key();
     let op = retry_transient(|| client.stop_mac(id, now, &key)).await?;
@@ -87,14 +87,14 @@ pub async fn cancel_scheduled(client: &Client, id: &str) -> Result<(), SandboxEr
     patch_and_wait(client, id, &req).await
 }
 
-/// Takes a Mac out of the line for a free one. The server deletes a Mac whose create waited,
-/// and leaves one whose start waited stopped.
+/// Takes a Mac or GPU sandbox out of the line for a free one. The server deletes one whose
+/// create waited, unless it came from a snapshot, and leaves one whose start waited stopped.
 pub async fn leave_queue(client: &Client, id: &str) -> Result<(), SandboxError> {
     let Some(entry) = client.machine(id).await?.mac.queue else {
         return Ok(());
     };
     let key = new_key();
-    retry_transient(|| client.leave_mac_queue(&entry.id, &key)).await?;
+    retry_transient(|| client.leave_queue(&entry.id, &key)).await?;
     Ok(())
 }
 
@@ -583,10 +583,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mac_leaves_the_line_by_its_entry_and_one_out_of_line_asks_nothing() {
-        for (extra, left) in [
-            (serde_json::json!({"queue": {"id": "q1"}}), 1),
-            (serde_json::json!({}), 0),
+    async fn a_sandbox_leaves_its_line_by_its_entry_and_one_out_of_line_asks_nothing() {
+        for (extra, line, left) in [
+            (
+                serde_json::json!({"queue": {"id": "q1"}}),
+                "mac-queue/q1",
+                1,
+            ),
+            (
+                serde_json::json!({"queue": {"id": "gq_1"}}),
+                "gpu-queue/gq_1",
+                1,
+            ),
+            (serde_json::json!({}), "mac-queue/q1", 0),
         ] {
             let server = MockServer::start().await;
             mount(
@@ -597,7 +606,7 @@ mod tests {
             )
             .await;
             Mock::given(method("DELETE"))
-                .and(path("/v1/mac-queue/q1"))
+                .and(path(format!("/v1/{line}")))
                 .respond_with(ResponseTemplate::new(204))
                 .expect(left)
                 .mount(&server)
@@ -613,7 +622,7 @@ mod tests {
             (serde_json::json!({}), SandboxError::MacStopped),
             (
                 serde_json::json!({"queue": {"id": "q1"}}),
-                SandboxError::MacWaiting,
+                SandboxError::InLine,
             ),
         ] {
             let server = MockServer::start().await;
@@ -631,6 +640,41 @@ mod tests {
                 .await;
             let e = ensure_running(&client(&server), "m1").await.unwrap_err();
             assert_eq!(e, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_gpu_sandbox_starts_in_line() {
+        for (queue, want) in [
+            (serde_json::json!(null), None),
+            (
+                serde_json::json!({"id": "gq_1"}),
+                Some(SandboxError::InLine),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let mut m = machine("stopped", false, serde_json::json!({}));
+            m["spec"]["gpus"] = 1.into();
+            m["spec"]["gpuType"] = "t4".into();
+            let found = ResponseTemplate::new(200).set_body_json(&m);
+            mount(&server, "GET", "/v1/machines/m1", found).await;
+            if want.is_none() {
+                m["state"] = "running".into();
+            }
+            m["queue"] = queue;
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/start"))
+                .and(body_json(
+                    serde_json::json!({"queue": {"maxWaitSeconds": 86400}}),
+                ))
+                .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                    "id": "op1", "machineId": "m1", "type": "start", "state": "succeeded",
+                    "error": null, "machine": m
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(ensure_running(&client(&server), "m1").await.err(), want);
         }
     }
 

@@ -332,8 +332,8 @@ impl Client {
         self.call(r).await
     }
 
-    /// Starts a stopped Mac, which the plain start refuses once its lease ended.
-    pub async fn start_mac(&self, id: &str, req: &StartMacRequest, key: &str) -> Result<Operation> {
+    /// Starts a stopped sandbox. A Mac and a GPU sandbox say more in `req`.
+    pub async fn start(&self, id: &str, req: &StartRequest, key: &str) -> Result<Operation> {
         let mut r = Req::new(Method::POST, &["v1", "machines", id, "start"]).json(req);
         r.idempotency_key = Some(key);
         self.call(r).await
@@ -352,9 +352,15 @@ impl Client {
         self.call(r).await
     }
 
-    /// Takes entry `id` out of the line for a Mac. An entry that is already gone counts as left.
-    pub async fn leave_mac_queue(&self, id: &str, key: &str) -> Result<()> {
-        let mut r = Req::new(Method::DELETE, &["v1", "mac-queue", id]);
+    /// Takes entry `id` out of the line for a Mac or a GPU. An entry that is already gone counts
+    /// as left.
+    pub async fn leave_queue(&self, id: &str, key: &str) -> Result<()> {
+        let line = if id.starts_with("gq_") {
+            "gpu-queue"
+        } else {
+            "mac-queue"
+        };
+        let mut r = Req::new(Method::DELETE, &["v1", line, id]);
         r.idempotency_key = Some(key);
         match self.send(r).await {
             Ok(_) => Ok(()),

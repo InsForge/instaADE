@@ -856,7 +856,11 @@ mod tests {
     }
 
     fn spec(vcpus: u32, mem_mib: u32) -> MachineSpec {
-        MachineSpec { vcpus, mem_mib }
+        MachineSpec {
+            vcpus,
+            mem_mib,
+            gpu: None,
+        }
     }
 
     fn pro() -> Vec<MachineSpec> {
@@ -3122,6 +3126,7 @@ esac
         let orb = MachineSpec {
             vcpus: 4,
             mem_mib: 8192,
+            gpu: None,
         };
         let script = fake.join("install.sh");
         let body = install_script_with("https://api.instabox.sh", &orb, ("9.9.9", known));
@@ -3257,6 +3262,7 @@ esac
         let orb = MachineSpec {
             vcpus: 4,
             mem_mib: 8192,
+            gpu: None,
         };
         let body = install_script_with("https://api.instabox.sh", &orb, ("9.9.9", "x"));
         let out = Command::new("bash")

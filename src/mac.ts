@@ -1,16 +1,25 @@
 import type { AdeId, AppState, MacOffer, MacView, SandboxView } from "./types";
 
-/** The ADEs a Mac or a Windows sandbox can have so far (Rust: `app::runs_on`). */
-export const runsOffLinux = (ade: AdeId) => ade === "t3";
+/** What a sandbox runs on, as the user picks it for a new one. */
+export type System = "linux" | "gpu" | "windows" | "mac";
 
-/** True when the sandbox can have the ADE: a Linux sandbox any, the others only some. */
-export const canHave = (s: SandboxView, ade: AdeId) => (!s.mac && !s.windows) || runsOffLinux(ade);
+export const systemOf = (s: SandboxView): System => (s.mac ? "mac" : s.windows ? "windows" : s.gpu ? "gpu" : "linux");
+
+/** The ADEs a sandbox of the system can have so far (Rust: `app::runs_on`). */
+export const runsOn = (system: System, ade: AdeId) =>
+  system === "linux" || (system === "gpu" ? ade !== "paradev" && ade !== "rex" : ade === "t3");
+
+/** True when the sandbox can have the ADE. */
+export const canHave = (s: SandboxView, ade: AdeId) => runsOn(systemOf(s), ade);
 
 /** The sizes the sandbox can change to. */
 export const sizesFor = (state: AppState, s: SandboxView) => (s.windows ? (state.windows?.sizes ?? []) : state.sizes);
 
-/** True while the Mac waits in line for a free one. It starts by itself, so it has no Start. */
-export const waitsForMac = (s: SandboxView) => !!s.mac?.queue;
+/** True while it waits in line for a free Mac or GPU. It starts by itself, so it has no Start. */
+export const waitsInLine = (s: SandboxView) => !!(s.mac ?? s.gpu)?.queue;
+
+/** It stops and starts: a Mac, and a GPU sandbox that cannot pause. The others pause and resume. */
+export const stops = (s: SandboxView) => !!s.mac || !!s.gpu?.stops;
 
 /** The end of the 24-hour minimum the Mac is in, or null: until then a stop or delete saves nothing. */
 export const minimumEnd = (s: SandboxView): string | null => {
@@ -40,12 +49,13 @@ export function billingText(m: MacView): string {
   return m.minimumEndsAt ? `${rate} · minimum ends ${clock(m.minimumEndsAt)}` : rate;
 }
 
-/** What a Mac's row says of its line, its schedule or its lost place in line; null: nothing. */
-export function macLine(m: MacView): string | null {
-  if (m.queue) return m.queue.position === null ? "Starts by itself" : `#${m.queue.position} in line · starts by itself`;
-  if (m.deletesAt) return `Deletes ${when(m.deletesAt)}`;
-  if (m.stopsAt) return `Stops ${when(m.stopsAt)}`;
-  if (m.queueExpired) return "No Mac came free. Start it to wait in line again.";
+/** What its row says of its line, a Mac's schedule or its lost place in line; null: nothing. */
+export function statusLine(s: SandboxView): string | null {
+  const waits = s.mac ?? s.gpu;
+  if (waits?.queue) return waits.queue.position === null ? "Starts by itself" : `#${waits.queue.position} in line · starts by itself`;
+  if (s.mac?.deletesAt) return `Deletes ${when(s.mac.deletesAt)}`;
+  if (s.mac?.stopsAt) return `Stops ${when(s.mac.stopsAt)}`;
+  if (waits?.queueExpired) return `No ${s.mac ? "Mac" : "GPU"} came free. ${stops(s) ? "Start" : "Resume"} it to wait in line again.`;
   return null;
 }
 

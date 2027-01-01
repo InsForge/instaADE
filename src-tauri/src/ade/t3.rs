@@ -112,6 +112,12 @@ const WINDOWS_PROBE: &str = include_str!("../../assets/t3-probe-windows");
 
 const PROBE_EOF: &str = "INSTABOX_PROBE_EOF";
 
+/// A GPU sandbox on a cloud VM (gVisor) has no systemd. There, this gives the script after it a
+/// `systemctl` of its own: `enable` writes a hook that instabox runs at each boot, which reads
+/// the unit, runs it and starts it again when it fails. The hook also gives the sandbox the
+/// `/etc/machine-id` it lacks, another one in each sandbox made from its snapshot.
+pub const NO_SYSTEMD: &str = include_str!("../../assets/no-systemd.sh");
+
 /// The preload `t3 serve` loads through NODE_OPTIONS, written to the sandbox by the setup. The
 /// instabox port proxy sends `Host: 127.0.0.1:3774` and the public host in `X-Forwarded-Host`;
 /// T3 checks DPoP proofs against a URL built from Host, so this puts the public host back in
@@ -130,7 +136,8 @@ pub const PAIR_SCRIPT: &str =
 pub const VERSION_SCRIPT: &str = r#"t3 --version 2>/dev/null || true; d="$HOME/.local/share/t3-instabox"; [ -f "$d/forwarded-host.cjs" ] && sed 's/^/setup /' "$d/setup" 2>/dev/null || true"#;
 // The setup script starts an inactive service and waits for it, so stop it first.
 // launchd ends the agent in the background, so the Mac's part waits until it is gone.
-pub const STOP_SCRIPT: &str = r#"if [ "$(uname -s)" = Darwin ]; then
+pub const STOP_SCRIPT: &str = concat!(
+    r#"if [ "$(uname -s)" = Darwin ]; then
   job="gui/$(id -u)/sh.instabox.t3"
   launchctl bootout "$job" 2>/dev/null
   for _ in $(seq 40); do launchctl print "$job" >/dev/null 2>&1 || break; sleep 0.5; done
@@ -141,7 +148,10 @@ if [ -n "${MSYSTEM:-}" ]; then
   schtasks /end /tn t3-instabox >/dev/null 2>&1; taskkill /f /t /im t3.exe >/dev/null 2>&1
   exit 0
 fi
-sudo systemctl stop t3-instabox; sudo systemctl reset-failed t3-instabox 2>/dev/null || true"#;
+"#,
+    include_str!("../../assets/no-systemd.sh"),
+    "sudo systemctl stop t3-instabox; sudo systemctl reset-failed t3-instabox 2>/dev/null || true"
+);
 
 /// The first T3 whose desktop app pairs with DPoP and whose server asks for it (it advertises
 /// `accessTokenRenewal`). Both changes came in this nightly, which sorts before 0.1.11.
@@ -550,7 +560,11 @@ pub fn setup_current(version_output: &str) -> bool {
 }
 
 fn service_script(os: Os) -> String {
-    service_template(os).replace("__SETUP_ID__", &setup_id_on(os))
+    let script = service_template(os).replace("__SETUP_ID__", &setup_id_on(os));
+    match os {
+        Os::Linux => format!("{NO_SYSTEMD}{script}"),
+        _ => script,
+    }
 }
 
 /// The setup of one system (`setup_script`).
@@ -811,7 +825,7 @@ mod tests {
 
     #[test]
     fn a_change_waits_for_an_idle_t3_before_anything_is_written() {
-        let s = setup_on(Os::Linux, "0.1.12");
+        let s = setup_on(Os::Linux, "0.1.12").replace(NO_SYSTEMD, "");
         let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
         // What is in place: the probe, the preload, the unit and the stamp of the server.
         let checks = [
@@ -849,7 +863,7 @@ mod tests {
         }
         // Before the check, `sudo` only unpacks the setup's new release, and files go only to
         // the staging directory.
-        let refresh = refresh_on(Os::Linux);
+        let refresh = refresh_on(Os::Linux).replace(NO_SYSTEMD, "");
         for (script, sudo) in [(&s, 2), (&refresh, 0)] {
             let before = shell_lines(
                 &script[..script
@@ -1037,6 +1051,29 @@ mod tests {
     fn a_mac_keeps_no_output_of_t3() {
         let s = refresh_on(Os::Mac);
         assert_eq!(s.matches("<string>/dev/null</string>").count(), 2);
+    }
+
+    /// Windows gets a command as one environment variable, which holds 32,767 characters.
+    #[test]
+    fn the_setup_fits_what_windows_can_run() {
+        let s = setup_script("0.1.12-nightly.20261219.1234");
+        assert!(s.len() < 32_500, "{}", s.len());
+    }
+
+    #[test]
+    fn only_linux_gets_the_stand_in_for_systemd_before_it_calls_it() {
+        for os in [Os::Mac, Os::Windows] {
+            assert!(!setup_on(os, "0.1.12").contains(NO_SYSTEMD));
+        }
+        for s in [
+            setup_on(Os::Linux, "0.1.12"),
+            refresh_on(Os::Linux),
+            STOP_SCRIPT.to_string(),
+            crate::ade::paseo::setup_script("0.17.4"),
+        ] {
+            let (before, _) = s.split_once(NO_SYSTEMD).unwrap();
+            assert!(!before.contains("systemctl"));
+        }
     }
 
     #[cfg(unix)]

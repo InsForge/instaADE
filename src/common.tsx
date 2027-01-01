@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { openUrl } from "./api";
 import type { Agent } from "./api";
-import { waitsForMac } from "./mac";
+import { stops, waitsInLine } from "./mac";
 import type { SandboxView, ViewState } from "./types";
 
 /** Runs a command; a failure shows in the app. Resolves true when the command succeeded. */
@@ -22,15 +22,15 @@ const STATE_LABEL: Record<ViewState, string> = {
 
 export const stateLabel = (s: ViewState) => STATE_LABEL[s] ?? s;
 
-/** What a Mac's state reads: it starts and stops, where a Linux sandbox wakes and pauses. */
-const MAC_LABEL: Partial<Record<ViewState, string>> = { creating: "Starting", waking: "Starting", pausing: "Stopping" };
+/** What the state of one that stops and starts reads, where the others pause and wake. */
+const STOPS_LABEL: Partial<Record<ViewState, string>> = { creating: "Starting", waking: "Starting", pausing: "Stopping" };
 
 /** The state of the sandbox in words. */
 export const sandboxLabel = (s: SandboxView) =>
-  waitsForMac(s) ? "Waiting for a Mac" : ((s.mac && MAC_LABEL[s.state]) ?? stateLabel(s.state));
+  waitsInLine(s) ? `Waiting for a ${s.mac ? "Mac" : "GPU"}` : ((stops(s) && STOPS_LABEL[s.state]) || stateLabel(s.state));
 
-/** The state its dot shows: a Mac in line is stopped, but on its way. */
-export const dotState = (s: SandboxView): ViewState => (waitsForMac(s) ? "waking" : s.state);
+/** The state its dot shows: one in line is stopped, but on its way. */
+export const dotState = (s: SandboxView): ViewState => (waitsInLine(s) ? "waking" : s.state);
 
 export const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -42,11 +42,11 @@ export const thisComputer = () => {
   return "this Mac";
 };
 
-/** It can be resumed (or, for a Mac, started). A Mac in line starts by itself. */
-export const isAsleep = (s: SandboxView) => !waitsForMac(s) && (s.state === "paused" || s.state === "stopped");
+/** It can be resumed or started. One in line starts by itself. */
+export const isAsleep = (s: SandboxView) => !waitsInLine(s) && (s.state === "paused" || s.state === "stopped");
 
-/** No ADE can be set up or opened on it now: it is busy, or a Mac that only its Start starts. */
-export const notReady = (s: SandboxView) => BUSY.includes(s.state) || (!!s.mac && s.state !== "running");
+/** No ADE can be set up or opened on it now: it is busy or in line, or a Mac that only its Start starts. */
+export const notReady = (s: SandboxView) => waitsInLine(s) || BUSY.includes(s.state) || (!!s.mac && s.state !== "running");
 
 /** The free plan fixes size and auto sleep. */
 export const isFree = (s: SandboxView, tier: string) => s.free || tier === "free";

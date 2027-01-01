@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, MacView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, GpuView, MacView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -300,7 +300,7 @@ async function previewOrbsRemove() {
 // After the constants above: the sample state needs them.
 state = seededOrbs(state);
 
-// ---- Macs: `?macs=on` shows them and a Windows sandbox in the list, on a plan that has them ----
+// ---- Macs: `?macs=on` shows them, a Windows and GPU sandboxes in the list, on a plan that has them ----
 
 const hoursAhead = (n: number) => new Date(Date.now() + n * 3_600_000).toISOString();
 const PER_MINUTE: MacView = {
@@ -325,6 +325,20 @@ function macSandbox(id: string, name: string, sandboxState: SandboxView["state"]
     connected: t3, ades: t3 ? ["t3"] : [], t3Version: t3 ? fixture.t3 : null };
 }
 
+const T4 = fixture.gpu.choices[0];
+const GPUS = { ...fixture.gpu, allowed: true, choices: [T4, { ...T4, gpu: "rtx4090", name: "RTX 4090", hourUsd: 0.59, stops: true, sizes: [{ vcpus: 12, memMiB: 24576, label: "12 vCPU / 24 GB" }] }, ...fixture.gpu.choices.slice(1)] };
+
+/** The GPU part of a sandbox with the `gpu` of a choice. */
+function gpuView(gpu: unknown): GpuView | null {
+  const choice = GPUS.choices.find((c) => c.gpu === gpu);
+  return choice ? { name: choice.name, stops: choice.stops, queue: null, queueExpired: false } : null;
+}
+
+function gpuSandbox(id: string, name: string, gpu: string, over: Partial<SandboxView>, view: Partial<GpuView> = {}): SandboxView {
+  const { label } = GPUS.choices.find((c) => c.gpu === gpu)!.sizes[0];
+  return { ...macSandbox(id, name, "running", PER_MINUTE, true), size: label, mac: null, gpu: { ...gpuView(gpu)!, ...view }, ...over };
+}
+
 function seededMacs(s: AppState): AppState {
   if (query?.get("macs") !== "on" || !s.mac) return s;
   const macs = [
@@ -333,8 +347,10 @@ function seededMacs(s: AppState): AppState {
     macSandbox("preview-mac-3", "mac-3", "stopped", { ...PER_MINUTE, queue: { position: 2 } }),
     macSandbox("preview-mac-4", "mac-xcode", "stopped", { ...PER_MINUTE, billing: "minimum", minuteUsd: null, needsBilling: true }, true),
     { ...macSandbox("preview-win-1", "win-1", "running", PER_MINUTE, true), size: "4 vCPU / 8 GB", mac: null, windows: true },
+    gpuSandbox("preview-gpu-1", "gpu-1", "t4", {}),
+    gpuSandbox("preview-gpu-2", "gpu-2", "rtx4090", { state: "stopped", connected: false, ades: [] }, { queue: { position: 1 } }),
   ];
-  return { ...s, tier: "pro", mac: { ...s.mac, allowed: true }, windows: s.windows && { ...s.windows, allowed: true }, sandboxes: [...s.sandboxes.slice(0, 1), ...macs, ...s.sandboxes.slice(1)] };
+  return { ...s, tier: "pro", mac: { ...s.mac, allowed: true }, windows: s.windows && { ...s.windows, allowed: true }, gpu: GPUS, sandboxes: [...s.sandboxes.slice(0, 1), ...macs, ...s.sandboxes.slice(1)] };
 }
 
 state = seededMacs(state);
@@ -364,7 +380,7 @@ async function previewCreate(args: Record<string, unknown>) {
   const id = `preview-new-${++made}`;
   const size = `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB`;
   const mac = args.mac ? lease(Number(args.vcpus) >= 12 ? "Mac Large" : "Mac", (args.mac as { billing: string }).billing) : null;
-  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, mac, windows: !!args.windows, connected: false, ades: [], t3Version: null };
+  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, mac, windows: !!args.windows, gpu: gpuView(args.gpu), connected: false, ades: [], t3Version: null };
   state = { ...state, sandboxes: [...state.sandboxes, sandbox as SandboxView] };
   step({ machineId: id });
   await wait();
@@ -433,7 +449,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
       if (org) state = { ...state, orgId: org.id, tier: org.tier };
       break;
     }
-    case "pause": patchSandbox({ state: "paused" }); break;
+    case "pause": patchSandbox({ state: state.sandboxes.find((s) => s.id === args.id)?.gpu?.stops ? "stopped" : "paused" }); break;
     case "resume": patchSandbox({ state: "running" }); break;
     case "start_mac": {
       const id = String(args.id);
@@ -454,7 +470,12 @@ export async function invokePreview(command: string, args: Record<string, unknow
       break;
     }
     case "cancel_mac_schedule": setMac(String(args.id), { stopsAt: null, deletesAt: null, canCancel: false }); break;
-    case "leave_mac_queue": setMac(String(args.id), { queue: null }); break;
+    case "leave_queue": {
+      const gpu = state.sandboxes.find((s) => s.id === args.id)?.gpu;
+      if (gpu) patchSandbox({ gpu: { ...gpu, queue: null } });
+      else setMac(String(args.id), { queue: null });
+      break;
+    }
     case "create_sandbox": return previewCreate(args);
     case "connect_sandbox": {
       const sandbox = state.sandboxes.find((s) => s.id === args.id);
