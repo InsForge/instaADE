@@ -10,7 +10,7 @@ use tauri::{AppHandle, LogicalPosition, Manager, Rect, WebviewWindow, Window};
 
 use crate::ade::{Ade, Open};
 use crate::app::{AppState, Core};
-use crate::sandbox::view::{SandboxView, ViewState};
+use crate::sandbox::view::{MacView, SandboxView, ViewState};
 
 const TRAY_ID: &str = "main";
 pub const MAIN_WINDOW: &str = "main";
@@ -26,11 +26,26 @@ pub struct TrayRow {
     pub action: Option<TrayAction>,
 }
 
-/// The Pause or Resume item of a row.
+/// The power item of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Pause,
     Resume,
+    /// A Mac stops and starts; it cannot pause.
+    StopMac,
+    StartMac,
+}
+
+/// A Mac's power item. None when the popover must ask first: inside a 24-hour minimum (now, or
+/// at the end of it?), and for a start that must name how it is paid.
+fn mac_action(state: ViewState, mac: &MacView) -> Option<TrayAction> {
+    match state {
+        ViewState::Running if mac.minimum_ends_at.is_none() => Some(TrayAction::StopMac),
+        ViewState::Stopped if mac.queue.is_none() && !mac.needs_billing => {
+            Some(TrayAction::StartMac)
+        }
+        _ => None,
+    }
 }
 
 /// The row title: a filled dot for a sandbox that is up or changing, an empty one for a
@@ -80,6 +95,7 @@ pub fn tray_rows(state: &AppState) -> Vec<TrayRow> {
             connected: open_target(s).1,
             ade: open_target(s).0,
             action: match s.state {
+                state if s.mac.is_some() => s.mac.as_ref().and_then(|m| mac_action(state, m)),
                 ViewState::Running => Some(TrayAction::Pause),
                 ViewState::Paused | ViewState::Stopped => Some(TrayAction::Resume),
                 _ => None,
@@ -379,6 +395,12 @@ fn build_menu(app: &AppHandle, rows: &[TrayRow]) -> tauri::Result<Menu<tauri::Wr
             Some(TrayAction::Resume) => {
                 sub.append(&item(app, format!("resume:{}", r.id), "Resume")?)?
             }
+            Some(TrayAction::StopMac) => {
+                sub.append(&item(app, format!("stopMac:{}", r.id), "Stop")?)?
+            }
+            Some(TrayAction::StartMac) => {
+                sub.append(&item(app, format!("startMac:{}", r.id), "Start")?)?
+            }
             None => {}
         }
         sub.append(&item(
@@ -408,6 +430,9 @@ pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, show: impl 
     let opened = match verb {
         "pause" => core.pause(sandbox).await.map(|()| false),
         "resume" => core.resume(sandbox).await.map(|()| false),
+        // Without `now`: should a 24-hour minimum run after all, the stop waits for its end.
+        "stopMac" => core.stop_mac(sandbox, false).await.map(|()| false),
+        "startMac" => core.start_mac(sandbox, None).await.map(|()| false),
         "open" => core.open_in_ade(sandbox, None).await.map(|()| true),
         _ => Ok(false),
     };
@@ -519,7 +544,51 @@ mod tests {
             update_pending: false,
             desktop_behind: false,
             role: None,
+            mac: None,
         }
+    }
+
+    /// The tray cannot ask, so it has no stop or start that needs an answer about billing.
+    #[test]
+    fn the_tray_stops_and_starts_only_a_mac_whose_billing_is_settled() {
+        let mac = MacView {
+            size_name: "Mac",
+            billing: crate::api::MacBilling::PerMinute,
+            hour_usd: None,
+            minute_usd: Some(0.02),
+            minimum_ends_at: None,
+            stops_at: None,
+            deletes_at: None,
+            can_cancel: false,
+            queue: None,
+            queue_expired: false,
+            needs_billing: false,
+        };
+        let action = |state, patch: fn(&mut MacView)| {
+            let mut m = mac.clone();
+            patch(&mut m);
+            mac_action(state, &m)
+        };
+        assert_eq!(
+            action(ViewState::Running, |_| {}),
+            Some(TrayAction::StopMac)
+        );
+        assert_eq!(
+            action(ViewState::Stopped, |_| {}),
+            Some(TrayAction::StartMac)
+        );
+        assert_eq!(
+            action(ViewState::Running, |m| m.minimum_ends_at =
+                Some(chrono::Utc::now())),
+            None
+        );
+        assert_eq!(action(ViewState::Stopped, |m| m.needs_billing = true), None);
+        assert_eq!(
+            action(ViewState::Stopped, |m| m.queue =
+                Some(crate::sandbox::view::MacQueueView { position: None })),
+            None
+        );
+        assert_eq!(action(ViewState::Creating, |_| {}), None);
     }
 
     #[test]

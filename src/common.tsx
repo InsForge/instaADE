@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { openUrl } from "./api";
 import type { Agent } from "./api";
+import { waitsForMac } from "./mac";
 import type { SandboxView, ViewState } from "./types";
 
 /** Runs a command; a failure shows in the app. Resolves true when the command succeeded. */
@@ -21,6 +22,16 @@ const STATE_LABEL: Record<ViewState, string> = {
 
 export const stateLabel = (s: ViewState) => STATE_LABEL[s] ?? s;
 
+/** What a Mac's state reads: it starts and stops, where a Linux sandbox wakes and pauses. */
+const MAC_LABEL: Partial<Record<ViewState, string>> = { creating: "Starting", waking: "Starting", pausing: "Stopping" };
+
+/** The state of the sandbox in words. */
+export const sandboxLabel = (s: SandboxView) =>
+  waitsForMac(s) ? "Waiting for a Mac" : ((s.mac && MAC_LABEL[s.state]) ?? stateLabel(s.state));
+
+/** The state its dot shows: a Mac in line is stopped, but on its way. */
+export const dotState = (s: SandboxView): ViewState => (waitsForMac(s) ? "waking" : s.state);
+
 export const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** What the UI calls the computer it runs on: "this PC" on Windows, "this computer" on Linux, else "this Mac". */
@@ -31,7 +42,11 @@ export const thisComputer = () => {
   return "this Mac";
 };
 
-export const isAsleep = (s: SandboxView) => s.state === "paused" || s.state === "stopped";
+/** It can be resumed (or, for a Mac, started). A Mac in line starts by itself. */
+export const isAsleep = (s: SandboxView) => !waitsForMac(s) && (s.state === "paused" || s.state === "stopped");
+
+/** No ADE can be set up or opened on it now: it is busy, or a Mac that only its Start starts. */
+export const notReady = (s: SandboxView) => BUSY.includes(s.state) || (!!s.mac && s.state !== "running");
 
 /** The free plan fixes size and auto sleep. */
 export const isFree = (s: SandboxView, tier: string) => s.free || tier === "free";

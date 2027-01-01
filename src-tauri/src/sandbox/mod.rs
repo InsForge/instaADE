@@ -32,6 +32,12 @@ pub enum SandboxError {
     NewerThanDesktop(Ade),
     /// The ADE installs nothing on the sandbox, so there is nothing to set up again.
     NoReinstall(Ade),
+    /// A Mac starts only when the user starts it: each start leases a Mac, which costs money.
+    MacStopped,
+    /// No Mac is free, so the sandbox waits in line for one and starts by itself.
+    MacWaiting,
+    /// The ADE is not set up on macOS sandboxes yet.
+    NotOnMac(Ade),
     Api(api::Error),
 }
 
@@ -67,6 +73,14 @@ impl fmt::Display for SandboxError {
                     ade.name()
                 )
             }
+            SandboxError::MacStopped => write!(f, "This Mac is stopped. Start it first."),
+            SandboxError::MacWaiting => write!(
+                f,
+                "No Mac is free right now. This one is in line and starts by itself."
+            ),
+            SandboxError::NotOnMac(ade) => {
+                write!(f, "{} is not available on Macs yet", ade.name())
+            }
             SandboxError::Api(e) if e.is_network() => f.write_str(crate::errors::NO_CONNECTION),
             SandboxError::Api(e) => write!(f, "{}", e.message),
         }
@@ -90,6 +104,8 @@ const RETRY_PAUSE: Duration = if cfg!(test) {
 const MUTATE_ATTEMPTS: usize = 3;
 pub const CREATE_WAIT: Duration = Duration::from_secs(600);
 pub const WAKE_WAIT: Duration = Duration::from_secs(300);
+/// A Mac's disk is copied to the Mac it gets, which can take several minutes.
+pub const MAC_WAIT: Duration = Duration::from_secs(1800);
 
 pub(crate) fn new_key() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -201,11 +217,14 @@ async fn wait_state_running(client: &Client, id: &str) -> Result<Machine, Sandbo
 }
 
 /// Returns the machine once it is running. Wakes a suspended machine, starts a
-/// stopped one, and waits out one that is already on its way up.
+/// stopped one, and waits out one that is already on its way up. It never starts a stopped
+/// Mac, as that leases one: only the user's own Start does (`lifecycle::start_mac`).
 pub async fn ensure_running(client: &Client, id: &str) -> Result<Machine, SandboxError> {
     let machine = client.machine(id).await?;
     let action = match machine.state.as_str() {
         "running" => return Ok(machine),
+        "stopped" | "stopping" if machine.waits_for_mac() => return Err(SandboxError::MacWaiting),
+        "stopped" | "stopping" if machine.is_mac() => return Err(SandboxError::MacStopped),
         "suspended" | "suspending" => Action::Resume,
         "stopped" | "stopping" => Action::Start,
         "creating" | "starting" | "resuming" => return wait_state_running(client, id).await,

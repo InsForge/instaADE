@@ -74,6 +74,17 @@ An older setup refuses a DPoP pairing. T3 Code pairs with DPoP only when both th
 
 T3 Code keeps a sandbox you delete in InstaADE, keeps trying to reach it, and shows that it "did not answer". T3 Code has no way for another app to remove it. So after you delete a sandbox that T3 Code on this computer paired with, InstaADE shows "T3 Code still lists <name>. In T3 Code, open Settings → Environments and remove it."
 
+### On a Mac
+
+On a [macOS sandbox](macs.md), the setup does the same with what macOS has:
+
+- T3's macOS build goes to `/opt/t3/<version>`, with `/usr/local/bin/t3` linked to it.
+- A LaunchAgent, `~/Library/LaunchAgents/sh.instabox.t3.plist`, runs T3 in the desktop session, so agents can use the Keychain, and starts it again when the Mac starts. It throws T3's output away, since it holds pairing codes.
+- macOS has no `/etc/machine-id`, which T3's folder is named after. Each start writes the Mac's hardware id there, so a Mac made from a snapshot gets a T3 of its own.
+- T3 works in `~/workspace`.
+
+The app sends one script for both systems, and the sandbox runs its own part. The Mac's part has a setup id of its own, and keeps the same rule: a busy T3 is left as it is.
+
 ### Local proxy
 
 T3 Code keeps a WebSocket open to the sandbox's published port, and instabox counts an open connection to a published port as use, so a sandbox with T3 Code open never sleeps. The local proxy fixes this. It is on by default for the T3 Code versions it was tried with. InstaADE started with `INSTAADE_T3_PROXY=0` in its environment runs no proxy and pairs as before.

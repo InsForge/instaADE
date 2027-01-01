@@ -5,6 +5,9 @@ import { adeName, inTerminal, terminalApp } from "./ades";
 import type { Mode } from "./ades";
 import { thisComputer } from "./common";
 import type { Run } from "./common";
+import { AppleMark } from "./icons";
+import { runsOnMac } from "./mac";
+import NewMacFields, { EMPTY_MAC, resolveMac } from "./NewMacFields";
 import Progress from "./Progress";
 import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
 
@@ -16,13 +19,13 @@ export function defaultSleep(choices: SleepChoice[]): number {
   return choices.find((c) => c.seconds !== 0)?.seconds ?? 1800;
 }
 
-/** The name an empty Name field creates, shown in it in grey: dev-1, dev-2 and so on, the first
- * that no sandbox in the list has (upper or lower case). */
-export function suggestedName(sandboxes: SandboxView[]): string {
+/** The name an empty Name field creates, shown in it in grey: dev-1, dev-2 and so on (mac-1 for
+ * a Mac), the first that no sandbox in the list has (upper or lower case). */
+export function suggestedName(sandboxes: SandboxView[], prefix = "dev"): string {
   const taken = new Set(sandboxes.map((s) => s.name.toLowerCase()));
   let n = 1;
-  while (taken.has(`dev-${n}`)) n++;
-  return `dev-${n}`;
+  while (taken.has(`${prefix}-${n}`)) n++;
+  return `${prefix}-${n}`;
 }
 
 const FREE_SIZE = "4 vCPU / 8 GB";
@@ -45,6 +48,13 @@ function setupText(state: AppState, mode: Mode): string | null {
   return `Sets the sandbox up for ${name}. Then it opens in ${name}.`;
 }
 
+/** What the create of a Mac sets up, by mode: only T3 Code runs on one. */
+function macSetupText(state: AppState, mode: Mode): string | null {
+  if (mode === "instabox") return null;
+  if (!runsOnMac(mode)) return `${adeName(state, mode)} does not work with Macs yet. You can use this one over SSH, or pick T3 Code in the switcher first.`;
+  return `Installs T3${state.t3 ? ` ${state.t3}` : ""}, the same version as T3 Code on ${thisComputer()}. Then the new Mac opens in T3 Code.`;
+}
+
 interface Props {
   state: AppState;
   run: Run;
@@ -59,7 +69,12 @@ interface Props {
 const cols = (n: number) => ({ gridTemplateColumns: `repeat(${n <= 3 ? Math.max(n, 1) : 2}, minmax(0, 1fr))` });
 
 export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBack }: Props) {
-  const info = setupText(state, mode);
+  const systemId = useId();
+  const [pickedMac, setPickedMac] = useState(false);
+  const [macForm, setMacForm] = useState(EMPTY_MAC);
+  // The offer, once the user picks macOS.
+  const offer = pickedMac ? state.mac : null;
+  const info = !offer ? setupText(state, mode) : offer.allowed ? macSetupText(state, mode) : null;
   const free = state.tier === "free";
   const fromId = useId();
   const sizeId = useId();
@@ -79,18 +94,32 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   // A failed create left a sandbox: offer only Retry on it (or Dismiss), not a second one.
   const failedWithSandbox = !!state.progress?.machineId && !!state.progress.error;
   // An empty field creates the name it shows in grey. A field of spaces shows none, so it creates none.
-  const suggested = suggestedName(state.sandboxes);
+  const suggested = suggestedName(state.sandboxes, offer ? "mac" : "dev");
   const newName = name === "" ? suggested : name.trim();
   const canCreate =
     newName !== "" &&
     !working &&
     !failedWithSandbox &&
-    (free || size !== undefined) &&
-    (!fromSnapshot || snapshotId !== "");
+    (offer ? resolveMac(offer, macForm).ready : (free || size !== undefined) && (!fromSnapshot || snapshotId !== ""));
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!canCreate) return;
+    if (offer) {
+      const { snapshot, size: macSize, mac } = resolveMac(offer, macForm);
+      onCreate(
+        {
+          name: newName,
+          snapshotId: snapshot?.id,
+          vcpus: macSize.vcpus,
+          memMiB: macSize.memMiB,
+          ade: mode !== "instabox" && runsOnMac(mode) ? mode : undefined,
+          mac,
+        },
+        macSize.name,
+      );
+      return;
+    }
     // The free plan fixes size and sleep, so the app sends the plan's values.
     onCreate(
       {
@@ -109,6 +138,23 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     <form className="view-form" onSubmit={submit}>
       <div className="scroll">
         <div className="stack">
+          {state.mac && (
+            <div className="field">
+              <span id={systemId} className="section-label">
+                System
+              </span>
+              <div className="seg" role="group" aria-labelledby={systemId} style={cols(2)}>
+                <button type="button" aria-pressed={!offer} onClick={() => setPickedMac(false)}>
+                  Linux
+                </button>
+                <button type="button" aria-pressed={!!offer} onClick={() => setPickedMac(true)}>
+                  <AppleMark />
+                  macOS
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="field">
             <label htmlFor="sb-name" className="section-label">
               Name
@@ -116,72 +162,78 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
             <input id="sb-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={suggested} autoComplete="off" />
           </div>
 
-          <div className="field">
-            <span id={fromId} className="section-label">
-              Start from
-            </span>
-            <div className="seg" role="group" aria-labelledby={fromId} style={cols(2)}>
-              <button type="button" aria-pressed={!fromSnapshot} onClick={() => setFromSnapshot(false)}>
-                Standard Linux
-              </button>
-              <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
-                My snapshot
-              </button>
-            </div>
-            {fromSnapshot && (
-              <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
-                {state.snapshots.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
+          {offer && <NewMacFields offer={offer} form={macForm} onChange={setMacForm} />}
 
-          <div className="field">
-            <span id={sizeId} className="section-label">
-              Size
-            </span>
-            <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : state.sizes.length)}>
-              {free ? (
-                <button type="button" aria-pressed={true} disabled>
-                  {FREE_SIZE}
-                </button>
-              ) : (
-                state.sizes.map((z) => (
-                  <button type="button" key={z.label} aria-pressed={z.label === size?.label} onClick={() => setPickedSize(z.label)}>
-                    {z.label}
+          {!offer && (
+            <>
+              <div className="field">
+                <span id={fromId} className="section-label">
+                  Start from
+                </span>
+                <div className="seg" role="group" aria-labelledby={fromId} style={cols(2)}>
+                  <button type="button" aria-pressed={!fromSnapshot} onClick={() => setFromSnapshot(false)}>
+                    Standard Linux
                   </button>
-                ))
-              )}
-            </div>
-          </div>
-
-          <div className="field">
-            <div className="inline-field">
-              <label htmlFor="sb-sleep" className="section-label">
-                Auto sleep
-              </label>
-              <select
-                id="sb-sleep"
-                className="select"
-                disabled={free}
-                value={free ? "free" : sleep}
-                onChange={(e) => setPickedSleep(Number(e.target.value))}
-              >
-                {free ? (
-                  <option value="free">After 30 min</option>
-                ) : (
-                  state.sleepChoices.map((s) => (
-                    <option key={s.seconds} value={s.seconds}>
-                      {s.label}
-                    </option>
-                  ))
+                  <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
+                    My snapshot
+                  </button>
+                </div>
+                {fromSnapshot && (
+                  <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
+                    {state.snapshots.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
                 )}
-              </select>
-            </div>
-          </div>
+              </div>
+
+              <div className="field">
+                <span id={sizeId} className="section-label">
+                  Size
+                </span>
+                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : state.sizes.length)}>
+                  {free ? (
+                    <button type="button" aria-pressed={true} disabled>
+                      {FREE_SIZE}
+                    </button>
+                  ) : (
+                    state.sizes.map((z) => (
+                      <button type="button" key={z.label} aria-pressed={z.label === size?.label} onClick={() => setPickedSize(z.label)}>
+                        {z.label}
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="field">
+                <div className="inline-field">
+                  <label htmlFor="sb-sleep" className="section-label">
+                    Auto sleep
+                  </label>
+                  <select
+                    id="sb-sleep"
+                    className="select"
+                    disabled={free}
+                    value={free ? "free" : sleep}
+                    onChange={(e) => setPickedSleep(Number(e.target.value))}
+                  >
+                    {free ? (
+                      <option value="free">After 30 min</option>
+                    ) : (
+                      state.sleepChoices.map((s) => (
+                        <option key={s.seconds} value={s.seconds}>
+                          {s.label}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+              </div>
+            </>
+          )}
 
           {info && <p className="info">{info}</p>}
 
@@ -198,7 +250,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
           Cancel
         </button>
         <button type="submit" className="btn md primary" disabled={!canCreate}>
-          Create sandbox
+          {offer ? "Create Mac" : "Create sandbox"}
         </button>
       </div>
     </form>

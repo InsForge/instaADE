@@ -5,14 +5,14 @@
 //! modules, and reports every change through one emit callback. The Tauri glue stays in
 //! `lib.rs`, `commands.rs` and `tray.rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use url::Url;
 
@@ -21,7 +21,10 @@ use crate::ade::{
     Project, ProjectAsk, SessionShown, SshLogin,
 };
 use crate::agents::{self, Agent};
-use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
+use crate::api::{
+    Client, Credentials, MAC_TEMPLATE, MacBilling, Machine, MachineSpec, Me, Org, Snapshot,
+    StartMacRequest, Template,
+};
 use crate::auth::{self, Provider, Session};
 use crate::clipboard::SecretClipboard;
 use crate::connected::ConnectedStore;
@@ -31,10 +34,11 @@ use crate::github::{self, CommitsAs};
 use crate::mcp::{self, KeyStore, McpClient};
 use crate::old_app::OldAppView;
 use crate::repos::{self, Folder, RepoName, RepoView};
-use crate::sandbox::connect::{Connected, NewSandbox, Source, Step};
+use crate::sandbox::connect::{Connected, NewMac, NewSandbox, Source, Step};
+use crate::sandbox::lifecycle::When;
 use crate::sandbox::sync::{Decision, SyncOutcome};
 use crate::sandbox::view::{
-    self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template,
+    self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template, is_shown_template,
 };
 use crate::sandbox::{self, SandboxError, connect, lifecycle};
 use crate::settings::SettingsStore;
@@ -542,7 +546,10 @@ pub struct AppState {
     pub sandboxes: Vec<SandboxView>,
     pub sizes: Vec<SizeChoice>,
     pub sleep_choices: Vec<SleepChoice>,
+    /// The ready Linux snapshots. The macOS ones are in `mac`.
     pub snapshots: Vec<SnapshotView>,
+    /// The Macs a new sandbox can have. None: the server offers none.
+    pub mac: Option<view::MacOffer>,
     pub mcp: McpStatus,
     pub progress: Option<ProgressView>,
     /// The old app (Instabox.app) left next to this one, offered to move to the Trash.
@@ -811,7 +818,15 @@ fn template_is_linux(templates: &[Template], id: &str) -> bool {
         .is_none_or(is_linux_template)
 }
 
-/// Machines of the selected org on a Linux template. An unknown template shows.
+/// A sandbox of this template shows in the list. An unknown template shows.
+fn template_shows(templates: &[Template], id: &str) -> bool {
+    templates
+        .iter()
+        .find(|t| t.id == id)
+        .is_none_or(is_shown_template)
+}
+
+/// Machines of the selected org on a Linux or macOS template. An unknown template shows.
 pub fn visible_machines<'a>(
     machines: &'a [Machine],
     templates: &[Template],
@@ -820,7 +835,7 @@ pub fn visible_machines<'a>(
     machines
         .iter()
         .filter(|m| org_id.is_none_or(|o| m.org_id == o))
-        .filter(|m| template_is_linux(templates, &m.template.id))
+        .filter(|m| template_shows(templates, &m.template.id))
         .collect()
 }
 
@@ -840,20 +855,29 @@ pub fn sandbox_views(d: &Data, org_id: Option<&str>, now: DateTime<Utc>) -> Vec<
         .collect()
 }
 
-/// Ready snapshots of a Linux template in the selected org. Unknown template or org shows.
+/// Ready snapshots in the selected org. Unknown org shows.
+fn ready_snapshots<'a>(snapshots: &'a [Snapshot], org_id: Option<&str>) -> Vec<&'a Snapshot> {
+    snapshots
+        .iter()
+        .filter(|s| s.status == "ready")
+        .filter(|s| match (&s.org_id, org_id) {
+            (Some(own), Some(sel)) => own == sel,
+            _ => true,
+        })
+        .collect()
+}
+
+/// Ready snapshots of a Linux template in the selected org. Unknown template or org shows,
+/// except a macOS one, which `view::mac_offer` lists.
 pub fn snapshot_views(
     snapshots: &[Snapshot],
     templates: &[Template],
     org_id: Option<&str>,
 ) -> Vec<SnapshotView> {
-    snapshots
-        .iter()
-        .filter(|s| s.status == "ready")
+    ready_snapshots(snapshots, org_id)
+        .into_iter()
+        .filter(|s| s.template.id != MAC_TEMPLATE)
         .filter(|s| template_is_linux(templates, &s.template.id))
-        .filter(|s| match (&s.org_id, org_id) {
-            (Some(own), Some(sel)) => own == sel,
-            _ => true,
-        })
         .map(|s| SnapshotView {
             id: s.id.clone(),
             name: s.name.clone(),
@@ -875,7 +899,7 @@ pub fn sync_targets(d: &Data, ade: Ade) -> Vec<String> {
         .iter()
         .filter(|m| view::view_state(&m.state) == ViewState::Running)
         .filter(|m| d.connected.contains(&m.id))
-        .filter(|m| template_is_linux(&d.templates, &m.template.id))
+        .filter(|m| template_shows(&d.templates, &m.template.id))
         .filter(|m| action_ades(m).contains(&ade))
         .map(|m| m.id.clone())
         .collect()
@@ -1018,6 +1042,11 @@ impl AppState {
             .map(|(_, step)| *step);
         self.sandboxes = sandbox_views(d, org_id.as_deref(), now);
         self.snapshots = snapshot_views(&d.snapshots, &d.templates, org_id.as_deref());
+        self.mac = view::mac_offer(
+            &d.templates,
+            &ready_snapshots(&d.snapshots, org_id.as_deref()),
+            tier == "free",
+        );
         self.tier = tier;
         self.org_id = org_id;
     }
@@ -1305,6 +1334,17 @@ pub struct CreateArgs {
     pub auto_suspend_after_seconds: Option<i64>,
     /// The ADE to set up; None: a plain sandbox, with no ADE.
     pub ade: Option<Ade>,
+    /// Some: a macOS sandbox.
+    pub mac: Option<CreateMac>,
+}
+
+/// What the user picks only for a macOS sandbox.
+#[derive(Clone, Deserialize)]
+pub struct CreateMac {
+    pub billing: MacBilling,
+    /// Environment variables, whose values can be secrets: they go into the create alone.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// What an account change puts in place of the current account.
@@ -1529,6 +1569,26 @@ fn about_ade(e: &ErrorView) -> bool {
         e.kind,
         ErrorKind::Other | ErrorKind::Setup | ErrorKind::AdeBusy
     )
+}
+
+/// Only T3 Code is set up on macOS sandboxes so far.
+fn runs_on_mac(ade: Ade) -> Res<()> {
+    if ade == Ade::T3 {
+        Ok(())
+    } else {
+        Err(SandboxError::NotOnMac(ade).into())
+    }
+}
+
+/// A create's result with a Mac that waits in line (`MacWaiting`) as made: it is in the list.
+fn made_or_waiting(
+    r: Result<String, SandboxError>,
+    id: Option<&str>,
+) -> Result<String, SandboxError> {
+    match (r, id) {
+        (Err(SandboxError::MacWaiting), Some(id)) => Ok(id.to_string()),
+        (r, _) => r,
+    }
 }
 
 /// Why a link ADE's link did not open (`Core::open_link_in_app`): the opener's error with the
@@ -2866,6 +2926,17 @@ impl Core {
             .ok_or_else(unknown_ade)
     }
 
+    /// Whether sandbox `id` is a macOS one, as last listed.
+    fn is_mac(&self, id: &str) -> bool {
+        let i = self.lock();
+        i.data.machines.iter().any(|m| m.id == id && m.is_mac())
+    }
+
+    /// Whether the server lets a Mac wait in line for a free one.
+    fn mac_queue(&self) -> bool {
+        self.lock().data.me.as_ref().is_some_and(|m| m.mac_queue)
+    }
+
     /// Creates a sandbox, and with an ADE sets it up and opens it, as Install does
     /// (`finish_connect`). With an ADE its error, when it is about the ADE (such as T3's proxy
     /// pairing), goes when the user switches the ADE (`ade_switched`).
@@ -2884,6 +2955,11 @@ impl Core {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
         };
+        if let (Some(ade), Some(_)) = (a.ade, &a.mac)
+            && let Err(e) = runs_on_mac(ade)
+        {
+            return self.settle_in(account, Err(e));
+        }
         let version = match a.ade {
             Some(ade) => match self.desktop_version(ade).await {
                 Ok(v) => Some(v),
@@ -2912,6 +2988,10 @@ impl Core {
             },
             auto_suspend_after_seconds: a.auto_suspend_after_seconds,
             org_id,
+            mac: a.mac.map(|m| NewMac {
+                start: StartMacRequest::new(Some(m.billing), self.mac_queue()),
+                env: m.env,
+            }),
         };
         self.begin_progress("create", "creating", None, a.ade, account);
         // The new sandbox's id, once the create is accepted: the user may delete it while the
@@ -2927,11 +3007,18 @@ impl Core {
         let (Some(ade), Some(version)) = (a.ade, version) else {
             let r = connect::create(&client, &req, &progress).await;
             let id = made.get().map(String::as_str);
+            let r = made_or_waiting(r, id);
             let out = self.finish_create(r, id, account).await;
             return self.unless_deleted(account, id, out);
         };
         let r = connect::create_and_connect(&client, ade, &req, &version, &progress).await;
         let id = made.get().map(String::as_str);
+        if let (Err(SandboxError::MacWaiting), Some(id)) = (&r, id) {
+            // It is in the list, in line for a Mac. The user connects the ADE once it runs.
+            return self
+                .finish_create(Ok(id.to_string()), Some(id), account)
+                .await;
+        }
         let out = self
             .finish_connect(ade, id, r, &version, account, in_app)
             .await;
@@ -2965,6 +3052,11 @@ impl Core {
             Ok(a) => a,
             Err(e) => return self.settle_in(account, Err(e)),
         };
+        if self.is_mac(id)
+            && let Err(e) = runs_on_mac(ade)
+        {
+            return self.settle_in(account, Err(e));
+        }
         let version = match self.desktop_version(ade).await {
             Ok(v) => v,
             Err(e) => return self.settle_in(account, Err(e)),
@@ -5260,17 +5352,79 @@ impl Core {
         self.act(account, r).await
     }
 
-    /// Deletes the sandbox. A flow of it whose error comes meanwhile, such as an ADE's setup
+    /// Starts a stopped Mac, paid as `billing` says (None: as before), then brings its ADE in
+    /// step, as `resume` does. With no Mac free it waits in line, which is no error.
+    pub async fn start_mac(self: &Arc<Self>, id: &str, billing: Option<MacBilling>) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        let started = self
+            .act(account, async {
+                lifecycle::start_mac(&client, id, billing, self.mac_queue())
+                    .await
+                    .map_err(ErrorView::from)
+            })
+            .await?;
+        if started && self.account() == account {
+            return self.resume(id).await;
+        }
+        Ok(())
+    }
+
+    /// Stops a Mac; inside its 24-hour minimum at the end of it, unless `now`.
+    pub async fn stop_mac(self: &Arc<Self>, id: &str, now: bool) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        self.act(account, async {
+            lifecycle::stop_mac(&client, id, now)
+                .await
+                .map_err(ErrorView::from)
+        })
+        .await
+    }
+
+    /// Cancels a Mac's stop or delete that waits for the end of its 24-hour minimum.
+    pub async fn cancel_scheduled(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        self.act(account, async {
+            lifecycle::cancel_scheduled(&client, id)
+                .await
+                .map_err(ErrorView::from)
+        })
+        .await
+    }
+
+    /// Takes a Mac out of the line for a free one.
+    pub async fn leave_mac_queue(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        self.act(account, async {
+            lifecycle::leave_queue(&client, id)
+                .await
+                .map_err(ErrorView::from)
+        })
+        .await
+    }
+
+    /// Deletes the sandbox now (`delete_when`).
+    pub async fn delete(self: &Arc<Self>, id: &str) -> Res<()> {
+        self.delete_when(id, When::Now).await
+    }
+
+    /// Deletes the sandbox. A delete scheduled for the end of a Mac's minimum leaves it in the
+    /// list, with all the app knows of it. A flow of it whose error comes meanwhile, such as an ADE's setup
     /// whose connection the delete cuts, waits for the delete to end, and shows its error only
     /// when the sandbox is still there (`deleted_here`).
-    pub async fn delete(self: &Arc<Self>, id: &str) -> Res<()> {
+    pub async fn delete_when(self: &Arc<Self>, id: &str, when: When) -> Res<()> {
         let (client, account) = self.signed_in()?;
+        // Only a Mac has a minimum to skip: any other sandbox keeps the plain delete.
+        let when = if self.is_mac(id) {
+            when
+        } else {
+            When::MinimumEnd
+        };
         self.update_in(account, |i| {
             *i.data.deleting.entry(id.to_string()).or_default() += 1;
         });
         let r = self
             .act(account, async {
-                lifecycle::delete(&client, id)
+                lifecycle::delete(&client, id, when)
                     .await
                     .map_err(ErrorView::from)
             })
@@ -5282,13 +5436,13 @@ impl Core {
                     i.data.deleting.remove(id);
                 }
             }
-            if r.is_ok() {
+            if r == Ok(true) {
                 i.data.deleted.insert(id.to_string());
             }
         });
         // The flows that wait for it look again.
         self.deletes_ended.send_modify(|n| *n = n.wrapping_add(1));
-        if r.is_ok() {
+        if r == Ok(true) {
             self.update_in(account, |i| {
                 i.data.ade_versions.remove(id);
                 i.data.update_pending.remove(id);
@@ -5321,7 +5475,7 @@ impl Core {
                 )),
             }
         }
-        r
+        r.map(|_| ())
     }
 
     pub async fn resize(self: &Arc<Self>, id: &str, vcpus: u32, mem_mib: u32) -> Res<()> {
@@ -5651,7 +5805,7 @@ impl Core {
         if machine.state != "running" {
             return Ok(false);
         }
-        Ok(agents::signed_in(&client, id, agent).await)
+        Ok(agents::signed_in(&client, id, agent, machine.is_mac()).await)
     }
 
     // ---- GitHub ----
@@ -6371,6 +6525,7 @@ mod tests {
             fixed_auto_suspend_seconds: None,
             idle_choices_seconds: vec![300, 900, 1800],
             always_on_allowed: false,
+            mac_queue: false,
         }
     }
 
@@ -6393,7 +6548,20 @@ mod tests {
             hidden: false,
             creatable: true,
             latest: true,
+            ..Default::default()
         }
+    }
+
+    /// The macOS template as the API sends it.
+    fn mac_template() -> Template {
+        serde_json::from_value(serde_json::json!({
+            "id": "macos", "os": "macos", "pool": "mac", "creatable": true, "latest": true,
+            "defaultSpec": {"vcpus": 12, "memMiB": 24576, "persistentDiskGiB": 256},
+            "sizes": [{"vcpus": 6, "memMiB": 12288, "persistentDiskGiB": 128}],
+            "minimumLease": {"hours": 24, "hourUSD": 0.5, "minimumUSD": 12, "minuteUSD": 0.04},
+            "halfLease": {"hours": 24, "hourUSD": 0.25, "minimumUSD": 6, "minuteUSD": 0.02, "half": true},
+        }))
+        .unwrap()
     }
 
     fn machine(id: &str, org: &str, tpl: &str, state: &str, connected: bool) -> Machine {
@@ -6418,6 +6586,7 @@ mod tests {
             org_id: org.into(),
             free: false,
             operation_id: None,
+            mac: Default::default(),
         }
     }
 
@@ -6477,6 +6646,7 @@ mod tests {
             template: TemplateRef { id: tpl.into() },
             status: status.into(),
             org_id: org.map(str::to_string),
+            default_spec: None,
         }
     }
 
@@ -6494,6 +6664,18 @@ mod tests {
         d.machines[4]
             .metadata
             .insert("instabox-ades".into(), "t3,cmux".into());
+        // A Mac inside its 24-hour minimum, and what a new one costs.
+        d.templates.push(mac_template());
+        let mut mac = machine("m", "org-me", "macos", "running", false);
+        mac.spec = spec(12, 24576);
+        mac.auto_suspend_after_seconds = None;
+        mac.mac.lease = Some(crate::api::MacLease {
+            charge_until: Some(now() + chrono::Duration::hours(5)),
+            hour_usd: Some(0.5),
+            minute_usd: None,
+        });
+        d.machines.push(mac);
+        d.snapshots.push(snap("s5", "ready", "macos", None));
         let mut s = AppState::default();
         s.apply(&d, now());
         s.signed_in = true;
@@ -6616,6 +6798,7 @@ mod tests {
             "sizes",
             "sleepChoices",
             "snapshots",
+            "mac",
             "mcp",
             "progress",
             "oldApp",
@@ -9281,6 +9464,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ade_that_does_not_run_on_macs_makes_no_mac() {
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        let (core, _) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        let e = core
+            .create_sandbox(CreateArgs {
+                name: "mac-1".into(),
+                snapshot_id: None,
+                vcpus: 6,
+                mem_mib: 12288,
+                auto_suspend_after_seconds: None,
+                ade: Some(Ade::Cmux),
+                mac: Some(CreateMac {
+                    billing: MacBilling::PerMinute,
+                    env: BTreeMap::new(),
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, "cmux is not available on Macs yet");
+        let r = requests(&server).await;
+        assert!(!r.contains(&"POST /v1/machines".to_string()), "{r:?}");
+    }
+
+    #[tokio::test]
     async fn a_plain_create_sets_no_ade_up_and_opens_nothing() {
         let (server, base) = cmux_server(serde_json::json!({})).await;
         let (core, opened) = core_full(
@@ -9297,6 +9510,7 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: None,
+            mac: None,
         })
         .await
         .unwrap();
@@ -9439,7 +9653,7 @@ mod tests {
         assert!(
             !execs
                 .iter()
-                .any(|e| e.contains(r#""cmd":"set -eu\nprobe="#)),
+                .any(|e| e.contains(r##""cmd":"# T3 refresh\n"##)),
             "no refresh of a current setup"
         );
         assert!(
@@ -9470,7 +9684,7 @@ mod tests {
         // The refresh first: its comments name `t3 pair` too.
         for (priority, cmd, stdout, code, stderr) in [
             (1, "t3 --version", found, 0, ""),
-            (1, r#""cmd":"set -eu\nprobe="#, "", code, stderr),
+            (1, r##""cmd":"# T3 refresh\n"##, "", code, stderr),
             (2, "t3 pair", "Token: abc123\n", 0, ""),
         ] {
             Mock::given(method("POST"))
@@ -9604,7 +9818,7 @@ mod tests {
             cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})).await;
         for (cmd, stdout, code, stderr) in [
             ("t3 --version", "t3 v0.1.13\n", 0, ""),
-            (r#""cmd":"set -eu\nprobe="#, "", code, stderr),
+            (r##""cmd":"# T3 refresh\n"##, "", code, stderr),
         ] {
             Mock::given(method("POST"))
                 .and(path("/v1/machines/m1/exec"))
@@ -9651,7 +9865,7 @@ mod tests {
     #[tokio::test]
     async fn pair_again_through_the_t3_proxy_brings_an_old_setup_up_to_date_first() {
         let refresh = |r: &wiremock::Request| {
-            String::from_utf8_lossy(&r.body).contains(r#""cmd":"set -eu\nprobe="#)
+            String::from_utf8_lossy(&r.body).contains(r##""cmd":"# T3 refresh\n"##)
         };
         let publish = |r: &wiremock::Request| r.url.path().ends_with("/ports");
         // T3 busy: the established busy error, and the proxy is not asked to pair.
@@ -9870,6 +10084,7 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::T3),
+                mac: None,
             })
             .await
             .unwrap_err();
@@ -12551,6 +12766,7 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: Some(Ade::Herdr),
+            mac: None,
         })
         .await
         .unwrap();
@@ -13012,6 +13228,7 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: Some(Ade::Amp),
+            mac: None,
         })
         .await
         .unwrap();
@@ -13482,6 +13699,7 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Herdr),
+                mac: None,
             })
             .await
             .unwrap_err();
@@ -14571,6 +14789,7 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Orca),
+                mac: None,
             })
             .await
             .unwrap();
@@ -15022,6 +15241,7 @@ mod tests {
                     mem_mib: 4096,
                     auto_suspend_after_seconds: Some(1800),
                     ade: Some(Ade::Orca),
+                    mac: None,
                 })
                 .await
                 .unwrap_err();
@@ -15632,6 +15852,7 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Paseo),
+                mac: None,
             })
             .await
             .unwrap();
@@ -15892,6 +16113,7 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Paseo),
+                mac: None,
             })
             .await
         })
@@ -17209,6 +17431,7 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Orca),
+                mac: None,
             })
             .await
             .unwrap();

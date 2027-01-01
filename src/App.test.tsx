@@ -37,6 +37,7 @@ const sample: AppState = {
   ],
   sleepChoices: [{ seconds: 1800, label: "After 30 min" }],
   snapshots: [{ id: "s1", name: "snap-s1" }],
+  mac: null,
   mcp: { claudeCode: true, codex: false },
   progress: null,
   oldApp: null,
@@ -64,6 +65,7 @@ const box: SandboxView = {
   updatePending: false,
   desktopBehind: false,
   role: null,
+  mac: null,
 };
 
 type Answer = (args: Record<string, unknown>) => unknown;
@@ -143,6 +145,11 @@ test("fixture and sample have the same nested keys", () => {
   const sampleWithRows: AppState = {
     ...sample,
     sandboxes: [box],
+    mac: {
+      allowed: true,
+      sizes: [{ name: "", vcpus: 6, memMiB: 1, diskGiB: 1, minuteUsd: 1, hourUsd: 1, minimumUsd: 1, minimumHours: 24 }],
+      snapshots: [{ id: "", name: "", largeOnly: false }],
+    },
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },

@@ -21,6 +21,7 @@ describe("AppState fixture", () => {
         "sizes",
         "sleepChoices",
         "snapshots",
+        "mac",
         "mcp",
         "progress",
         "oldApp",

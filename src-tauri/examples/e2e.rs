@@ -20,6 +20,7 @@ use instabox_bridge_lib::app::api_base;
 use instabox_bridge_lib::auth::{MemoryStore, Session};
 use instabox_bridge_lib::sandbox::connect::{self, NewSandbox, Source, Step};
 use instabox_bridge_lib::sandbox::lifecycle;
+use instabox_bridge_lib::sandbox::lifecycle::When;
 use instabox_bridge_lib::sandbox::sync::Decision;
 use instabox_bridge_lib::sandbox::view::view;
 use instabox_bridge_lib::ssh::{self, MemorySshStore};
@@ -199,7 +200,7 @@ async fn remove_leftovers(client: &Client, org: &str, when: &str) -> Result<Vec<
                 continue;
             }
             println!("cleanup {when}: deleting {} ({})", m.name, m.state);
-            if let Err(e) = lifecycle::delete(client, &m.id).await {
+            if let Err(e) = lifecycle::delete(client, &m.id, When::MinimumEnd).await {
                 println!("cleanup {when}: delete {} failed: {e}", m.name);
             }
         }
@@ -254,6 +255,7 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
         spec: START,
         auto_suspend_after_seconds: Some(START_SLEEP),
         org_id: None,
+        mac: None,
     };
     let t = Instant::now();
     let label = format!("create_and_connect Standard {sandbox}");
@@ -416,7 +418,11 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
     // 8. Delete.
     let t = Instant::now();
     let name = "lifecycle::delete";
-    c.must(name, t, lifecycle::delete(&client, &id).await)?;
+    c.must(
+        name,
+        t,
+        lifecycle::delete(&client, &id, When::MinimumEnd).await,
+    )?;
     let took = t.elapsed();
     let list = c.must(name, t, client.machines().await)?;
     let still = list.iter().find(|m| m.id == id);

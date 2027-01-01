@@ -64,7 +64,8 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "mac": null
     },
     {
       "id": "e",
@@ -83,7 +84,8 @@
       "cooldownMinutes": null,
       "updatePending": true,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "mac": null
     },
     {
       "id": "f",
@@ -102,7 +104,8 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "mac": null
     },
     {
       "id": "g",
@@ -121,7 +124,40 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": true,
-      "role": null
+      "role": null,
+      "mac": null
+    },
+    {
+      "id": "m",
+      "name": "name-m",
+      "state": "running",
+      "size": "12 vCPU / 24 GB",
+      "connected": false,
+      "ades": [],
+      "t3Version": null,
+      "free": false,
+      "autoSleep": {
+        "seconds": null,
+        "label": "After 30 min (default)"
+      },
+      "runLeftMinutes": null,
+      "cooldownMinutes": null,
+      "updatePending": false,
+      "desktopBehind": false,
+      "role": null,
+      "mac": {
+        "sizeName": "Mac Large",
+        "billing": "minimum",
+        "hourUsd": 0.5,
+        "minuteUsd": null,
+        "minimumEndsAt": "2026-11-19T17:00:00Z",
+        "stopsAt": null,
+        "deletesAt": null,
+        "canCancel": false,
+        "queue": null,
+        "queueExpired": false,
+        "needsBilling": false
+      }
     }
   ],
   "sizes": [
@@ -148,6 +184,38 @@
       "name": "snap-s1"
     }
   ],
+  "mac": {
+    "allowed": false,
+    "sizes": [
+      {
+        "name": "Mac",
+        "vcpus": 6,
+        "memMiB": 12288,
+        "diskGiB": 128,
+        "minuteUsd": 0.02,
+        "hourUsd": 0.25,
+        "minimumUsd": 6.0,
+        "minimumHours": 24
+      },
+      {
+        "name": "Mac Large",
+        "vcpus": 12,
+        "memMiB": 24576,
+        "diskGiB": 256,
+        "minuteUsd": 0.04,
+        "hourUsd": 0.5,
+        "minimumUsd": 12.0,
+        "minimumHours": 24
+      }
+    ],
+    "snapshots": [
+      {
+        "id": "s5",
+        "name": "snap-s5",
+        "largeOnly": false
+      }
+    ]
+  },
   "mcp": {
     "claudeCode": true,
     "codex": false

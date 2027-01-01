@@ -127,7 +127,10 @@ impl From<SandboxError> for ErrorView {
             SandboxError::Timeout => ErrorView::new(ErrorKind::Timeout, message),
             SandboxError::FixedOnFree
             | SandboxError::NewerThanDesktop(_)
-            | SandboxError::NoReinstall(_) => ErrorView::other(message),
+            | SandboxError::NoReinstall(_)
+            | SandboxError::MacStopped
+            | SandboxError::MacWaiting
+            | SandboxError::NotOnMac(_) => ErrorView::other(message),
             SandboxError::Api(a) => ErrorView::from(a),
         }
     }

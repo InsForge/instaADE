@@ -63,6 +63,56 @@ export interface SandboxView {
   desktopBehind: boolean;
   /** Amp orbs' provider or one of its orbs: Amp runs it, no ADE connects to it. */
   role: SandboxRole | null;
+  /** What only a macOS sandbox has; null for Linux. */
+  mac: MacView | null;
+}
+
+/** perMinute: no minimum. minimum: cheaper by the hour, paid for at least 24 hours. */
+export type MacBilling = "perMinute" | "minimum";
+
+/** A macOS sandbox's lease, schedule and place in line (Rust: `sandbox::view::MacView`). */
+export interface MacView {
+  /** "Mac" or "Mac Large". */
+  sizeName: string;
+  billing: MacBilling;
+  /** What the lease it has costs; null without one. */
+  hourUsd: number | null;
+  minuteUsd: number | null;
+  /** The end of its 24-hour minimum, while it lies ahead: until then a stop or delete saves nothing. */
+  minimumEndsAt: string | null;
+  stopsAt: string | null;
+  deletesAt: string | null;
+  /** That stop or delete waits for the end of the minimum, so the user can cancel it. */
+  canCancel: boolean;
+  /** Set while it waits in line for a free Mac. position: 1 is next; null when not known. */
+  queue: { position: number | null } | null;
+  /** Its last wait in line ended with no Mac. */
+  queueExpired: boolean;
+  /** Its next start must name how it is paid. */
+  needsBilling: boolean;
+}
+
+/** A size a new Mac can have, and its prices. */
+export interface MacSize {
+  name: string;
+  vcpus: number;
+  memMiB: number;
+  diskGiB: number | null;
+  /** null: no per-minute plan. */
+  minuteUsd: number | null;
+  hourUsd: number;
+  minimumUsd: number;
+  minimumHours: number;
+}
+
+/** What a new macOS sandbox can be (Rust: `sandbox::view::MacOffer`). */
+export interface MacOffer {
+  /** The plan includes Macs. */
+  allowed: boolean;
+  /** The smallest first. */
+  sizes: MacSize[];
+  /** largeOnly: a snapshot of a Mac Large, which starts only on one. */
+  snapshots: { id: string; name: string; largeOnly: boolean }[];
 }
 
 export interface SizeChoice {
@@ -293,6 +343,8 @@ export interface AppState {
   sizes: SizeChoice[];
   sleepChoices: SleepChoice[];
   snapshots: SnapshotView[];
+  /** null: the workspace has no macOS sandboxes to offer, so New sandbox has Linux only. */
+  mac: MacOffer | null;
   mcp: McpStatus;
   progress: ProgressView | null;
   oldApp: OldAppView | null;

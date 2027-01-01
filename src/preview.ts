@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
+import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, MacView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -300,6 +300,50 @@ async function previewOrbsRemove() {
 // After the constants above: the sample state needs them.
 state = seededOrbs(state);
 
+// ---- Macs: `?macs=on` shows them in the list, on a plan that has them ----
+
+const hoursAhead = (n: number) => new Date(Date.now() + n * 3_600_000).toISOString();
+const PER_MINUTE: MacView = {
+  sizeName: "Mac", billing: "perMinute", hourUsd: null, minuteUsd: 0.02, minimumEndsAt: null, stopsAt: null, deletesAt: null,
+  canCancel: false, queue: null, queueExpired: false, needsBilling: false,
+};
+/** A Mac Large, some hours into its 24-hour minimum. */
+const inMinimum = (hours: number): MacView => ({ ...PER_MINUTE, sizeName: "Mac Large", billing: "minimum", hourUsd: 0.5, minuteUsd: null, minimumEndsAt: hoursAhead(hours) });
+
+const macSize = (name: string) => state.mac?.sizes.find((z) => z.name === name) ?? state.mac!.sizes[0];
+
+/** What a Mac costs from now on, by how it is paid. */
+function lease(sizeName: string, billing: unknown): MacView {
+  const z = macSize(sizeName);
+  const paid = billing === "minimum" ? { billing: "minimum" as const, hourUsd: z.hourUsd, minuteUsd: null, minimumEndsAt: hoursAhead(z.minimumHours) } : { minuteUsd: z.minuteUsd };
+  return { ...PER_MINUTE, ...paid, sizeName };
+}
+
+function macSandbox(id: string, name: string, sandboxState: SandboxView["state"], mac: MacView, t3 = false): SandboxView {
+  const size = mac.sizeName === "Mac" ? "6 vCPU / 12 GB" : "12 vCPU / 24 GB";
+  return { ...(fixture.sandboxes[2] as SandboxView), id, name, state: sandboxState, size, mac, free: false, role: null,
+    connected: t3, ades: t3 ? ["t3"] : [], t3Version: t3 ? fixture.t3 : null };
+}
+
+function seededMacs(s: AppState): AppState {
+  if (query?.get("macs") !== "on" || !s.mac) return s;
+  const macs = [
+    macSandbox("preview-mac-1", "mac-1", "running", inMinimum(5), true),
+    macSandbox("preview-mac-2", "mac-2", "running", PER_MINUTE),
+    macSandbox("preview-mac-3", "mac-3", "stopped", { ...PER_MINUTE, queue: { position: 2 } }),
+    macSandbox("preview-mac-4", "mac-xcode", "stopped", { ...PER_MINUTE, billing: "minimum", minuteUsd: null, needsBilling: true }, true),
+  ];
+  return { ...s, tier: "pro", mac: { ...s.mac, allowed: true }, sandboxes: [...s.sandboxes.slice(0, 1), ...macs, ...s.sandboxes.slice(1)] };
+}
+
+state = seededMacs(state);
+
+/** Patches the Mac of the sandbox. */
+function setMac(id: string, patch: Partial<MacView>, rest: Partial<SandboxView> = {}) {
+  const mac = state.sandboxes.find((s) => s.id === id)?.mac;
+  if (mac) setSandbox(id, { ...rest, mac: { ...mac, ...patch } });
+}
+
 // ---- a fake create: as the API lists them, the new sandbox comes last ----
 
 /** How long each step of the fake create takes. */
@@ -318,7 +362,8 @@ async function previewCreate(args: Record<string, unknown>) {
   await wait();
   const id = `preview-new-${++made}`;
   const size = `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB`;
-  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, connected: false, ades: [], t3Version: null };
+  const mac = args.mac ? lease(Number(args.vcpus) >= 12 ? "Mac Large" : "Mac", (args.mac as { billing: string }).billing) : null;
+  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, mac, connected: false, ades: [], t3Version: null };
   state = { ...state, sandboxes: [...state.sandboxes, sandbox as SandboxView] };
   step({ machineId: id });
   await wait();
@@ -389,6 +434,26 @@ export async function invokePreview(command: string, args: Record<string, unknow
     }
     case "pause": patchSandbox({ state: "paused" }); break;
     case "resume": patchSandbox({ state: "running" }); break;
+    case "start_mac": {
+      const id = String(args.id);
+      const mac = state.sandboxes.find((s) => s.id === id)?.mac;
+      if (mac) setSandbox(id, { state: "running", mac: lease(mac.sizeName, args.billing ?? mac.billing) });
+      break;
+    }
+    case "stop_mac": {
+      const id = String(args.id);
+      const mac = state.sandboxes.find((s) => s.id === id)?.mac;
+      if (mac?.minimumEndsAt && !args.now) setMac(id, { stopsAt: mac.minimumEndsAt, canCancel: true });
+      else setMac(id, { stopsAt: null, canCancel: false }, { state: "stopped" });
+      break;
+    }
+    case "delete_mac_at_minimum": {
+      const id = String(args.id);
+      setMac(id, { deletesAt: state.sandboxes.find((s) => s.id === id)?.mac?.minimumEndsAt ?? null, canCancel: true });
+      break;
+    }
+    case "cancel_mac_schedule": setMac(String(args.id), { stopsAt: null, deletesAt: null, canCancel: false }); break;
+    case "leave_mac_queue": setMac(String(args.id), { queue: null }); break;
     case "create_sandbox": return previewCreate(args);
     case "connect_sandbox": {
       const sandbox = state.sandboxes.find((s) => s.id === args.id);
