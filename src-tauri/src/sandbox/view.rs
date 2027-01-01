@@ -7,7 +7,8 @@ use serde::Serialize;
 
 use crate::ade::Ade;
 use crate::api::types::{
-    MAC_TEMPLATE, MacBilling, MacPrice, Machine, MachineSpec, Me, Snapshot, Template, TemplateSpec,
+    MAC_TEMPLATE, MacBilling, MacPrice, Machine, MachineSpec, Me, Os, Snapshot, Template,
+    TemplateSpec,
 };
 
 /// The server's idle time when a machine sets none, and the free plan's fixed one.
@@ -128,6 +129,8 @@ pub struct SandboxView {
     pub role: Option<crate::orbs::Role>,
     /// Some on a macOS sandbox, which stops in place of pausing and has no auto sleep.
     pub mac: Option<MacView>,
+    /// A Windows sandbox. It pauses and sleeps as a Linux one, with sizes of its own.
+    pub windows: bool,
 }
 
 /// What the UI shows only of a macOS sandbox.
@@ -387,6 +390,7 @@ pub fn view(m: &Machine, now: DateTime<Utc>) -> SandboxView {
         desktop_behind: false,
         role: crate::orbs::role(&m.metadata),
         mac: m.is_mac().then(|| mac_view(m, state, now)),
+        windows: m.os() == Os::Windows,
     }
 }
 
@@ -395,9 +399,9 @@ pub fn is_linux_template(t: &Template) -> bool {
     t.os.as_deref().is_none_or(|os| os == "linux") && t.pool.is_none()
 }
 
-/// The sandboxes the app lists: Linux and macOS ones. Windows and GPU sandboxes stay hidden.
+/// The sandboxes the app lists: Linux, macOS and Windows ones. GPU sandboxes stay hidden.
 pub fn is_shown_template(t: &Template) -> bool {
-    is_linux_template(t) || t.id == MAC_TEMPLATE
+    is_linux_template(t) || Os::of_template(&t.id) != Os::Linux
 }
 
 pub fn size_choices(specs: &[MachineSpec]) -> Vec<SizeChoice> {

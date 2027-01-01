@@ -1,7 +1,5 @@
 import { useId, useState } from "react";
 import type { ClipboardEvent, ReactNode } from "react";
-import { PRICING_URL } from "./AmpOrbs";
-import { openExternal } from "./common";
 import { ChevronDown, ChevronRight, Close, Plus } from "./icons";
 import { envError, envOf, parseEnv, usd } from "./mac";
 import type { EnvRow } from "./mac";
@@ -132,17 +130,6 @@ export default function NewMacFields({ offer, form, onChange }: { offer: MacOffe
   const fromId = useId();
   const { snapshot, size, billing, accepted, error } = resolveMac(offer, form);
   const set = (patch: Partial<MacForm>) => onChange({ ...form, ...patch });
-  if (!offer.allowed) {
-    return (
-      <div className="info upgrade">
-        <span className="strong">Macs need the Pro plan</span>
-        <span className="small muted">Linux sandboxes work on your plan.</span>
-        <button type="button" className="btn" onClick={() => openExternal(PRICING_URL)}>
-          See plans
-        </button>
-      </div>
-    );
-  }
   return (
     <>
       <div className="field">

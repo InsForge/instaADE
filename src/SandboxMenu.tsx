@@ -7,7 +7,7 @@ import { threadUrl } from "./AmpOrbs";
 import { copyText, isAsleep, isFree, notReady, openExternal } from "./common";
 import type { Run } from "./common";
 import { Check, ChevronDown, ChevronRight } from "./icons";
-import { canHave, desktopUrl, minimumEnd } from "./mac";
+import { canHave, desktopUrl, minimumEnd, sizesFor } from "./mac";
 import type { AdeId, AppState, SandboxView } from "./types";
 
 interface Props {
@@ -215,7 +215,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       {mac && isAsleep(s) && <Item onClick={macPower}>Start</Item>}
       {mac?.queue && <Item onClick={() => act(() => leaveMacQueue(s.id))}>Leave queue</Item>}
       {mac?.canCancel && <Item onClick={() => act(() => cancelMacSchedule(s.id))}>{mac.deletesAt ? "Cancel delete" : "Cancel stop"}</Item>}
-      {mac && s.state === "running" && (
+      {(mac || s.windows) && s.state === "running" && (
         <Item
           onClick={() => {
             close(true);
@@ -232,7 +232,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           <p id={hint} className="menu-hint">
             Restarts the sandbox
           </p>
-          {state.sizes.map((z) => {
+          {sizesFor(state, s).map((z) => {
             const on = z.label === s.size;
             return (
               <button

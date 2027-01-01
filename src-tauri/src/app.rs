@@ -22,8 +22,8 @@ use crate::ade::{
 };
 use crate::agents::{self, Agent};
 use crate::api::{
-    Client, Credentials, MAC_TEMPLATE, MacBilling, Machine, MachineSpec, Me, Org, Snapshot,
-    StartMacRequest, Template,
+    Client, Credentials, MacBilling, Machine, MachineSpec, Me, Org, Os, Snapshot, StartMacRequest,
+    Template, WINDOWS_TEMPLATE,
 };
 use crate::auth::{self, Provider, Session};
 use crate::clipboard::SecretClipboard;
@@ -247,6 +247,15 @@ pub struct OrgView {
 pub struct SnapshotView {
     pub id: String,
     pub name: String,
+}
+
+impl From<&Snapshot> for SnapshotView {
+    fn from(s: &Snapshot) -> Self {
+        SnapshotView {
+            id: s.id.clone(),
+            name: s.name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -546,10 +555,12 @@ pub struct AppState {
     pub sandboxes: Vec<SandboxView>,
     pub sizes: Vec<SizeChoice>,
     pub sleep_choices: Vec<SleepChoice>,
-    /// The ready Linux snapshots. The macOS ones are in `mac`.
+    /// The ready Linux snapshots. The macOS ones are in `mac`, the Windows ones in `windows`.
     pub snapshots: Vec<SnapshotView>,
     /// The Macs a new sandbox can have. None: the server offers none.
     pub mac: Option<view::MacOffer>,
+    /// The same for Windows.
+    pub windows: Option<WindowsOffer>,
     pub mcp: McpStatus,
     pub progress: Option<ProgressView>,
     /// The old app (Instabox.app) left next to this one, offered to move to the Trash.
@@ -826,7 +837,7 @@ fn template_shows(templates: &[Template], id: &str) -> bool {
         .is_none_or(is_shown_template)
 }
 
-/// Machines of the selected org on a Linux or macOS template. An unknown template shows.
+/// Machines of the selected org on a Linux, macOS or Windows template. An unknown template shows.
 pub fn visible_machines<'a>(
     machines: &'a [Machine],
     templates: &[Template],
@@ -867,8 +878,47 @@ fn ready_snapshots<'a>(snapshots: &'a [Snapshot], org_id: Option<&str>) -> Vec<&
         .collect()
 }
 
+/// What a new Windows sandbox can be.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsOffer {
+    /// False on the free plan: Windows needs Pro or higher.
+    pub allowed: bool,
+    pub sizes: Vec<SizeChoice>,
+    pub snapshots: Vec<SnapshotView>,
+    /// The Windows license of each vCPU, on top of vCPU and memory, when the API says.
+    pub license_vcpu_hour_usd: Option<f64>,
+}
+
+/// What the Windows template offers. None when the server has none to create from.
+fn windows_offer(d: &Data, org_id: Option<&str>, free: bool) -> Option<WindowsOffer> {
+    let t = d
+        .templates
+        .iter()
+        .find(|t| t.id == WINDOWS_TEMPLATE && t.creatable && !t.hidden)?;
+    let specs: Vec<MachineSpec> = t
+        .default_spec
+        .iter()
+        .chain(t.sizes.iter().flatten())
+        .map(|s| MachineSpec {
+            vcpus: s.vcpus,
+            mem_mib: s.mem_mib,
+        })
+        .collect();
+    (!specs.is_empty()).then(|| WindowsOffer {
+        allowed: !free,
+        sizes: view::size_choices(&specs),
+        snapshots: ready_snapshots(&d.snapshots, org_id)
+            .into_iter()
+            .filter(|s| s.template.id == WINDOWS_TEMPLATE)
+            .map(SnapshotView::from)
+            .collect(),
+        license_vcpu_hour_usd: t.license_vcpu_hour_usd,
+    })
+}
+
 /// Ready snapshots of a Linux template in the selected org. Unknown template or org shows,
-/// except a macOS one, which `view::mac_offer` lists.
+/// except a macOS or Windows one, which their offers list.
 pub fn snapshot_views(
     snapshots: &[Snapshot],
     templates: &[Template],
@@ -876,12 +926,9 @@ pub fn snapshot_views(
 ) -> Vec<SnapshotView> {
     ready_snapshots(snapshots, org_id)
         .into_iter()
-        .filter(|s| s.template.id != MAC_TEMPLATE)
+        .filter(|s| Os::of_template(&s.template.id) == Os::Linux)
         .filter(|s| template_is_linux(templates, &s.template.id))
-        .map(|s| SnapshotView {
-            id: s.id.clone(),
-            name: s.name.clone(),
-        })
+        .map(SnapshotView::from)
         .collect()
 }
 
@@ -1047,6 +1094,7 @@ impl AppState {
             &ready_snapshots(&d.snapshots, org_id.as_deref()),
             tier == "free",
         );
+        self.windows = windows_offer(d, org_id.as_deref(), tier == "free");
         self.tier = tier;
         self.org_id = org_id;
     }
@@ -1336,6 +1384,8 @@ pub struct CreateArgs {
     pub ade: Option<Ade>,
     /// Some: a macOS sandbox.
     pub mac: Option<CreateMac>,
+    /// A Windows sandbox, also one from a snapshot.
+    pub windows: bool,
 }
 
 /// What the user picks only for a macOS sandbox.
@@ -1571,12 +1621,12 @@ fn about_ade(e: &ErrorView) -> bool {
     )
 }
 
-/// Only T3 Code is set up on macOS sandboxes so far.
-fn runs_on_mac(ade: Ade) -> Res<()> {
-    if ade == Ade::T3 {
+/// Only T3 Code is set up on macOS and Windows sandboxes so far.
+fn runs_on(os: Os, ade: Ade) -> Res<()> {
+    if os == Os::Linux || ade == Ade::T3 {
         Ok(())
     } else {
-        Err(SandboxError::NotOnMac(ade).into())
+        Err(SandboxError::NotOn(os, ade).into())
     }
 }
 
@@ -2926,10 +2976,11 @@ impl Core {
             .ok_or_else(unknown_ade)
     }
 
-    /// Whether sandbox `id` is a macOS one, as last listed.
-    fn is_mac(&self, id: &str) -> bool {
+    /// What sandbox `id` runs, as last listed.
+    fn os(&self, id: &str) -> Os {
         let i = self.lock();
-        i.data.machines.iter().any(|m| m.id == id && m.is_mac())
+        let m = i.data.machines.iter().find(|m| m.id == id);
+        m.map_or(Os::Linux, Machine::os)
     }
 
     /// Whether the server lets a Mac wait in line for a free one.
@@ -2955,8 +3006,13 @@ impl Core {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
         };
-        if let (Some(ade), Some(_)) = (a.ade, &a.mac)
-            && let Err(e) = runs_on_mac(ade)
+        let os = match &a.mac {
+            Some(_) => Os::Mac,
+            None if a.windows => Os::Windows,
+            None => Os::Linux,
+        };
+        if let Some(ade) = a.ade
+            && let Err(e) = runs_on(os, ade)
         {
             return self.settle_in(account, Err(e));
         }
@@ -2981,7 +3037,11 @@ impl Core {
         };
         let req = NewSandbox {
             name: a.name,
-            source: a.snapshot_id.map_or(Source::Standard, Source::Snapshot),
+            source: match a.snapshot_id {
+                Some(id) => Source::Snapshot(id),
+                None if os == Os::Windows => Source::Windows,
+                None => Source::Standard,
+            },
             spec: MachineSpec {
                 vcpus: a.vcpus,
                 mem_mib: a.mem_mib,
@@ -3052,9 +3112,7 @@ impl Core {
             Ok(a) => a,
             Err(e) => return self.settle_in(account, Err(e)),
         };
-        if self.is_mac(id)
-            && let Err(e) = runs_on_mac(ade)
-        {
+        if let Err(e) = runs_on(self.os(id), ade) {
             return self.settle_in(account, Err(e));
         }
         let version = match self.desktop_version(ade).await {
@@ -5414,7 +5472,7 @@ impl Core {
     pub async fn delete_when(self: &Arc<Self>, id: &str, when: When) -> Res<()> {
         let (client, account) = self.signed_in()?;
         // Only a Mac has a minimum to skip: any other sandbox keeps the plain delete.
-        let when = if self.is_mac(id) {
+        let when = if self.os(id) == Os::Mac {
             when
         } else {
             When::MinimumEnd
@@ -5805,7 +5863,7 @@ impl Core {
         if machine.state != "running" {
             return Ok(false);
         }
-        Ok(agents::signed_in(&client, id, agent, machine.is_mac()).await)
+        Ok(agents::signed_in(&client, id, agent, machine.os()).await)
     }
 
     // ---- GitHub ----
@@ -6552,6 +6610,17 @@ mod tests {
         }
     }
 
+    /// The Windows template as the API sends it.
+    fn windows_template() -> Template {
+        serde_json::from_value(serde_json::json!({
+            "id": "windows", "os": "windows", "pool": "win-velia", "creatable": true, "latest": true,
+            "defaultSpec": {"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 64},
+            "sizes": [{"vcpus": 8, "memMiB": 16384}, {"vcpus": 16, "memMiB": 32768}],
+            "licenseVCPUHourUSD": 0.04,
+        }))
+        .unwrap()
+    }
+
     /// The macOS template as the API sends it.
     fn mac_template() -> Template {
         serde_json::from_value(serde_json::json!({
@@ -6676,6 +6745,11 @@ mod tests {
         });
         d.machines.push(mac);
         d.snapshots.push(snap("s5", "ready", "macos", None));
+        d.templates.push(windows_template());
+        let mut win = machine("w", "org-me", "windows", "running", false);
+        win.spec = spec(8, 16384);
+        d.machines.push(win);
+        d.snapshots.push(snap("s6", "ready", "windows", None));
         let mut s = AppState::default();
         s.apply(&d, now());
         s.signed_in = true;
@@ -6799,6 +6873,7 @@ mod tests {
             "sleepChoices",
             "snapshots",
             "mac",
+            "windows",
             "mcp",
             "progress",
             "oldApp",
@@ -9464,7 +9539,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ade_that_does_not_run_on_macs_makes_no_mac() {
+    async fn an_ade_that_does_not_run_on_macs_or_windows_makes_none() {
         let (server, base) = cmux_server(serde_json::json!({})).await;
         let (core, _) = core_full(
             base.clone(),
@@ -9473,22 +9548,26 @@ mod tests {
             PathBuf::from("/nonexistent"),
         );
         sign_in_as(&core, &base, 7);
-        let e = core
-            .create_sandbox(CreateArgs {
-                name: "mac-1".into(),
-                snapshot_id: None,
-                vcpus: 6,
-                mem_mib: 12288,
-                auto_suspend_after_seconds: None,
-                ade: Some(Ade::Cmux),
-                mac: Some(CreateMac {
-                    billing: MacBilling::PerMinute,
-                    env: BTreeMap::new(),
-                }),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(e.message, "cmux is not available on Macs yet");
+        let mac = CreateMac {
+            billing: MacBilling::PerMinute,
+            env: BTreeMap::new(),
+        };
+        for (mac, on) in [(Some(mac), "Macs"), (None, "Windows")] {
+            let e = core
+                .create_sandbox(CreateArgs {
+                    name: "new-1".into(),
+                    snapshot_id: None,
+                    vcpus: 6,
+                    mem_mib: 12288,
+                    auto_suspend_after_seconds: None,
+                    ade: Some(Ade::Cmux),
+                    windows: mac.is_none(),
+                    mac,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(e.message, format!("cmux is not available on {on} yet"));
+        }
         let r = requests(&server).await;
         assert!(!r.contains(&"POST /v1/machines".to_string()), "{r:?}");
     }
@@ -9511,6 +9590,7 @@ mod tests {
             auto_suspend_after_seconds: Some(1800),
             ade: None,
             mac: None,
+            windows: false,
         })
         .await
         .unwrap();
@@ -10085,6 +10165,7 @@ mod tests {
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::T3),
                 mac: None,
+                windows: false,
             })
             .await
             .unwrap_err();
@@ -12769,6 +12850,7 @@ mod tests {
             auto_suspend_after_seconds: Some(1800),
             ade: Some(Ade::Herdr),
             mac: None,
+            windows: false,
         })
         .await
         .unwrap();
@@ -13231,6 +13313,7 @@ mod tests {
             auto_suspend_after_seconds: Some(1800),
             ade: Some(Ade::Amp),
             mac: None,
+            windows: false,
         })
         .await
         .unwrap();
@@ -13702,6 +13785,7 @@ mod tests {
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Herdr),
                 mac: None,
+                windows: false,
             })
             .await
             .unwrap_err();
@@ -14792,6 +14876,7 @@ mod tests {
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Orca),
                 mac: None,
+                windows: false,
             })
             .await
             .unwrap();
@@ -15244,6 +15329,7 @@ mod tests {
                     auto_suspend_after_seconds: Some(1800),
                     ade: Some(Ade::Orca),
                     mac: None,
+                    windows: false,
                 })
                 .await
                 .unwrap_err();
@@ -15855,6 +15941,7 @@ mod tests {
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Paseo),
                 mac: None,
+                windows: false,
             })
             .await
             .unwrap();
@@ -16116,6 +16203,7 @@ mod tests {
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Paseo),
                 mac: None,
+                windows: false,
             })
             .await
         })
@@ -17434,6 +17522,7 @@ mod tests {
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Orca),
                 mac: None,
+                windows: false,
             })
             .await
             .unwrap();

@@ -59,6 +59,7 @@ pub async fn create_sandbox(
     auto_suspend_after_seconds: Option<i64>,
     ade: Option<Ade>,
     mac: Option<CreateMac>,
+    windows: Option<bool>,
 ) -> Res<()> {
     core.inner()
         .clone()
@@ -70,6 +71,7 @@ pub async fn create_sandbox(
             auto_suspend_after_seconds,
             ade,
             mac,
+            windows: windows.unwrap_or(false),
         })
         .await
 }

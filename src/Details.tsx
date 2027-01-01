@@ -25,7 +25,7 @@ import { Check, Copy, Plus, Terminal } from "./icons";
 import claudeLogo from "./assets/agents/claude-code.svg";
 import codexLogo from "./assets/agents/codex.svg";
 import { GitHubSection, GitHubStep } from "./GitHubSignIn";
-import { billingText, canHave, desktopUrl, macLine, minimumEnd } from "./mac";
+import { billingText, canHave, desktopUrl, macLine, minimumEnd, sizesFor } from "./mac";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
 import TerminalOpen from "./TerminalOpen";
@@ -166,6 +166,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
   const free = isFree(s, state.tier);
   // Pairing and reconnect controls follow the selected ADE; the connection list shows every ADE.
   const ade = mode === "instabox" || !canHave(s, mode) ? null : mode;
+  const sizes = sizesFor(state, s);
   const has = !!ade && hasAde(s, ade);
   const paired = !!ade && pairs(ade) && has && s.connected;
   const running = s.state === "running";
@@ -260,12 +261,12 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                   <div className="group-row">
                     <label htmlFor={sizeId}>Size</label>
                     <select id={sizeId} className="select" value={newSize} disabled={free} onChange={(e) => setNewSize(e.target.value)}>
-                      {!state.sizes.some((z) => z.label === s.size) && (
+                      {!sizes.some((z) => z.label === s.size) && (
                         <option value={s.size} disabled>
                           {s.size}
                         </option>
                       )}
-                      {state.sizes.map((z) => (
+                      {sizes.map((z) => (
                         <option key={z.label} value={z.label}>
                           {z.label}
                         </option>
@@ -282,7 +283,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                         <button
                           className="btn primary"
                           onClick={() => {
-                            const z = state.sizes.find((x) => x.label === newSize);
+                            const z = sizes.find((x) => x.label === newSize);
                             if (!z) return;
                             const before = s.size;
                             setApplied(newSize);
@@ -394,10 +395,10 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                 />
               ))}
             </div>
-            {s.mac && running && <p className="small muted">The first sign-in installs the agent on the Mac, which can take a minute.</p>}
+            {(s.mac || s.windows) && running && <p className="small muted">The first sign-in installs the agent, which can take a minute.</p>}
           </section>
 
-          {s.mac && (
+          {(s.mac || s.windows) && (
             <section className="section">
               <h2 className="section-label">Desktop</h2>
               <div className="group">

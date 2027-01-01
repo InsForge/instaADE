@@ -59,10 +59,35 @@ pub struct Machine {
 /// The id of instabox's macOS template, which every Mac has, also one made from a snapshot.
 pub const MAC_TEMPLATE: &str = "macos";
 
+/// The same for Windows.
+pub const WINDOWS_TEMPLATE: &str = "windows";
+
+/// What a sandbox runs, as far as the app tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    Mac,
+    Windows,
+}
+
+impl Os {
+    pub fn of_template(id: &str) -> Os {
+        match id {
+            MAC_TEMPLATE => Os::Mac,
+            WINDOWS_TEMPLATE => Os::Windows,
+            _ => Os::Linux,
+        }
+    }
+}
+
 impl Machine {
+    pub fn os(&self) -> Os {
+        Os::of_template(&self.template.id)
+    }
+
     /// A macOS sandbox: it runs on a leased Mac, which can stop but not pause.
     pub fn is_mac(&self) -> bool {
-        self.template.id == MAC_TEMPLATE
+        self.os() == Os::Mac
     }
 
     /// The Mac waits in line for a free Mac. It is `stopped` until it gets one.
@@ -263,6 +288,9 @@ pub struct Template {
     /// What a Mac of half that size costs.
     #[serde(default, deserialize_with = "lenient")]
     pub half_lease: Option<MacPrice>,
+    /// What the Windows license costs, on top of vCPU and memory.
+    #[serde(rename = "licenseVCPUHourUSD", default, deserialize_with = "lenient")]
+    pub license_vcpu_hour_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

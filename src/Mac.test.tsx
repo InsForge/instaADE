@@ -68,8 +68,8 @@ describe("New sandbox", () => {
     await userEvent.click(screen.getAllByRole("button", { name: "New sandbox" })[0]);
   };
 
-  test("without Macs on offer, the form has Linux only", async () => {
-    await open({ mac: null });
+  test("without Macs or Windows on offer, the form has Linux only", async () => {
+    await open({ mac: null, windows: null });
     expect(screen.queryByText("System")).toBeNull();
     expect(button("Create sandbox").disabled).toBe(false);
   });
@@ -274,6 +274,61 @@ describe("details", () => {
     expect(calls("open_url")).toEqual([{ url: "https://dashboard.instabox.sh/machines?open=m&tab=computer&mode=desktop" }]);
     await click("Stop");
     expect(screen.getByRole("dialog", { name: "Stop mac-1?" })).toBeTruthy();
+  });
+});
+
+describe("Windows", () => {
+  const windows = { ...fixture.windows, allowed: true };
+  const win = { ...mac({}, { id: "w", name: "win-1", size: "4 vCPU / 8 GB" }), mac: null, windows: true };
+  const open = async (over: Partial<AppState> = {}) => {
+    await show([win], { windows, ...over });
+    await userEvent.click(screen.getAllByRole("button", { name: "New sandbox" })[0]);
+    await click("Windows");
+  };
+
+  test("a new one has its own sizes and license price, and sleeps like Linux", async () => {
+    await open();
+    expect(screen.getByText(/Windows license: \$0\.16 an hour/)).toBeTruthy();
+    await click("16 vCPU / 32 GB");
+    expect(screen.getByText(/Windows license: \$0\.64 an hour/)).toBeTruthy();
+    await click("Create sandbox");
+    expect(calls("create_sandbox")).toEqual([
+      { name: "win-2", snapshotId: undefined, vcpus: 16, memMiB: 32768, autoSuspendAfterSeconds: 1800, ade: "t3", windows: true },
+    ]);
+  });
+
+  test("a snapshot picked for Linux does not follow to Windows, which offers its own", async () => {
+    await open();
+    await click("Linux");
+    await click("My snapshot");
+    await click("Windows");
+    expect(button("Windows Server 2025").getAttribute("aria-pressed")).toBe("true");
+    await click("My snapshot");
+    await click("Create sandbox");
+    expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "s6", windows: true }]);
+  });
+
+  test("a plan without Windows creates none", async () => {
+    await open({ tier: "free", windows: { ...windows, allowed: false } });
+    expect(screen.getByText("Windows needs the Pro plan")).toBeTruthy();
+    expect(button("Create sandbox").disabled).toBe(true);
+  });
+
+  test("an ADE that does not work with Windows is not set up", async () => {
+    mode("cmux");
+    await open();
+    expect(screen.getByText(/^cmux does not work with Windows yet/)).toBeTruthy();
+    await click("Create sandbox");
+    expect(calls("create_sandbox")[0].ade).toBeUndefined();
+  });
+
+  test("its menu has the power of Linux and a desktop, and resizes to Windows' sizes", async () => {
+    await show([win], { windows });
+    expect(await menu("win-1")).toEqual(expect.arrayContaining(["Open desktop", "Pause"]));
+    await userEvent.click(screen.getByRole("menuitem", { name: /^Resize/ }));
+    await click("8 vCPU / 16 GB", "menuitemradio");
+    expect(screen.queryByText("2 vCPU / 4 GB")).toBeNull();
+    expect(calls("resize")).toEqual([{ id: "w", vcpus: 8, memMiB: 16384 }]);
   });
 });
 

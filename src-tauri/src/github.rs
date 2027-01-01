@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::agents::{INSTALL_TIMEOUT_SECS, LOGIN_RUNS, winget};
 use crate::api::{Client, ExecRequest, ExecResult};
 use crate::gate::{Gate, guarded};
 use crate::sandbox::ensure_running;
@@ -33,9 +34,11 @@ pub(crate) const NO_GH: i32 = 20;
 pub(crate) const SIGNED_OUT: i32 = 21;
 
 /// Exits `NO_GH` without gh, `SIGNED_OUT` when `gh auth status` fails, else prints the login.
+/// Windows without gh is signed out: the sign-in installs it.
 fn status_command() -> String {
     format!(
-        "command -v gh >/dev/null 2>&1 || exit {NO_GH}\n\
+        "[ -z \"${{MSYSTEM:-}}\" ] || command -v gh >/dev/null 2>&1 || exit {SIGNED_OUT}\n\
+         command -v gh >/dev/null 2>&1 || exit {NO_GH}\n\
          gh auth status --hostname github.com >/dev/null 2>&1 || exit {SIGNED_OUT}\n\
          gh config get --host github.com user 2>/dev/null"
     )
@@ -67,22 +70,25 @@ impl LoginDir {
     }
 }
 
-/// `setsid -f` where there is none: macOS, whose perl makes the session.
+/// `setsid -f` where there is none: macOS and Windows, whose perl makes the session.
 const SETSID: &str = r#"command -v setsid >/dev/null 2>&1 || setsid() { shift; perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' -- "$@"; }"#;
 
 /// Starts the login detached and prints its temp dir as the last line. `setsid -f` keeps the
 /// login alive after the exec returns, in a session and process group of its own, whose id the
 /// shell around gh writes to `$d/pid`. gh's output goes to `$d/log`, and its exit code to
-/// `$d/exit` once it ends.
+/// `$d/exit` once it ends. Windows comes without gh, so there it is installed first.
 fn start_command() -> String {
+    let install = winget("GitHub.cli");
     let template = format!("{DIR_PREFIX}{}", "X".repeat(DIR_RANDOM));
     format!(
-        "command -v gh >/dev/null 2>&1 || exit {NO_GH}\n\
+        "if [ -n \"${{MSYSTEM:-}}\" ] && ! command -v gh >/dev/null 2>&1; then\n{install}\nfi\n\
+         command -v gh >/dev/null 2>&1 || exit {NO_GH}\n\
          {SETSID}\n\
          d=$(mktemp -d {template}) || exit 1\n\
          GH_PROMPT_DISABLED=1 GH_BROWSER=true NO_COLOR=1 GH_NO_UPDATE_NOTIFIER=1 \
          setsid -f nohup sh -c 'echo $$ >\"$1/pid\"; {LOGIN} </dev/null >\"$1/log\" 2>&1; \
          echo $? >\"$1/exit\"' sh \"$d\" >/dev/null 2>&1\n\
+         {LOGIN_RUNS}\n\
          echo \"$d\""
     )
 }
@@ -197,9 +203,13 @@ pub struct Account {
 }
 
 async fn exec(client: &Client, id: &str, cmd: String) -> Result<ExecResult> {
+    exec_within(client, id, cmd, EXEC_TIMEOUT_SECS).await
+}
+
+async fn exec_within(client: &Client, id: &str, cmd: String, secs: u32) -> Result<ExecResult> {
     let req = ExecRequest {
         cmd,
-        timeout_seconds: Some(EXEC_TIMEOUT_SECS),
+        timeout_seconds: Some(secs),
         ..Default::default()
     };
     Ok(client.exec(id, &req).await?)
@@ -316,7 +326,7 @@ where
     Fut: Future<Output = Result<()>>,
 {
     ensure_running(client, id).await?;
-    let out = exec(client, id, start_command()).await?;
+    let out = exec_within(client, id, start_command(), INSTALL_TIMEOUT_SECS).await?;
     if out.exit_code == NO_GH {
         bail!("GitHub CLI is not installed on the sandbox");
     }

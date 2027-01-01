@@ -3,10 +3,11 @@ import type { FormEvent } from "react";
 import type { createSandbox } from "./api";
 import { adeName, inTerminal, terminalApp } from "./ades";
 import type { Mode } from "./ades";
-import { thisComputer } from "./common";
+import { PRICING_URL } from "./AmpOrbs";
+import { openExternal, thisComputer } from "./common";
 import type { Run } from "./common";
-import { AppleMark } from "./icons";
-import { runsOnMac } from "./mac";
+import { AppleMark, WindowsMark } from "./icons";
+import { runsOffLinux, usd } from "./mac";
 import NewMacFields, { EMPTY_MAC, resolveMac } from "./NewMacFields";
 import Progress from "./Progress";
 import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
@@ -20,7 +21,7 @@ export function defaultSleep(choices: SleepChoice[]): number {
 }
 
 /** The name an empty Name field creates, shown in it in grey: dev-1, dev-2 and so on (mac-1 for
- * a Mac), the first that no sandbox in the list has (upper or lower case). */
+ * a Mac, win-1 for Windows), the first that no sandbox in the list has (upper or lower case). */
 export function suggestedName(sandboxes: SandboxView[], prefix = "dev"): string {
   const taken = new Set(sandboxes.map((s) => s.name.toLowerCase()));
   let n = 1;
@@ -30,11 +31,17 @@ export function suggestedName(sandboxes: SandboxView[], prefix = "dev"): string 
 
 const FREE_SIZE = "4 vCPU / 8 GB";
 
-/** What the create sets up, by mode. */
-function setupText(state: AppState, mode: Mode): string | null {
+const SYSTEMS = { linux: "Linux", windows: "Windows", mac: "macOS" };
+type System = keyof typeof SYSTEMS;
+
+/** What the create sets up, by mode and system. */
+function setupText(state: AppState, mode: Mode, system: System): string | null {
   if (mode === "instabox") return null;
+  if (system !== "linux" && !runsOffLinux(mode)) {
+    return `${adeName(state, mode)} does not work with ${system === "mac" ? "Macs" : "Windows"} yet. You can use this one over SSH, or pick T3 Code in the switcher first.`;
+  }
   if (mode === "t3") {
-    return `Installs T3${state.t3 ? ` ${state.t3}` : ""}, the same version as T3 Code on ${thisComputer()}. Then the sandbox opens in T3 Code.`;
+    return `Installs T3${state.t3 ? ` ${state.t3}` : ""}, the same version as T3 Code on ${thisComputer()}. Then the ${system === "mac" ? "new Mac" : "sandbox"} opens in T3 Code.`;
   }
   const name = adeName(state, mode);
   if (mode === "paradev") return `Sets the new sandbox up as a host with ${name}'s CLI, then opens a session on it. Without a signed-in CLI, you set it up in ${name}.`;
@@ -46,13 +53,6 @@ function setupText(state: AppState, mode: Mode): string | null {
     return `Installs ${name} on the sandbox. Then it opens in ${app ? app.name : `a terminal on ${thisComputer()}`}.`;
   }
   return `Sets the sandbox up for ${name}. Then it opens in ${name}.`;
-}
-
-/** What the create of a Mac sets up, by mode: only T3 Code runs on one. */
-function macSetupText(state: AppState, mode: Mode): string | null {
-  if (mode === "instabox") return null;
-  if (!runsOnMac(mode)) return `${adeName(state, mode)} does not work with Macs yet. You can use this one over SSH, or pick T3 Code in the switcher first.`;
-  return `Installs T3${state.t3 ? ` ${state.t3}` : ""}, the same version as T3 Code on ${thisComputer()}. Then the new Mac opens in T3 Code.`;
 }
 
 interface Props {
@@ -70,11 +70,16 @@ const cols = (n: number) => ({ gridTemplateColumns: `repeat(${n <= 3 ? Math.max(
 
 export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBack }: Props) {
   const systemId = useId();
-  const [pickedMac, setPickedMac] = useState(false);
+  const [picked, setPicked] = useState<System>("linux");
   const [macForm, setMacForm] = useState(EMPTY_MAC);
-  // The offer, once the user picks macOS.
-  const offer = pickedMac ? state.mac : null;
-  const info = !offer ? setupText(state, mode) : offer.allowed ? macSetupText(state, mode) : null;
+  // The offer of the system, once the user picks it.
+  const offer = picked === "mac" ? state.mac : null;
+  const windows = picked === "windows" ? state.windows : null;
+  const system: System = offer ? "mac" : windows ? "windows" : "linux";
+  const needsPro = (offer ?? windows)?.allowed === false;
+  // Windows has its own sizes and snapshots. The rest of its form is the Linux one.
+  const { sizes, snapshots } = windows ?? state;
+  const info = needsPro ? null : setupText(state, mode, system);
   const free = state.tier === "free";
   const fromId = useId();
   const sizeId = useId();
@@ -86,21 +91,25 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const [pickedSize, setPickedSize] = useState("");
   const [pickedSleep, setPickedSleep] = useState<number | null>(null);
 
-  const snapshotId = state.snapshots.some((s) => s.id === pickedSnapshot) ? pickedSnapshot : (state.snapshots[0]?.id ?? "");
-  const size = state.sizes.find((z) => z.label === pickedSize) ?? state.sizes[0];
+  const snapshotId = snapshots.some((s) => s.id === pickedSnapshot) ? pickedSnapshot : (snapshots[0]?.id ?? "");
+  const size = sizes.find((z) => z.label === pickedSize) ?? sizes[0];
   const sleep =
     pickedSleep !== null && state.sleepChoices.some((c) => c.seconds === pickedSleep) ? pickedSleep : defaultSleep(state.sleepChoices);
+  const systems = (["linux", "windows", "mac"] as const).filter((os) => os === "linux" || state[os]);
   const working = state.progress !== null && state.progress.step !== "done" && !state.progress.error;
   // A failed create left a sandbox: offer only Retry on it (or Dismiss), not a second one.
   const failedWithSandbox = !!state.progress?.machineId && !!state.progress.error;
   // An empty field creates the name it shows in grey. A field of spaces shows none, so it creates none.
-  const suggested = suggestedName(state.sandboxes, offer ? "mac" : "dev");
+  const suggested = suggestedName(state.sandboxes, { linux: "dev", windows: "win", mac: "mac" }[system]);
   const newName = name === "" ? suggested : name.trim();
   const canCreate =
     newName !== "" &&
+    !needsPro &&
     !working &&
     !failedWithSandbox &&
     (offer ? resolveMac(offer, macForm).ready : (free || size !== undefined) && (!fromSnapshot || snapshotId !== ""));
+
+  const ade = mode !== "instabox" && (system === "linux" || runsOffLinux(mode)) ? mode : undefined;
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -113,7 +122,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
           snapshotId: snapshot?.id,
           vcpus: macSize.vcpus,
           memMiB: macSize.memMiB,
-          ade: mode !== "instabox" && runsOnMac(mode) ? mode : undefined,
+          ade,
           mac,
         },
         macSize.name,
@@ -128,7 +137,8 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
         vcpus: free ? 4 : size.vcpus,
         memMiB: free ? 8192 : size.memMiB,
         autoSuspendAfterSeconds: free ? 1800 : sleep,
-        ade: mode === "instabox" ? undefined : mode,
+        ade,
+        windows: !!windows || undefined,
       },
       free ? FREE_SIZE : size.label,
     );
@@ -138,19 +148,26 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     <form className="view-form" onSubmit={submit}>
       <div className="scroll">
         <div className="stack">
-          {state.mac && (
+          {(state.mac || state.windows) && (
             <div className="field">
               <span id={systemId} className="section-label">
                 System
               </span>
-              <div className="seg" role="group" aria-labelledby={systemId} style={cols(2)}>
-                <button type="button" aria-pressed={!offer} onClick={() => setPickedMac(false)}>
-                  Linux
-                </button>
-                <button type="button" aria-pressed={!!offer} onClick={() => setPickedMac(true)}>
-                  <AppleMark />
-                  macOS
-                </button>
+              <div className="seg" role="group" aria-labelledby={systemId} style={cols(systems.length)}>
+                {systems.map((os) => (
+                  <button
+                    type="button"
+                    key={os}
+                    aria-pressed={os === system}
+                    onClick={() => {
+                      setPicked(os);
+                      setFromSnapshot(false);
+                    }}
+                  >
+                    {os === "mac" ? <AppleMark /> : os === "windows" && <WindowsMark />}
+                    {SYSTEMS[os]}
+                  </button>
+                ))}
               </div>
             </div>
           )}
@@ -162,9 +179,17 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
             <input id="sb-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={suggested} autoComplete="off" />
           </div>
 
-          {offer && <NewMacFields offer={offer} form={macForm} onChange={setMacForm} />}
-
-          {!offer && (
+          {needsPro ? (
+            <div className="info upgrade">
+              <span className="strong">{offer ? "Macs need" : "Windows needs"} the Pro plan</span>
+              <span className="small muted">Linux sandboxes work on your plan.</span>
+              <button type="button" className="btn" onClick={() => openExternal(PRICING_URL)}>
+                See plans
+              </button>
+            </div>
+          ) : offer ? (
+            <NewMacFields offer={offer} form={macForm} onChange={setMacForm} />
+          ) : (
             <>
               <div className="field">
                 <span id={fromId} className="section-label">
@@ -172,15 +197,15 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                 </span>
                 <div className="seg" role="group" aria-labelledby={fromId} style={cols(2)}>
                   <button type="button" aria-pressed={!fromSnapshot} onClick={() => setFromSnapshot(false)}>
-                    Standard Linux
+                    {windows ? "Windows Server 2025" : "Standard Linux"}
                   </button>
-                  <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
+                  <button type="button" aria-pressed={fromSnapshot} disabled={snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
                     My snapshot
                   </button>
                 </div>
                 {fromSnapshot && (
                   <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
-                    {state.snapshots.map((s) => (
+                    {snapshots.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
                       </option>
@@ -193,19 +218,24 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                 <span id={sizeId} className="section-label">
                   Size
                 </span>
-                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : state.sizes.length)}>
+                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : windows ? 2 : sizes.length)}>
                   {free ? (
                     <button type="button" aria-pressed={true} disabled>
                       {FREE_SIZE}
                     </button>
                   ) : (
-                    state.sizes.map((z) => (
+                    sizes.map((z) => (
                       <button type="button" key={z.label} aria-pressed={z.label === size?.label} onClick={() => setPickedSize(z.label)}>
                         {z.label}
                       </button>
                     ))
                   )}
                 </div>
+                {!!windows?.licenseVcpuHourUsd && size && (
+                  <p className="small muted">
+                    Windows license: {usd(windows.licenseVcpuHourUsd * size.vcpus)} an hour while it runs, on top of vCPU and memory.
+                  </p>
+                )}
               </div>
 
               <div className="field">

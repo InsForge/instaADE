@@ -83,7 +83,17 @@ On a [macOS sandbox](macs.md), the setup does the same with what macOS has:
 - macOS has no `/etc/machine-id`, which T3's folder is named after. Each start writes the Mac's hardware id there, so a Mac made from a snapshot gets a T3 of its own.
 - T3 works in `~/workspace`.
 
-The app sends one script for both systems, and the sandbox runs its own part. The Mac's part has a setup id of its own, and keeps the same rule: a busy T3 is left as it is.
+The app sends one script for every system, and the sandbox runs its own part. Each part has a setup id of its own, and keeps the same rule: a busy T3 is left as it is.
+
+### On Windows
+
+On a [Windows sandbox](windows.md), whose shell is Git Bash:
+
+- T3's Windows build goes to `C:\t3`, with `~/bin/t3` linked to it.
+- A scheduled task, `t3-instabox`, runs T3 in the desktop session, which Windows signs in to at each boot. It throws T3's output away, since it holds pairing codes.
+- Each start writes the sandbox's id to Git Bash's `/etc/machine-id`, which T3's folder is named after, so a sandbox made from a snapshot gets a T3 of its own.
+- The idle check is `src-tauri/assets/t3-probe-windows`, as Windows has no python3. InstaADE runs it before it updates T3. Auto sleep does not ask it.
+- T3 works in `~/workspace`.
 
 ### Local proxy
 

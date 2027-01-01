@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::ade::{Pairing, Platform, Probe};
+use crate::api::Os;
 use crate::process::{RunError, command, run_bounded};
 
 pub const ID: &str = "t3";
@@ -106,6 +107,9 @@ pub const PROBE: Probe = Probe {
     script: include_str!("../../assets/t3-probe"),
 };
 
+/// `PROBE` on Windows, at the same path: one file that is both sh and JavaScript.
+const WINDOWS_PROBE: &str = include_str!("../../assets/t3-probe-windows");
+
 const PROBE_EOF: &str = "INSTABOX_PROBE_EOF";
 
 /// The preload `t3 serve` loads through NODE_OPTIONS, written to the sandbox by the setup. The
@@ -130,6 +134,11 @@ pub const STOP_SCRIPT: &str = r#"if [ "$(uname -s)" = Darwin ]; then
   job="gui/$(id -u)/sh.instabox.t3"
   launchctl bootout "$job" 2>/dev/null
   for _ in $(seq 40); do launchctl print "$job" >/dev/null 2>&1 || break; sleep 0.5; done
+  exit 0
+fi
+if [ -n "${MSYSTEM:-}" ]; then
+  rm -f "$HOME/.local/share/t3-instabox/pid"
+  schtasks /end /tn t3-instabox >/dev/null 2>&1; taskkill /f /t /im t3.exe >/dev/null 2>&1
   exit 0
 fi
 sudo systemctl stop t3-instabox; sudo systemctl reset-failed t3-instabox 2>/dev/null || true"#;
@@ -385,6 +394,101 @@ for _ in $(seq 60); do
 done
 echo "T3 server did not start" >&2; exit 1"##;
 
+/// `INSTALL_TEMPLATE` on Windows, whose shell is Git Bash. Its `curl` takes no Unix path, and a
+/// folder just unpacked cannot always be renamed, so `complete` marks a whole one.
+const WINDOWS_INSTALL_TEMPLATE: &str = r##"v=__VERSION__
+name="t3-$v-win32-x64"
+base="https://github.com/pingdotgg/t3code/releases/download/v$v"
+if [ ! -e "/c/t3/$name/complete" ]; then
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  (cd "$tmp"
+  curl -fsSLO "$base/$name.zip"
+  curl -fsSLO "$base/SHA256SUMS"
+  awk -v f="$name.zip" '$2 == f || $2 == "*" f' SHA256SUMS > want
+  [ -s want ] || { echo "no checksum for $name.zip in SHA256SUMS" >&2; exit 1; }
+  sha256sum -c --quiet want
+  mkdir -p /c/t3
+  unzip -qo "$name.zip" -d /c/t3
+  touch "/c/t3/$name/complete")
+  rm -rf "$tmp"
+fi
+"##;
+
+/// `SERVICE_TEMPLATE` on Windows. A scheduled task runs T3 in the desktop session at each logon,
+/// which Windows does by itself at boot; `conhost --headless` keeps its console off the desktop.
+/// The launcher writes the sandbox's id to `/etc/machine-id`, which the pairing reads, and starts
+/// T3 again when it ends, until a stop or a newer launcher takes its `pid` away. It adds the
+/// folders agents and `gh` install to, as the session may be older than they are. `~/bin/t3`
+/// links T3 `$v`, and lets Git Bash turn `/c/...` into `C:/...` for it. The `setup` id alone says
+/// whether the files are this build's.
+const WINDOWS_SERVICE_TEMPLATE: &str = r##"probe=/usr/local/lib/instabox/activity.d/t3
+dir="$HOME/.local/share/t3-instabox"
+new=$(mktemp -d)
+trap 'rm -rf "$new"' EXIT
+cat > "$new/t3-probe" <<'__PROBE_EOF__'
+__PROBE__
+__PROBE_EOF__
+cat > "$new/forwarded-host.cjs" <<'__PRELOAD_EOF__'
+__PRELOAD__
+__PRELOAD_EOF__
+cat > "$new/start" <<'S'
+#!/bin/bash -l
+# At the first boot from a snapshot, instabox writes the new id only as this starts.
+sleep 5
+identity=$(tr -cd a-z0-9_ < /c/ProgramData/instabox/machine-id)
+[ -n "$identity" ] || exit 1
+identity=${identity#m_}
+echo "$identity" > /etc/machine-id
+mkdir -p "$HOME/workspace"
+export PATH="$PATH:$HOME/AppData/Local/Microsoft/WinGet/Links:/c/Program Files/GitHub CLI"
+dir="$HOME/.local/share/t3-instabox"
+export NODE_OPTIONS="--require=$(cygpath -m "$dir/forwarded-host.cjs")"
+echo $$ > "$dir/pid"
+while [ "$(cat "$dir/pid" 2>/dev/null)" = $$ ]; do
+  t3 serve --host 0.0.0.0 --port 3774 --base-dir "$HOME/.t3-instabox/$identity" "$HOME/workspace" >/dev/null 2>&1
+  sleep 5
+done
+S
+running() { schtasks /query /tn t3-instabox 2>/dev/null | grep -q Running; }
+link="exec /c/t3/t3-${v:-}-win32-x64/t3.exe"
+changed=0
+if [ -n "${v:-}" ] && ! grep -qsF "$link " "$HOME/bin/t3"; then changed=1; fi
+[ "$(cat "$dir/setup" 2>/dev/null)" = __SETUP_ID__ ] || changed=1
+if [ "$changed" = 1 ] && running; then
+  case "$(sh "$new/t3-probe" 2>/dev/null)" in
+    *'"busy":false'*) ;;
+    *) echo "T3 is busy, update deferred" >&2; exit 3 ;;
+  esac
+fi
+if [ "$changed" = 1 ] || ! running; then
+  rm -f "$dir/pid"
+  schtasks /end /tn t3-instabox >/dev/null 2>&1 || true
+  taskkill /f /t /im t3.exe >/dev/null 2>&1 || true
+  mkdir -p "$dir" "$HOME/bin" "${probe%/*}"
+  cp "$new/t3-probe" "$probe"
+  cp "$new/forwarded-host.cjs" "$new/start" "$dir/"
+  if [ -n "${v:-}" ]; then
+    printf '#!/bin/sh\nunset MSYS2_ARG_CONV_EXCL\n%s "$@"\n' "$link" > "$HOME/bin/t3"
+  fi
+  powershell -NoProfile -Command '$ErrorActionPreference = "Stop"
+$run = "--headless `"$env:ProgramFiles\Git\bin\bash.exe`" -l `"$env:USERPROFILE\.local\share\t3-instabox\start`""
+Register-ScheduledTask t3-instabox -Force -Action (New-ScheduledTaskAction -Execute conhost.exe -Argument $run) `
+  -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) `
+  -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest) `
+  -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries) | Out-Null
+Start-ScheduledTask t3-instabox'
+fi
+for _ in $(seq 60); do
+  state="$HOME/.t3-instabox/$(cat /etc/machine-id 2>/dev/null || true)/userdata/server-runtime.json"
+  if [ -s "$state" ] && curl -s http://127.0.0.1:3774/ >/dev/null; then
+    echo __SETUP_ID__ > "$dir/setup"
+    exit 0
+  fi
+  sleep 1
+done
+echo "T3 server did not start" >&2; exit 1"##;
+
 /// True when `v` is safe to put in a script: `[0-9A-Za-z.+-]+`.
 pub fn valid_version(v: &str) -> bool {
     !v.is_empty()
@@ -392,31 +496,23 @@ pub fn valid_version(v: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
 }
 
-/// Which part of a script runs: `on_either` sends both, and the sandbox picks its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Os {
-    Linux,
-    Mac,
-}
-
 /// The service part with the probe and the preload in it, and `__SETUP_ID__` still open.
 fn service_template(os: Os) -> String {
-    for (text, eof) in [
-        (PROBE.script, PROBE_EOF),
-        (FORWARDED_HOST, FORWARDED_HOST_EOF),
-    ] {
+    let (probe, template) = match os {
+        Os::Linux => (PROBE.script, SERVICE_TEMPLATE),
+        Os::Mac => (PROBE.script, MAC_SERVICE_TEMPLATE),
+        Os::Windows => (WINDOWS_PROBE, WINDOWS_SERVICE_TEMPLATE),
+    };
+    for (text, eof) in [(probe, PROBE_EOF), (FORWARDED_HOST, FORWARDED_HOST_EOF)] {
         assert!(!text.contains(eof), "{eof} is in the text it ends");
     }
-    let probe = PROBE.script.strip_suffix('\n').unwrap_or(PROBE.script);
+    let probe = probe.strip_suffix('\n').unwrap_or(probe);
     let preload = FORWARDED_HOST.strip_suffix('\n').unwrap_or(FORWARDED_HOST);
-    match os {
-        Os::Linux => SERVICE_TEMPLATE,
-        Os::Mac => MAC_SERVICE_TEMPLATE,
-    }
-    .replace("__PROBE_EOF__", PROBE_EOF)
-    .replace("__PROBE__", probe)
-    .replace("__PRELOAD_EOF__", FORWARDED_HOST_EOF)
-    .replace("__PRELOAD__", preload)
+    template
+        .replace("__PROBE_EOF__", PROBE_EOF)
+        .replace("__PROBE__", probe)
+        .replace("__PRELOAD_EOF__", FORWARDED_HOST_EOF)
+        .replace("__PRELOAD__", preload)
 }
 
 /// Names this build's service part: the first 16 hex digits of its SHA-256. Any change to the
@@ -447,7 +543,7 @@ pub fn setup_line() -> String {
 
 /// True when the output of `VERSION_SCRIPT` shows a server started with this build's setup.
 pub fn setup_current(version_output: &str) -> bool {
-    [Os::Linux, Os::Mac]
+    [Os::Linux, Os::Mac, Os::Windows]
         .map(setup_line_on)
         .iter()
         .any(|want| version_output.lines().any(|l| l.trim() == want))
@@ -462,6 +558,7 @@ fn setup_on(os: Os, version: &str) -> String {
     let install = match os {
         Os::Linux => INSTALL_TEMPLATE,
         Os::Mac => MAC_INSTALL_TEMPLATE,
+        Os::Windows => WINDOWS_INSTALL_TEMPLATE,
     };
     format!(
         "set -eu\n{}{}",
@@ -474,11 +571,12 @@ fn refresh_on(os: Os) -> String {
     format!("set -eu\n{}", service_script(os))
 }
 
-/// One script of both parts, under a first line that names it. The sandbox runs its own part,
-/// so no caller must know which it is.
-fn on_either(name: &str, part: impl Fn(Os) -> String) -> String {
+/// One script of every system's part, under a first line that names it. The sandbox runs its own
+/// part, so no caller must know which it is. Only Git Bash, Windows's shell, sets `MSYSTEM`.
+fn on_any(name: &str, part: impl Fn(Os) -> String) -> String {
     format!(
-        "# {name}\nif [ \"$(uname -s)\" = Darwin ]; then\n{}\nfi\n{}",
+        "# {name}\nif [ -n \"${{MSYSTEM:-}}\" ]; then\n{}\nelif [ \"$(uname -s)\" = Darwin ]; then\n{}\nfi\n{}",
+        part(Os::Windows),
         part(Os::Mac),
         part(Os::Linux)
     )
@@ -490,13 +588,13 @@ pub fn setup_script(version: &str) -> String {
     if !valid_version(version) {
         return "echo 'invalid T3 version' >&2; exit 1".to_string();
     }
-    on_either(&format!("T3 setup {version}"), |os| setup_on(os, version))
+    on_any(&format!("T3 setup {version}"), |os| setup_on(os, version))
 }
 
 /// Script that brings the service of the T3 on the sandbox to this build's setup, at the
 /// version it has. It exits 3 when T3 is busy and a restart must wait.
 pub fn refresh_script() -> String {
-    on_either("T3 refresh", refresh_on)
+    on_any("T3 refresh", refresh_on)
 }
 
 /// The code from the `Token: <code>` line of `t3 pair`.
@@ -861,10 +959,9 @@ mod tests {
     #[test]
     fn a_mac_gets_its_own_part_and_never_runs_the_linux_one() {
         let s = setup_script("0.1.12");
-        let (mac, linux) = s.split_once("\nfi\nset -eu\n").unwrap();
-        assert!(mac.starts_with(
-            "# T3 setup 0.1.12\nif [ \"$(uname -s)\" = Darwin ]; then\nset -eu\nv=0.1.12\n"
-        ));
+        let (_, either) = s.split_once("\nelif ").unwrap();
+        let (mac, linux) = either.split_once("\nfi\nset -eu\n").unwrap();
+        assert!(mac.starts_with("[ \"$(uname -s)\" = Darwin ]; then\nset -eu\nv=0.1.12\n"));
         assert!(
             mac.ends_with("exit 1"),
             "the Mac's part ends the script itself"
@@ -907,6 +1004,32 @@ mod tests {
             assert!(!s.contains(open), "{open}");
         }
         assert!(setup_current(&format!("t3 v0.1.12\nsetup {mac}\n")));
+    }
+
+    /// The idle check, which has no python3 there, comes before anything is stopped or written.
+    #[test]
+    fn windows_gets_its_own_part_with_its_own_probe_and_id() {
+        let s = setup_on(Os::Windows, "0.1.12");
+        let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        assert!(at("sha256sum -c") < at("unzip") && at("unzip") < at("touch"));
+        assert!(at("exit 3 ;;") < at("taskkill") && at("taskkill") < at("cp \"$new/t3-probe\""));
+        assert!(!s.contains("python3 \"") && !s.contains("sudo"));
+        // The probes of both systems call the same runs done.
+        for status in [
+            "completed",
+            "waiting",
+            "interrupted",
+            "failed",
+            "cancelled",
+            "rolled_back",
+        ] {
+            assert!(PROBE.script.contains(&format!("\"{status}\"")), "{status}");
+            assert!(WINDOWS_PROBE.contains(&format!("'{status}'")), "{status}");
+        }
+        assert!(setup_current(&setup_line_on(Os::Windows)));
+        assert!(setup_script("0.1.12").starts_with(
+            "# T3 setup 0.1.12\nif [ -n \"${MSYSTEM:-}\" ]; then\nset -eu\nv=0.1.12\n"
+        ));
     }
 
     /// The launcher hands T3's output, which holds its pairing token, to no file.

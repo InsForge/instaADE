@@ -33,6 +33,7 @@ export const createSandbox = (a: {
   ade?: AdeId;
   /** A macOS sandbox: how it is paid, and its environment variables. None: Linux. */
   mac?: { billing: MacBilling; env: Record<string, string> };
+  windows?: boolean;
 }) => invoke<void>("create_sandbox", a);
 /** Sets the ADE up on the sandbox, then opens it. What the user does next in the ADE, if anything, goes in state.nextSteps. */
 export const connectSandbox = (id: string, ade: AdeId) => invoke<void>("connect_sandbox", { id, ade });

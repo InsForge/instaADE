@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use crate::ade::{Ade, Host, HostState, Open, SETUP_EXIT_BUSY};
 use crate::api::{
     Client, CreateMachineRequest, ExecRequest, ExecResult, MAC_TEMPLATE, MachineSpec,
-    StartMacRequest, UpdateMachineRequest,
+    StartMacRequest, UpdateMachineRequest, WINDOWS_TEMPLATE,
 };
 use crate::sandbox::sync::{Refresh, SyncOutcome, refresh, sync_if_pairing_needs_it};
 use crate::sandbox::view::mark;
@@ -21,6 +21,8 @@ use crate::sandbox::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
+    /// Windows Server, as instabox makes it.
+    Windows,
     Standard,
     Snapshot(String),
 }
@@ -163,11 +165,12 @@ pub async fn create(
         template_id: match req.source {
             Source::Standard if mac.is_some() => Some(MAC_TEMPLATE.to_string()),
             Source::Standard => Some("agent-browser".to_string()),
+            Source::Windows => Some(WINDOWS_TEMPLATE.to_string()),
             Source::Snapshot(_) => None,
         },
         snapshot_id: match &req.source {
             Source::Snapshot(id) => Some(id.clone()),
-            Source::Standard => None,
+            Source::Standard | Source::Windows => None,
         },
         vcpus: Some(req.spec.vcpus),
         mem_mib: Some(req.spec.mem_mib),
@@ -2412,6 +2415,30 @@ mod tests {
                 .unwrap();
             assert_eq!(id, "m1");
         }
+    }
+
+    #[tokio::test]
+    async fn a_windows_create_names_its_template_and_sleeps_as_linux() {
+        let server = MockServer::start().await;
+        me(&server, "pro").await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "name": req().name, "templateId": "windows", "autoSuspendAfterSeconds": 1800,
+                "vcpus": req().spec.vcpus, "memMiB": req().spec.mem_mib
+            })))
+            .respond_with(ResponseTemplate::new(202).set_body_json(op(
+                "succeeded",
+                Some(machine("running", serde_json::json!({}))),
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let windows = NewSandbox {
+            source: Source::Windows,
+            ..req()
+        };
+        create(&client(&server), &windows, &|_| {}).await.unwrap();
     }
 
     #[tokio::test]

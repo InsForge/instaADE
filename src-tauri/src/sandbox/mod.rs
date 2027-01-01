@@ -10,7 +10,7 @@ use chrono::Utc;
 use tokio::time::Instant;
 
 use crate::ade::Ade;
-use crate::api::{self, Action, Client, Machine, Operation};
+use crate::api::{self, Action, Client, Machine, Operation, Os};
 
 /// Why a create, wake or connect did not finish. `Display` is written for people.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,8 +36,8 @@ pub enum SandboxError {
     MacStopped,
     /// No Mac is free, so the sandbox waits in line for one and starts by itself.
     MacWaiting,
-    /// The ADE is not set up on macOS sandboxes yet.
-    NotOnMac(Ade),
+    /// The ADE is not set up on macOS or Windows sandboxes yet.
+    NotOn(Os, Ade),
     Api(api::Error),
 }
 
@@ -78,8 +78,9 @@ impl fmt::Display for SandboxError {
                 f,
                 "No Mac is free right now. This one is in line and starts by itself."
             ),
-            SandboxError::NotOnMac(ade) => {
-                write!(f, "{} is not available on Macs yet", ade.name())
+            SandboxError::NotOn(os, ade) => {
+                let os = if *os == Os::Mac { "Macs" } else { "Windows" };
+                write!(f, "{} is not available on {os} yet", ade.name())
             }
             SandboxError::Api(e) if e.is_network() => f.write_str(crate::errors::NO_CONNECTION),
             SandboxError::Api(e) => write!(f, "{}", e.message),

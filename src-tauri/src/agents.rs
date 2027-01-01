@@ -35,14 +35,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::api::{Client, ExecRequest, ExecResult};
+use crate::api::{Client, ExecRequest, ExecResult, Os};
 use crate::gate::{Gate, guarded};
 use crate::sandbox::ensure_running;
 use crate::ssh::{self, SshTokenStore};
 
 const EXEC_TIMEOUT_SECS: u32 = 30;
-/// The start of a login on a Mac may install the agent first.
-const MAC_START_TIMEOUT_SECS: u32 = 300;
+/// The start of a login on a Mac or on Windows may install the agent first.
+pub(crate) const INSTALL_TIMEOUT_SECS: u32 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,22 +76,25 @@ impl Agent {
         )
     }
 
-    fn status_on(self, mac: bool) -> String {
-        if mac {
+    fn status_on(self, os: Os) -> String {
+        if os == Os::Mac {
             self.mac_status()
         } else {
             self.status().to_string()
         }
     }
 
-    /// The agent's command, and what installs it on a Mac, whose image has neither agent.
-    fn mac_install(self) -> (&'static str, &'static str) {
-        match self {
-            Agent::Claude => (
+    /// The agent's command, and what installs it on a Mac or on Windows, whose images have
+    /// neither agent.
+    fn install_on(self, os: Os) -> (&'static str, String) {
+        match (self, os) {
+            (Agent::Claude, Os::Windows) => ("claude", winget("Anthropic.ClaudeCode")),
+            (Agent::Codex, Os::Windows) => ("codex", winget("OpenAI.Codex")),
+            (Agent::Claude, _) => (
                 "claude",
-                "curl -fsSL https://claude.ai/install.sh | bash >&2",
+                "curl -fsSL https://claude.ai/install.sh | bash >&2".into(),
             ),
-            Agent::Codex => ("codex", "npm install -g @openai/codex >&2"),
+            (Agent::Codex, _) => ("codex", "npm install -g @openai/codex >&2".into()),
         }
     }
 
@@ -101,6 +104,15 @@ impl Agent {
             Agent::Codex => "Codex",
         }
     }
+}
+
+/// Installs a package on Windows with its own package manager, and makes it found at once.
+pub(crate) fn winget(id: &str) -> String {
+    format!(
+        "winget install -e --id {id} --source winget --silent --disable-interactivity \
+         --accept-source-agreements --accept-package-agreements >&2\n\
+         PATH=\"$PATH:$HOME/AppData/Local/Microsoft/WinGet/Links:/c/Program Files/GitHub CLI\""
+    )
 }
 
 /// Waits and limits of the flow. Short under test so flow tests stay fast.
@@ -213,18 +225,26 @@ fn start_command(agent: Agent) -> String {
 /// Runs what follows as the same user in the desktop session of a Mac.
 const MAC_SESSION: &str = r#"sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -H"#;
 
+/// Windows ends what an exec started and left behind, unless it got away into a session of its
+/// own. So an exec there waits for the first output of the login it starts.
+pub(crate) const LOGIN_RUNS: &str =
+    r#"[ -z "${MSYSTEM:-}" ] || for _ in $(seq 100); do [ -s "$d/log" ] && break; sleep 0.1; done"#;
+
 /// `start_command` on a Mac. It installs the agent when it is missing. macOS has no `setsid`,
 /// and its `script` needs a terminal, so perl, which macOS brings, puts the login in a session
 /// of its own and writes its id to `$d/pid`. It runs in the desktop session, where the Keychain
 /// is. Codex prints its sign-in URL and ignores `$BROWSER`: the URL is then in `$d/log`.
-fn mac_start_command(agent: Agent) -> String {
-    let (cli, install) = agent.mac_install();
+/// Windows's Git Bash is as macOS here, but has no desktop session to reach: agents keep their
+/// sign-in in files there.
+fn start_command_on(os: Os, agent: Agent) -> String {
+    let (cli, install) = agent.install_on(os);
+    let session = if os == Os::Mac { MAC_SESSION } else { "" };
     format!(
         r##"export PATH="$HOME/.local/bin:$PATH"
 if ! command -v {cli} >/dev/null 2>&1; then
   {install}
   hash -r
-  command -v {cli} >/dev/null 2>&1 || {{ echo "{label} could not be installed" >&2; exit {MAC_NOT_INSTALLED}; }}
+  command -v {cli} >/dev/null 2>&1 || {{ echo "{label} could not be installed" >&2; exit {NOT_INSTALLED}; }}
 fi
 d=$(mktemp -d {DIR_PREFIX}{random}) || exit 1
 printf '#!/bin/sh
@@ -238,7 +258,8 @@ exec perl -MPOSIX -e 'POSIX::setsid(); open F, ">", shift; print F "$$
 "; close F; exec @ARGV' "$d/pid" {login} </dev/null >"$d/log" 2>&1
 __RUN_EOF__
 chmod +x "$d/browser" "$d/run"
-{MAC_SESSION} sh -c 'nohup "$1/run" >/dev/null 2>&1 </dev/null &' _ "$d" || exit 1
+{session} sh -c 'nohup "$1/run" >/dev/null 2>&1 </dev/null &' _ "$d" || exit 1
+{LOGIN_RUNS}
 echo "$d""##,
         label = agent.label(),
         random = "X".repeat(DIR_RANDOM),
@@ -246,8 +267,8 @@ echo "$d""##,
     )
 }
 
-/// Exit code of `mac_start_command` when the agent is missing and does not install.
-const MAC_NOT_INSTALLED: i32 = 4;
+/// Exit code of `start_command_on` when the agent is missing and does not install.
+const NOT_INSTALLED: i32 = 4;
 
 /// Best effort: stops the process group the login runs in (its id is in `$d/pid`), so a login
 /// the user runs on the sandbox stays, then drops the temp dir. Both happen only when the dir
@@ -278,8 +299,8 @@ async fn exec_within(client: &Client, id: &str, cmd: String, secs: u32) -> Resul
 }
 
 /// True when the agent's own status command exits 0. Runs one exec; do not call on a timer.
-pub async fn signed_in(client: &Client, id: &str, agent: Agent, mac: bool) -> bool {
-    exec(client, id, agent.status_on(mac))
+pub async fn signed_in(client: &Client, id: &str, agent: Agent, os: Os) -> bool {
+    exec(client, id, agent.status_on(os))
         .await
         .is_ok_and(|r| r.exit_code == 0)
 }
@@ -310,7 +331,13 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent, mac: bool) -> bo
 /// It writes a new file next to the end and renames it over, with the old file's mode. python3
 /// runs it, else node, and both give the same values, but for the order of keys that look like
 /// integers, which node, like Claude Code, puts first.
-const ONBOARDING_COMMAND: &str = r#"if command -v python3 >/dev/null 2>&1; then
+///
+/// Windows has neither. There a signed-in Claude Code's file is an object with keys, so the flag
+/// goes in front of them.
+const ONBOARDING_COMMAND: &str = r#"if [ -n "${MSYSTEM:-}" ]; then
+  grep -q '"hasCompletedOnboarding": *true' ~/.claude.json ||
+    sed -i '0,/{/s//{ "hasCompletedOnboarding": true,/' ~/.claude.json
+elif command -v python3 >/dev/null 2>&1; then
 python3 - <<'__ONBOARDING_EOF__'
 import contextlib, errno, json, math, os, re, stat, sys, time
 from decimal import Decimal
@@ -667,14 +694,20 @@ async fn sign_in_with(
     spawner: &dyn ForwardSpawner,
     timing: Timing,
 ) -> Result<()> {
-    let mac = ensure_running(client, id).await?.is_mac();
-    let out = if mac {
-        exec_within(client, id, mac_start_command(agent), MAC_START_TIMEOUT_SECS).await?
+    let os = ensure_running(client, id).await?.os();
+    let out = if os != Os::Linux {
+        exec_within(
+            client,
+            id,
+            start_command_on(os, agent),
+            INSTALL_TIMEOUT_SECS,
+        )
+        .await?
     } else {
         exec(client, id, start_command(agent)).await?
     };
-    if mac && out.exit_code == MAC_NOT_INSTALLED {
-        bail!("{} could not be installed on the Mac", agent.label());
+    if os != Os::Linux && out.exit_code == NOT_INSTALLED {
+        bail!("{} could not be installed on the sandbox", agent.label());
     }
     let last = out.stdout.lines().last().unwrap_or_default();
     if out.exit_code != 0 || last.is_empty() {
@@ -690,7 +723,7 @@ async fn sign_in_with(
         );
     };
     let result = finish(
-        client, store, id, agent, mac, &open_url, gate, spawner, timing, &dir,
+        client, store, id, agent, os, &open_url, gate, spawner, timing, &dir,
     )
     .await;
     // Best effort: stop a login nobody finished, and drop the temp dir.
@@ -714,7 +747,7 @@ async fn finish(
     store: &dyn SshTokenStore,
     id: &str,
     agent: Agent,
-    mac: bool,
+    os: Os,
     open_url: &impl Fn(&str) -> Result<()>,
     gate: &dyn Gate,
     spawner: &dyn ForwardSpawner,
@@ -724,9 +757,9 @@ async fn finish(
     let started = Instant::now();
     let url = loop {
         let d = dir.as_str();
-        // On a Mac also what the login printed (`mac_start_command`). Claude Code prints
+        // Off Linux also what the login printed (`start_command_on`). Claude Code prints
         // another URL too, for a code typed by hand, so only one with a local callback counts.
-        let cmd = if mac {
+        let cmd = if os != Os::Linux {
             format!("cat '{d}/url' '{d}/log' 2>/dev/null")
         } else {
             format!("cat '{d}/url' 2>/dev/null")
@@ -735,7 +768,7 @@ async fn finish(
         if let Some(url) = out
             .stdout
             .split_whitespace()
-            .filter(|w| !mac || callback_port(w).is_some())
+            .filter(|w| os == Os::Linux || callback_port(w).is_some())
             .find(|w| w.starts_with("https://"))
         {
             break url.to_owned();
@@ -758,7 +791,7 @@ async fn finish(
     let waiting = Instant::now();
     loop {
         tokio::time::sleep(timing.status_poll).await;
-        if exec(client, id, agent.status_on(mac)).await?.exit_code == 0 {
+        if exec(client, id, agent.status_on(os)).await?.exit_code == 0 {
             return Ok(());
         }
         // ssh exits at once when the port is busy or the login is refused.
@@ -824,7 +857,7 @@ mod tests {
             (Agent::Claude, "https://claude.ai/install.sh"),
             (Agent::Codex, "npm install -g @openai/codex"),
         ] {
-            let cmd = mac_start_command(agent);
+            let cmd = start_command_on(Os::Mac, agent);
             let cli = agent.login().split(' ').next().unwrap();
             // Installed only when missing, and the login starts only once it is there.
             let check = cmd.find(&format!("if ! command -v {cli}")).unwrap();
@@ -835,9 +868,24 @@ mod tests {
             // macOS has neither of these, or not as Linux has them.
             assert!(!cmd.contains("setsid -f") && !cmd.contains("script -q"));
             assert!(cmd.ends_with("\necho \"$d\""));
-            let status = agent.status_on(true);
+            let status = agent.status_on(Os::Mac);
             assert!(status.contains("launchctl asuser") && status.contains(agent.status()));
-            assert_eq!(agent.status_on(false), agent.status());
+            assert_eq!(agent.status_on(Os::Linux), agent.status());
+        }
+    }
+
+    #[test]
+    fn windows_installs_the_agent_and_logs_in_outside_of_any_mac_session() {
+        for (agent, id) in [
+            (Agent::Claude, "Anthropic.ClaudeCode"),
+            (Agent::Codex, "OpenAI.Codex"),
+        ] {
+            let cmd = start_command_on(Os::Windows, agent);
+            assert!(cmd.contains(&format!("winget install -e --id {id} ")));
+            assert!(cmd.contains(&format!("\"$d/pid\" {} </dev/null", agent.login())));
+            assert!(cmd.ends_with(&format!("\n{LOGIN_RUNS}\necho \"$d\"")));
+            assert!(!cmd.contains("launchctl") && !cmd.contains("npm"));
+            assert_eq!(agent.status_on(Os::Windows), agent.status());
         }
     }
 
@@ -845,8 +893,9 @@ mod tests {
     #[test]
     fn the_mac_commands_are_valid_sh() {
         for cmd in [
-            mac_start_command(Agent::Claude),
-            mac_start_command(Agent::Codex),
+            start_command_on(Os::Mac, Agent::Claude),
+            start_command_on(Os::Mac, Agent::Codex),
+            start_command_on(Os::Windows, Agent::Claude),
             Agent::Claude.mac_status(),
             Agent::Codex.mac_status(),
         ] {
@@ -2624,7 +2673,7 @@ fs.openSync = (file, flags, ...rest) => {{
             .mount(&server)
             .await;
         let c = client(&server);
-        assert!(!signed_in(&c, "m1", Agent::Claude, false).await);
-        assert!(signed_in(&c, "m1", Agent::Claude, false).await);
+        assert!(!signed_in(&c, "m1", Agent::Claude, Os::Linux).await);
+        assert!(signed_in(&c, "m1", Agent::Claude, Os::Linux).await);
     }
 }

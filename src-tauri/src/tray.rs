@@ -545,6 +545,7 @@ mod tests {
             desktop_behind: false,
             role: None,
             mac: None,
+            windows: false,
         }
     }
 

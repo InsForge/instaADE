@@ -133,7 +133,7 @@ impl From<SandboxError> for ErrorView {
             SandboxError::FixedOnFree
             | SandboxError::NewerThanDesktop(_)
             | SandboxError::NoReinstall(_)
-            | SandboxError::NotOnMac(_) => ErrorView::other(message),
+            | SandboxError::NotOn(..) => ErrorView::other(message),
             SandboxError::Api(a) => ErrorView::from(a),
         }
     }

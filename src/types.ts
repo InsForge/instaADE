@@ -66,6 +66,8 @@ export interface SandboxView {
   role: SandboxRole | null;
   /** What only a macOS sandbox has; null for Linux. */
   mac: MacView | null;
+  /** A Windows sandbox: everything of a Linux one, its own sizes, and a desktop. */
+  windows: boolean;
 }
 
 /** perMinute: no minimum. minimum: cheaper by the hour, paid for at least 24 hours. */
@@ -91,6 +93,16 @@ export interface MacView {
   queueExpired: boolean;
   /** Its next start must name how it is paid. */
   needsBilling: boolean;
+}
+
+/** What New sandbox offers for Windows, besides what it shares with Linux. */
+export interface WindowsOffer {
+  /** False when the workspace's plan has no Windows. */
+  allowed: boolean;
+  sizes: SizeChoice[];
+  snapshots: SnapshotView[];
+  /** What the license adds for each vCPU and hour, when the API tells. */
+  licenseVcpuHourUsd: number | null;
 }
 
 /** A size a new Mac can have, and its prices. */
@@ -346,6 +358,8 @@ export interface AppState {
   snapshots: SnapshotView[];
   /** null: the workspace has no macOS sandboxes to offer, so New sandbox has Linux only. */
   mac: MacOffer | null;
+  /** null: no Windows sandboxes to offer. */
+  windows: WindowsOffer | null;
   mcp: McpStatus;
   progress: ProgressView | null;
   oldApp: OldAppView | null;

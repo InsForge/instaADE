@@ -1,10 +1,13 @@
-import type { AdeId, MacOffer, MacView, SandboxView } from "./types";
+import type { AdeId, AppState, MacOffer, MacView, SandboxView } from "./types";
 
-/** The ADEs a Mac can have so far (Rust: `app::runs_on_mac`). */
-export const runsOnMac = (ade: AdeId) => ade === "t3";
+/** The ADEs a Mac or a Windows sandbox can have so far (Rust: `app::runs_on`). */
+export const runsOffLinux = (ade: AdeId) => ade === "t3";
 
-/** True when the sandbox can have the ADE: a Linux sandbox any, a Mac only some. */
-export const canHave = (s: SandboxView, ade: AdeId) => !s.mac || runsOnMac(ade);
+/** True when the sandbox can have the ADE: a Linux sandbox any, the others only some. */
+export const canHave = (s: SandboxView, ade: AdeId) => (!s.mac && !s.windows) || runsOffLinux(ade);
+
+/** The sizes the sandbox can change to. */
+export const sizesFor = (state: AppState, s: SandboxView) => (s.windows ? (state.windows?.sizes ?? []) : state.sizes);
 
 /** True while the Mac waits in line for a free one. It starts by itself, so it has no Start. */
 export const waitsForMac = (s: SandboxView) => !!s.mac?.queue;
@@ -49,7 +52,7 @@ export function macLine(m: MacView): string | null {
 /** The size of the offer the Mac has, for the prices of its next start. */
 export const sizeOf = (offer: MacOffer | null, m: MacView) => offer?.sizes.find((z) => z.name === m.sizeName);
 
-/** The Mac's desktop, in the dashboard. */
+/** The desktop of a Mac or a Windows sandbox, in the dashboard. */
 export const desktopUrl = (id: string) => `https://dashboard.instabox.sh/machines?open=${encodeURIComponent(id)}&tab=computer&mode=desktop`;
 
 // ---- environment variables of a new Mac ----

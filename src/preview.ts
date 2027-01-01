@@ -300,7 +300,7 @@ async function previewOrbsRemove() {
 // After the constants above: the sample state needs them.
 state = seededOrbs(state);
 
-// ---- Macs: `?macs=on` shows them in the list, on a plan that has them ----
+// ---- Macs: `?macs=on` shows them and a Windows sandbox in the list, on a plan that has them ----
 
 const hoursAhead = (n: number) => new Date(Date.now() + n * 3_600_000).toISOString();
 const PER_MINUTE: MacView = {
@@ -332,8 +332,9 @@ function seededMacs(s: AppState): AppState {
     macSandbox("preview-mac-2", "mac-2", "running", PER_MINUTE),
     macSandbox("preview-mac-3", "mac-3", "stopped", { ...PER_MINUTE, queue: { position: 2 } }),
     macSandbox("preview-mac-4", "mac-xcode", "stopped", { ...PER_MINUTE, billing: "minimum", minuteUsd: null, needsBilling: true }, true),
+    { ...macSandbox("preview-win-1", "win-1", "running", PER_MINUTE, true), size: "4 vCPU / 8 GB", mac: null, windows: true },
   ];
-  return { ...s, tier: "pro", mac: { ...s.mac, allowed: true }, sandboxes: [...s.sandboxes.slice(0, 1), ...macs, ...s.sandboxes.slice(1)] };
+  return { ...s, tier: "pro", mac: { ...s.mac, allowed: true }, windows: s.windows && { ...s.windows, allowed: true }, sandboxes: [...s.sandboxes.slice(0, 1), ...macs, ...s.sandboxes.slice(1)] };
 }
 
 state = seededMacs(state);
@@ -363,7 +364,7 @@ async function previewCreate(args: Record<string, unknown>) {
   const id = `preview-new-${++made}`;
   const size = `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB`;
   const mac = args.mac ? lease(Number(args.vcpus) >= 12 ? "Mac Large" : "Mac", (args.mac as { billing: string }).billing) : null;
-  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, mac, connected: false, ades: [], t3Version: null };
+  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, mac, windows: !!args.windows, connected: false, ades: [], t3Version: null };
   state = { ...state, sandboxes: [...state.sandboxes, sandbox as SandboxView] };
   step({ machineId: id });
   await wait();

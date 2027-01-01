@@ -8,7 +8,7 @@ import type { Mode } from "./ades";
 import { AGENTS, agentKey, cap, dotState, isAsleep, Line, notReady, openExternal, sandboxLabel, StateDot, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
 import { GitHubStep } from "./GitHubSignIn";
-import { AppleMark, ExternalLink, Gear, Plus, Stop } from "./icons";
+import { AppleMark, ExternalLink, Gear, Plus, Stop, WindowsMark } from "./icons";
 import { canHave, macLine } from "./mac";
 import pauseIcon from "./assets/machine-card/pause.svg";
 import dotsIcon from "./assets/machine-card/dots.svg";
@@ -108,7 +108,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           {s.state === "running" ? <img className="machine-state-dot" src={runningIcon} alt="" /> : <StateDot state={dotState(s)} />}
           <span className="row-text">
             <span className="row-title">
-              {s.mac && <AppleMark />}
+              {s.mac ? <AppleMark /> : s.windows && <WindowsMark />}
               <span className="name" title={s.name}>{s.name}</span>
               <span className="state">{sandboxLabel(s)}</span>
             </span>

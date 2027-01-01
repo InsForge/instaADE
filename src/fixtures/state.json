@@ -65,7 +65,8 @@
       "updatePending": false,
       "desktopBehind": false,
       "role": null,
-      "mac": null
+      "mac": null,
+      "windows": false
     },
     {
       "id": "e",
@@ -85,7 +86,8 @@
       "updatePending": true,
       "desktopBehind": false,
       "role": null,
-      "mac": null
+      "mac": null,
+      "windows": false
     },
     {
       "id": "f",
@@ -105,7 +107,8 @@
       "updatePending": false,
       "desktopBehind": false,
       "role": null,
-      "mac": null
+      "mac": null,
+      "windows": false
     },
     {
       "id": "g",
@@ -125,7 +128,8 @@
       "updatePending": false,
       "desktopBehind": true,
       "role": null,
-      "mac": null
+      "mac": null,
+      "windows": false
     },
     {
       "id": "m",
@@ -157,7 +161,29 @@
         "queue": null,
         "queueExpired": false,
         "needsBilling": false
-      }
+      },
+      "windows": false
+    },
+    {
+      "id": "w",
+      "name": "name-w",
+      "state": "running",
+      "size": "8 vCPU / 16 GB",
+      "connected": false,
+      "ades": [],
+      "t3Version": null,
+      "free": false,
+      "autoSleep": {
+        "seconds": 900,
+        "label": "After 15 min"
+      },
+      "runLeftMinutes": null,
+      "cooldownMinutes": null,
+      "updatePending": false,
+      "desktopBehind": false,
+      "role": null,
+      "mac": null,
+      "windows": true
     }
   ],
   "sizes": [
@@ -215,6 +241,33 @@
         "largeOnly": false
       }
     ]
+  },
+  "windows": {
+    "allowed": false,
+    "sizes": [
+      {
+        "vcpus": 4,
+        "memMiB": 8192,
+        "label": "4 vCPU / 8 GB"
+      },
+      {
+        "vcpus": 8,
+        "memMiB": 16384,
+        "label": "8 vCPU / 16 GB"
+      },
+      {
+        "vcpus": 16,
+        "memMiB": 32768,
+        "label": "16 vCPU / 32 GB"
+      }
+    ],
+    "snapshots": [
+      {
+        "id": "s6",
+        "name": "snap-s6"
+      }
+    ],
+    "licenseVcpuHourUsd": 0.04
   },
   "mcp": {
     "claudeCode": true,
