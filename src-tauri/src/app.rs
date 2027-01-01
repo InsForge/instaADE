@@ -1563,7 +1563,7 @@ struct SessionRun {
 
 /// Whether an error of an ADE's action is about that ADE: its app, its setup, its CLI, or an
 /// agent of it at work. Not one about the account, the plan, the sandbox's power (a wake that
-/// timed out) or the API and the connection, which an action of any ADE can get.
+/// timed out, a stopped Mac) or the API and the connection, which an action of any ADE can get.
 fn about_ade(e: &ErrorView) -> bool {
     matches!(
         e.kind,
@@ -11127,6 +11127,8 @@ mod tests {
             ErrorView::from(SandboxError::Cooldown { minutes: 5 }),
             ErrorView::from(SandboxError::Timeout),
             ErrorView::from(SandboxError::FreeLimit),
+            ErrorView::from(SandboxError::MacStopped),
+            ErrorView::from(SandboxError::MacWaiting),
         ] {
             let r = p.core.settle_in(account, Err::<(), _>(kept.clone()));
             p.core.note_ade_error(account, &r);

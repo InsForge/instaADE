@@ -13,11 +13,12 @@ export interface MacForm {
   snapshotId: string;
   size: string;
   billing: MacBilling;
-  accepted: boolean;
+  /** The minimum the user accepted, in USD. It does not accept another one. */
+  acceptedUsd: number | null;
   env: EnvRow[];
 }
 
-export const EMPTY_MAC: MacForm = { fromSnapshot: false, snapshotId: "", size: "", billing: "perMinute", accepted: false, env: [] };
+export const EMPTY_MAC: MacForm = { fromSnapshot: false, snapshotId: "", size: "", billing: "perMinute", acceptedUsd: null, env: [] };
 
 /** The form's picks, with what applies until the user picks or once a pick is gone. */
 export function resolveMac(offer: MacOffer, form: MacForm) {
@@ -26,9 +27,10 @@ export function resolveMac(offer: MacOffer, form: MacForm) {
   // A Mac Large's snapshot does not fit on a smaller Mac.
   const size = snapshot?.largeOnly ? large : (offer.sizes.find((z) => z.name === form.size) ?? offer.sizes[0]);
   const billing: MacBilling = size?.minuteUsd === null ? "minimum" : form.billing;
+  const accepted = !!size && form.acceptedUsd === size.minimumUsd;
   const error = envError(form.env);
-  const ready = offer.allowed && !!size && (!form.fromSnapshot || !!snapshot) && (billing === "perMinute" || form.accepted) && !error;
-  return { snapshot, size, billing, error, ready, mac: { billing, env: envOf(form.env) } };
+  const ready = offer.allowed && !!size && (!form.fromSnapshot || !!snapshot) && (billing === "perMinute" || accepted) && !error;
+  return { snapshot, size, billing, accepted, error, ready, mac: { billing, env: envOf(form.env) } };
 }
 
 const specs = (z: MacSize) => [`${z.vcpus} vCPU`, `${z.memMiB / 1024} GB`, z.diskGiB && `${z.diskGiB} GB`].filter(Boolean).join(" · ");
@@ -128,7 +130,7 @@ function EnvFields({ rows, error, onChange }: { rows: EnvRow[]; error: string | 
 /** The part of the New sandbox form that only a Mac has. */
 export default function NewMacFields({ offer, form, onChange }: { offer: MacOffer; form: MacForm; onChange: (form: MacForm) => void }) {
   const fromId = useId();
-  const { snapshot, size, billing, error } = resolveMac(offer, form);
+  const { snapshot, size, billing, accepted, error } = resolveMac(offer, form);
   const set = (patch: Partial<MacForm>) => onChange({ ...form, ...patch });
   if (!offer.allowed) {
     return (
@@ -173,8 +175,7 @@ export default function NewMacFields({ offer, form, onChange }: { offer: MacOffe
             key={z.name}
             aria-pressed={z.name === size?.name}
             disabled={!!snapshot?.largeOnly && z.name !== size?.name}
-            // A box ticked for one price does not accept another.
-            onClick={() => set({ size: z.name, accepted: z.name === size?.name && form.accepted })}
+            onClick={() => set({ size: z.name })}
           >
             {z.name}
             <small>{specs(z)}</small>
@@ -186,7 +187,7 @@ export default function NewMacFields({ offer, form, onChange }: { offer: MacOffe
       {size && (
         <Pair label="Billing">
           {size.minuteUsd !== null && (
-            <button type="button" aria-pressed={billing === "perMinute"} onClick={() => set({ billing: "perMinute", accepted: false })}>
+            <button type="button" aria-pressed={billing === "perMinute"} onClick={() => set({ billing: "perMinute", acceptedUsd: null })}>
               Per minute
               <small>{usd(size.minuteUsd)} a minute</small>
             </button>
@@ -202,7 +203,7 @@ export default function NewMacFields({ offer, form, onChange }: { offer: MacOffe
           <p className="small muted">No minimum. You pay while the Mac is running.</p>
         ) : (
           <label className="accept">
-            <input type="checkbox" checked={form.accepted} onChange={(e) => set({ accepted: e.target.checked })} />
+            <input type="checkbox" checked={accepted} onChange={(e) => set({ acceptedUsd: e.target.checked ? size.minimumUsd : null })} />
             <span>I accept the {usd(size.minimumUsd)} minimum, even if I stop or delete this Mac early.</span>
           </label>
         ))}

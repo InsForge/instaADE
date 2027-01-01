@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
 use crate::ade::Ade;
@@ -174,7 +174,7 @@ fn mac_size_name(vcpus: u32) -> &'static str {
 }
 
 /// How far from the end of its minimum a stop or delete still counts as scheduled for it.
-const SCHEDULE_SLACK_MINUTES: i64 = 5;
+const SCHEDULE_SLACK: TimeDelta = TimeDelta::minutes(5);
 
 fn mac_view(m: &Machine, state: ViewState, now: DateTime<Utc>) -> MacView {
     let per_minute = m.mac.mac_per_minute == Some(true);
@@ -190,9 +190,8 @@ fn mac_view(m: &Machine, state: ViewState, now: DateTime<Utc>) -> MacView {
         .filter(ahead)
         .filter(|_| state == ViewState::Running);
     let deletes_at = m.mac.delete_at.filter(ahead);
-    let at_the_end = |t: DateTime<Utc>| {
-        minimum_ends_at.is_some_and(|end| (t - end).num_minutes().abs() <= SCHEDULE_SLACK_MINUTES)
-    };
+    let at_the_end =
+        |t: DateTime<Utc>| minimum_ends_at.is_some_and(|end| (t - end).abs() <= SCHEDULE_SLACK);
     let waits = m.waits_for_mac();
     let stopped = state == ViewState::Stopped && !waits;
     MacView {
@@ -498,6 +497,17 @@ mod tests {
             serde_json::json!({"lease": lease, "archiveAt": end}),
         ));
         assert!(v.stops_at.is_some() && v.can_cancel);
+        // The slack is five minutes, to the second.
+        for (at, can) in [
+            ("2026-11-19T17:05:00Z", true),
+            ("2026-11-19T17:05:01Z", false),
+        ] {
+            let v = shown(&mac(
+                "running",
+                serde_json::json!({"lease": lease, "deleteAt": at}),
+            ));
+            assert_eq!(v.can_cancel, can, "{at}");
+        }
         let v = shown(&mac(
             "running",
             serde_json::json!({"lease": lease, "deleteAt": "2026-12-01T00:00:00Z"}),

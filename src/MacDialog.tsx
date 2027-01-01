@@ -49,7 +49,7 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
   const titleId = useId();
   const box = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState<"end" | "now">("end");
-  const [billing, setBilling] = useState<MacBilling>("perMinute");
+  const [pick, setPick] = useState<MacBilling>("perMinute");
 
   useEffect(() => {
     const before = document.activeElement;
@@ -77,6 +77,13 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
   let action: { label: string; danger?: boolean; run: () => void };
   if (ask === "start") {
     const size = sizeOf(offer, m);
+    const minimumOnly = size?.minuteUsd === null;
+    const billing = minimumOnly ? "minimum" : pick;
+    const perMinute: Choice<MacBilling> = {
+      value: "perMinute",
+      title: "Per minute",
+      note: size?.minuteUsd ? `${usd(size.minuteUsd)} a minute, no minimum` : "No minimum",
+    };
     title = `Start ${s.name}`;
     body = (
       <>
@@ -84,9 +91,9 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
         <Choices
           label="Billing"
           value={billing}
-          onChange={setBilling}
+          onChange={setPick}
           choices={[
-            { value: "perMinute", title: "Per minute", note: size?.minuteUsd ? `${usd(size.minuteUsd)} a minute, no minimum` : "No minimum" },
+            ...(minimumOnly ? [] : [perMinute]),
             {
               value: "minimum",
               title: "24-hour minimum",

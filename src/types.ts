@@ -20,6 +20,7 @@ export type ErrorKind =
   | "setup"
   | "signedOut"
   | "timeout"
+  | "macPower"
   | "api"
   | "other";
 

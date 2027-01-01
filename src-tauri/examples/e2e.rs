@@ -200,7 +200,13 @@ async fn remove_leftovers(client: &Client, org: &str, when: &str) -> Result<Vec<
                 continue;
             }
             println!("cleanup {when}: deleting {} ({})", m.name, m.state);
-            if let Err(e) = lifecycle::delete(client, &m.id, When::MinimumEnd).await {
+            // A Mac in its 24-hour minimum would stay listed until that ends.
+            let at = if m.is_mac() {
+                When::Now
+            } else {
+                When::MinimumEnd
+            };
+            if let Err(e) = lifecycle::delete(client, &m.id, at).await {
                 println!("cleanup {when}: delete {} failed: {e}", m.name);
             }
         }

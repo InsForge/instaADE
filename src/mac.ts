@@ -62,9 +62,12 @@ export interface EnvRow {
 /** The API's rule for a name. */
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
-/** The variables of a .env file's text: comments, `export` and quotes are left out. */
+/**
+ * The variables of a .env file's text: comments, `export` and quotes are left out. A name the API
+ * refuses stays, so that `envError` tells of it.
+ */
 export function parseEnv(text: string): EnvRow[] {
-  const line = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*('[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\r\n]*)/gm;
+  const line = /^[ \t]*(?:export[ \t]+)?([^\s=#](?:[^=\r\n]*[^\s=])?)[ \t]*=[ \t]*('[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\r\n]*)/gm;
   return [...text.matchAll(line)].map(([, name, raw]) => {
     if (/^'[^']*'$/.test(raw)) return { name, value: raw.slice(1, -1) };
     if (raw.length > 1 && /^"[\s\S]*"$/.test(raw)) {

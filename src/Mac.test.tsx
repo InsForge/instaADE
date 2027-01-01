@@ -112,6 +112,18 @@ describe("New sandbox", () => {
     expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "big", vcpus: 12 }]);
   });
 
+  test("an accepted minimum does not accept the higher one a snapshot brings", async () => {
+    await open({ mac: { ...offer, snapshots: [{ id: "small", name: "web", largeOnly: false }, { id: "big", name: "xcode", largeOnly: true }] } });
+    await click("macOS");
+    await click(/24-hour minimum/);
+    await userEvent.click(screen.getByRole("checkbox", { name: /I accept the \$6\.00 minimum/ }));
+    await click("My snapshot");
+    expect(button("Create Mac").disabled).toBe(false);
+    await userEvent.selectOptions(screen.getByLabelText("Snapshot"), "big");
+    expect((screen.getByRole("checkbox", { name: /I accept the \$12\.00 minimum/ }) as HTMLInputElement).checked).toBe(false);
+    expect(button("Create Mac").disabled).toBe(true);
+  });
+
   test("the free plan says that Macs need Pro, and creates none", async () => {
     await open({ tier: "free", mac: { ...offer, allowed: false } });
     await click("macOS");
@@ -227,6 +239,15 @@ describe("billing questions", () => {
     expect(calls("start_mac")).toEqual([{ id: "m", billing: "minimum" }]);
   });
 
+  test("a start of a size without a per-minute price offers only the minimum", async () => {
+    const sizes = offer.sizes.map((z) => ({ ...z, minuteUsd: null }));
+    await show([mac({ billing: "minimum", minuteUsd: null, needsBilling: true }, { state: "stopped" })], { mac: { ...offer, sizes } });
+    await click("Start mac-1");
+    expect(screen.queryByRole("radio", { name: /^Per minute/ })).toBeNull();
+    await click("Start Mac");
+    expect(calls("start_mac")).toEqual([{ id: "m", billing: "minimum" }]);
+  });
+
   test("Escape closes the question and not the popover, and a Mac that is gone takes it along", async () => {
     const state = await show([mac(minimum())]);
     await click("Stop mac-1");
@@ -266,6 +287,17 @@ describe("parseEnv", () => {
       { name: "F", value: "a=b#c" },
     ]);
     expect(parseEnv("just a name")).toEqual([]);
+  });
+
+  test("keeps a name the API refuses, for the form to say so", () => {
+    const rows = parseEnv("A=1\n  # X-Y=0\nAPI-KEY=k\nexport 2FA = on\nMY VAR=v\n=none");
+    expect(rows).toEqual([
+      { name: "A", value: "1" },
+      { name: "API-KEY", value: "k" },
+      { name: "2FA", value: "on" },
+      { name: "MY VAR", value: "v" },
+    ]);
+    expect(envError(rows)).toContain("API-KEY is not a valid name");
   });
 
   test("an empty row does not count, and a value without a name or a name twice does", () => {

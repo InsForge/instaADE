@@ -38,6 +38,8 @@ pub enum ErrorKind {
     Setup,
     SignedOut,
     Timeout,
+    /// The Mac is stopped, or waits in line for a free one.
+    MacPower,
     /// An API error; `code` is the API's error code.
     Api,
     Other,
@@ -125,11 +127,12 @@ impl From<SandboxError> for ErrorView {
             SandboxError::AdeBusy(_) => ErrorView::new(ErrorKind::AdeBusy, message),
             SandboxError::Setup { .. } => ErrorView::new(ErrorKind::Setup, message),
             SandboxError::Timeout => ErrorView::new(ErrorKind::Timeout, message),
+            SandboxError::MacStopped | SandboxError::MacWaiting => {
+                ErrorView::new(ErrorKind::MacPower, message)
+            }
             SandboxError::FixedOnFree
             | SandboxError::NewerThanDesktop(_)
             | SandboxError::NoReinstall(_)
-            | SandboxError::MacStopped
-            | SandboxError::MacWaiting
             | SandboxError::NotOnMac(_) => ErrorView::other(message),
             SandboxError::Api(a) => ErrorView::from(a),
         }

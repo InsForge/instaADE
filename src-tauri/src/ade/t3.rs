@@ -289,7 +289,8 @@ fi
 /// restart. launchd runs T3 as an agent of the desktop session, where the Keychain is, and
 /// starts it again when the Mac does. macOS has no `/etc/machine-id`, which the probe and the
 /// pairing read: the launcher writes the Mac's hardware UUID there, so a clone of this Mac is
-/// another T3. A login shell runs T3, for Homebrew and the sandbox's environment variables.
+/// another T3. A login shell runs T3, for Homebrew and the sandbox's environment variables;
+/// this script needs none of its own, as the exec API runs it with `bash -lc`.
 /// What T3 prints holds its pairing token, so it is not kept.
 const MAC_SERVICE_TEMPLATE: &str = r##"label=sh.instabox.t3
 domain="gui/$(id -u)"
