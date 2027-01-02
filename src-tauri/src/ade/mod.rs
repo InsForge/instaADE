@@ -4,11 +4,14 @@
 
 /// The start of a terminal ADE's setup, for `concat!`. Its `on_path <file> <name>` lets an SSH
 /// command find the file as `<name>`. On a Mac that is a launcher, which runs it in the desktop
-/// session: only there can the agents in it read their logins in the Keychain.
+/// session: only there can the agents in it read their logins in the Keychain. Its
+/// `found <file> <name>` says whether the command is there, without running it: a launcher whose
+/// file is gone is not, as a link that leads nowhere.
 macro_rules! terminal_setup {
     () => {
         r##"set -eu
 export PATH=/usr/local/bin:/usr/bin:/bin
+found() { at="$(command -v "$2")" && { [ -x "$1" ] || ! grep -qF "run=\"$1\"" "$at"; }; }
 on_path() {
   to="/usr/local/bin/$2"
   if [ "$(uname)" != Darwin ]; then sudo -n ln -sfn "$1" "$to"; return; fi
@@ -1366,6 +1369,11 @@ mod tests {
             assert_eq!(setup(), (printed.clone(), 1), "{ade:?}: nothing to do");
             std::fs::remove_file(home.join(file)).unwrap();
             assert_eq!(setup(), (printed, 2), "{ade:?}: gone");
+            // One the user put there is no launcher, and stays.
+            std::fs::remove_file(home.join(file)).unwrap();
+            let own = format!("#!/bin/sh\necho {version}-own\n");
+            std::fs::write(to.join(ade.id()), own).unwrap();
+            assert_eq!(setup(), (format!("{version}-own\n"), 2), "{ade:?}: own");
         }
     }
 
