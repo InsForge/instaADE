@@ -617,8 +617,8 @@ pub struct Data {
     /// (`Core::find_own_t3`). A link ADE (cmux) never adds one.
     pub connected: HashSet<String>,
     /// The sandboxes the app looked for the user's own T3 on: the sandbox's revision then, and
-    /// whether it was there.
-    pub own_t3: HashMap<String, (Option<i64>, bool)>,
+    /// whether it was there, once the look is done.
+    pub own_t3: HashMap<String, (Option<i64>, Option<bool>)>,
     /// The user `connected` was loaded for. `None` until the account is known.
     pub connected_user: Option<i64>,
     /// The hash of the probe an Open installed or found on each sandbox, per ADE
@@ -882,8 +882,11 @@ pub fn sandbox_views(d: &Data, org_id: Option<&str>, now: DateTime<Utc>) -> Vec<
             v.update_pending = d.update_pending.contains(&m.id);
             v.desktop_behind = d.desktop_behind.contains(&m.id);
             v.connected = d.connected.contains(&m.id);
-            v.own_t3 =
-                !v.ades.contains(&Ade::T3) && d.own_t3.get(&m.id).is_some_and(|(_, own)| *own);
+            v.own_t3 = if v.ades.contains(&Ade::T3) {
+                Some(false)
+            } else {
+                d.own_t3.get(&m.id).and_then(|(_, own)| *own)
+            };
             v
         })
         .collect()
@@ -2671,7 +2674,7 @@ impl Core {
                 }
                 let Some(own) = own else { return };
                 core.update_in(account, |i| {
-                    i.data.own_t3.insert(id, (revision, own));
+                    i.data.own_t3.insert(id, (revision, Some(own)));
                     i.rebuild();
                 });
             });
@@ -3251,7 +3254,7 @@ impl Core {
         if matches!(own, Err(crate::sandbox::SandboxError::OwnT3)) {
             // The list says so too. Without a revision, its next refresh looks again.
             self.update_in(account, |i| {
-                i.data.own_t3.insert(id.to_string(), (None, true));
+                i.data.own_t3.insert(id.to_string(), (None, Some(true)));
                 i.rebuild();
             });
         }
@@ -9989,12 +9992,16 @@ mod tests {
 
         list(&m);
         assert_eq!(looks(false).await, 1);
-        assert!(core.state().sandboxes[0].own_t3);
+        assert_eq!(core.state().sandboxes[0].own_t3, Some(true));
         assert_eq!(looks(false).await, 1, "no second look");
         assert_eq!(looks(true).await, 2, "a Mac, or its details opened");
         asleep.revision = Some(2);
         list(&asleep);
-        assert!(core.state().sandboxes[0].own_t3, "also while it sleeps");
+        assert_eq!(
+            core.state().sandboxes[0].own_t3,
+            Some(true),
+            "also while it sleeps"
+        );
         m.revision = Some(3);
         list(&m);
         assert_eq!(looks(false).await, 3, "it started again");
@@ -10054,7 +10061,7 @@ mod tests {
     async fn a_look_for_the_users_own_t3_that_finds_none_looks_once_more() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        for (state, found) in [("running", true), ("suspended", false)] {
+        for (state, found) in [("running", Some(true)), ("suspended", None)] {
             let server = MockServer::start().await;
             for (stdout, times) in [("", Some(1)), ("own\n", None)] {
                 let m = Mock::given(method("POST"))
@@ -10129,7 +10136,11 @@ mod tests {
                 assert_eq!(e.kind, ErrorKind::OwnT3);
                 assert_eq!(core.state().progress.unwrap().error, Some(e));
                 assert_eq!(setups().await, 0, "nothing set up");
-                assert!(core.state().sandboxes[0].own_t3, "the list shows it");
+                assert_eq!(
+                    core.state().sandboxes[0].own_t3,
+                    Some(true),
+                    "the list shows it"
+                );
             }
             let _ = core.connect_sandbox("m1", Some(Ade::T3)).await;
             assert_eq!(setups().await, 1);

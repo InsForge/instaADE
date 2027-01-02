@@ -1027,6 +1027,38 @@ test("details check agent status once for a running sandbox, never for a paused 
   expect(calls("github_status").length).toBe(1);
 });
 
+test("details show what the last check found until the new one is in, and Checking… without one", async () => {
+  const answers: Record<string, (v: boolean) => void> = {};
+  const slow = { agent_status: (a: Record<string, unknown>) => new Promise<boolean>((r) => { answers[String(a.agent)] = r; }), github_status: () => new Promise(() => {}) };
+  show({}, [{}], slow);
+  await userEvent.click(await screen.findByText("dev-1"));
+  const agents = () => within(screen.getByRole("heading", { name: "Agents" }).parentElement!);
+  expect(agents().getAllByText("Checking…").length).toBe(2);
+  await act(async () => { answers.claude(true); answers.codex(false); });
+  expect(agents().getAllByText("Signed in").length).toBe(1);
+  expect(agents().getAllByRole("button", { name: "Sign in" }).length).toBe(1);
+
+  // The next launch: Claude Code shows at once, and a sign-out since then replaces it.
+  cleanup();
+  show({}, [{}], slow);
+  await userEvent.click(await screen.findByText("dev-1"));
+  expect(agents().getByText("Signed in")).toBeTruthy();
+  expect(agents().getByText("Checking…")).toBeTruthy();
+  await act(async () => { answers.claude(false); answers.codex(false); });
+  expect(agents().queryByText("Signed in")).toBeNull();
+});
+
+test("the user's own T3 shows as last found until a look says otherwise", async () => {
+  const text = "connected through T3 Connect";
+  const sandbox = (ownT3: boolean | null) => [{ id: "p", name: "mine", connected: false, ades: [], ownT3, t3Version: null }, { id: "o", name: "old" }];
+  for (const [ownT3, shows] of [[null, false], [true, true], [null, true], [false, false], [null, false]] as const) {
+    show({}, sandbox(ownT3));
+    const row = within(await screen.findByText("mine").then(() => rowOf("mine")));
+    expect(row.queryByText(text) !== null).toBe(shows);
+    cleanup();
+  }
+});
+
 test("details copy one pairing link at a time without opening T3 and confirm only successful copies", async () => {
   let finish!: () => void;
   show({}, [{}], {

@@ -94,6 +94,23 @@ test("github: a running sandbox signed out gets the steps under its row and atop
   expect(calls("github_status")).toEqual([{ id: "a" }]);
 });
 
+test("github: the section shows the account last found until the check is in", async () => {
+  const signedIn = { ...signedOut, status: "signedIn", login: "alex-gh" } as const;
+  show([signedIn]);
+  await screen.findByText("dev-1");
+  expect((await details()).getByText("alex-gh")).toBeTruthy();
+  // The next launch, before its check is in, then signed out since.
+  cleanup();
+  const state = show([]);
+  await screen.findByText("dev-1");
+  const section = await details();
+  expect(section.getByText("alex-gh")).toBeTruthy();
+  expect(section.getByText("Signed in")).toBeTruthy();
+  act(() => emit({ ...state, github: [signedOut] }));
+  expect(section.queryByText("alex-gh")).toBeNull();
+  expect(section.getByRole("button", { name: "Sign in" })).toBeTruthy();
+});
+
 test("github: the GitHub section comes right after Agents", async () => {
   show([]);
   await screen.findByText("dev-1");

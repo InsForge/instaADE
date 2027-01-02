@@ -10,7 +10,7 @@ export const tipKey = (login: string) => `instabox.adeTip.${login}`;
 
 const MODES: Mode[] = ["instabox", "t3", "cmux", "orca", "paradev", "paseo", "herdr", "amp", "rex"];
 
-function read(key: string): string | null {
+export function read(key: string): string | null {
   try {
     return localStorage.getItem(key);
   } catch {
@@ -18,9 +18,11 @@ function read(key: string): string | null {
   }
 }
 
-function write(key: string, value: string) {
+/** null: forgets the key. */
+export function write(key: string, value: string | null) {
   try {
-    localStorage.setItem(key, value);
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
   } catch {
     // Kept for this run only.
   }

@@ -117,7 +117,8 @@ pub struct SandboxView {
     /// The ADEs the sandbox is marked with, in the order they were added.
     pub ades: Vec<Ade>,
     /// It has no T3 of InstaADE's, and the user's own runs there, in reach of T3 Connect.
-    pub own_t3: bool,
+    /// None: not looked for yet.
+    pub own_t3: Option<bool>,
     pub t3_version: Option<String>,
     pub free: bool,
     pub auto_sleep: AutoSleep,
@@ -501,7 +502,7 @@ pub fn view(m: &Machine, now: DateTime<Utc>) -> SandboxView {
         size: size_label(&m.spec),
         connected: !marked_ades(&m.metadata).is_empty(),
         ades: marked_ades(&m.metadata),
-        own_t3: false,
+        own_t3: None,
         t3_version: None,
         free: m.free,
         auto_sleep,
