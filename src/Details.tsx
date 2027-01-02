@@ -206,6 +206,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
   const [sleepPick, setSleepPick] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const progress = state.progress?.machineId === s.id ? state.progress : null;
+  /** Why an ADE without its app here has no Open. */
+  const notHere = (id: AdeId) => `Not ${localAde(state, id) ? "installed" : "available"} on ${thisComputer()}`;
 
   // Asked only when the user asks: each new command may mint a 30-day token.
   const fetchSsh = () =>
@@ -346,7 +348,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                       <span className="small muted">{OWN_T3}</span>
                     </div>
                   </div>
-                  <span className="small muted">Open it in T3 Code</span>
+                  <span className="small muted">{onThisComputer(state, "t3") ? "Open it in T3 Code" : notHere("t3")}</span>
                 </div>
               )}
               {s.ades.length ? s.ades.map((id) => {
@@ -386,7 +388,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                         </button>
                       ) : (
                         <span className="small muted">
-                          {localAde(state, id) ? `Not installed on ${thisComputer()}` : `Not available on ${thisComputer()}`}
+                          {notHere(id)}
                         </span>
                       )}
                     </div>

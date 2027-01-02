@@ -2642,8 +2642,18 @@ impl Core {
         let Ok((client, account, due)) = due else {
             return;
         };
+        if due.is_empty() {
+            return;
+        }
+        let noted = self.update_in(account, |i| {
+            for (id, revision) in &due {
+                i.data.own_t3.entry(id.clone()).or_default().0 = *revision;
+            }
+        });
+        if noted.is_none() {
+            return;
+        }
         for (id, revision) in due {
-            self.lock().data.own_t3.entry(id.clone()).or_default().0 = revision;
             let (core, client) = (self.clone(), client.clone());
             tokio::spawn(async move {
                 let mut own = connect::own_t3(&client, &id).await;
