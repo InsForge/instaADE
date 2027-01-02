@@ -1567,7 +1567,7 @@ struct SessionRun {
 fn about_ade(e: &ErrorView) -> bool {
     matches!(
         e.kind,
-        ErrorKind::Other | ErrorKind::Setup | ErrorKind::AdeBusy
+        ErrorKind::Other | ErrorKind::Setup | ErrorKind::AdeBusy | ErrorKind::OwnT3
     )
 }
 
@@ -3075,6 +3075,11 @@ impl Core {
             Ok(v) => v,
             Err(e) => return self.settle_in(account, Err(e)),
         };
+        // The user saw that their own T3 runs there, and asks for a second one.
+        let second = self.lock().state.progress.as_ref().is_some_and(|p| {
+            p.machine_id.as_deref() == Some(id)
+                && p.error.as_ref().is_some_and(|e| e.kind == ErrorKind::OwnT3)
+        });
         self.begin_progress(
             "connect",
             "connecting",
@@ -3082,8 +3087,16 @@ impl Core {
             Some(ade),
             account,
         );
-        let r =
-            connect::connect_existing(&client, ade, id, &version, self.progress_cb(account)).await;
+        let progress = self.progress_cb(account);
+        let own = if ade == Ade::T3 && !second {
+            connect::refuse_own_t3(&client, id, &progress).await
+        } else {
+            Ok(())
+        };
+        let r = match own {
+            Ok(()) => connect::connect_existing(&client, ade, id, &version, progress).await,
+            Err(e) => Err(e),
+        };
         self.finish_connect(ade, Some(id), r, &version, account, in_app)
             .await
     }
@@ -9610,6 +9623,50 @@ mod tests {
             .map(|r| String::from_utf8_lossy(&r.body).to_string())
             .collect();
         assert!(execs.iter().any(|e| e.contains("v=0.1.11")), "T3 setup ran");
+    }
+
+    /// The user's own T3 runs on the sandbox: Connect says so and sets nothing up, and only a
+    /// second Connect adds another. A sandbox InstaADE set T3 up on is never looked at.
+    #[tokio::test]
+    async fn connect_finds_the_users_own_t3_before_it_adds_another() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        for marked in [false, true] {
+            let mark = if marked {
+                serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})
+            } else {
+                serde_json::json!({})
+            };
+            let (server, base) = cmux_server(mark).await;
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains("connectTunnel"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": "own\n", "stderr": "", "exitCode": 0}),
+                ))
+                .with_priority(1)
+                .expect(u64::from(!marked))
+                .mount(&server)
+                .await;
+            let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+            sign_in_as(&core, &base, 7);
+            core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.11".into())));
+            core.refresh(false).await;
+            let setups = async || {
+                let reqs = server.received_requests().await.unwrap();
+                reqs.iter()
+                    .filter(|r| String::from_utf8_lossy(&r.body).contains("v=0.1.11"))
+                    .count()
+            };
+            if !marked {
+                let e = core.connect_sandbox("m1", Some(Ade::T3)).await.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::OwnT3);
+                assert_eq!(core.state().progress.unwrap().error, Some(e));
+                assert_eq!(setups().await, 0, "nothing set up");
+            }
+            let _ = core.connect_sandbox("m1", Some(Ade::T3)).await;
+            assert_eq!(setups().await, 1);
+        }
     }
 
     #[tokio::test]

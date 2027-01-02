@@ -30,6 +30,8 @@ pub enum SandboxError {
     /// The sandbox runs a newer version of the ADE than the desktop; the app never moves it
     /// back.
     NewerThanDesktop(Ade),
+    /// The user's own T3 runs on the sandbox, and T3 Code reaches it through T3 Connect.
+    OwnT3,
     /// The ADE installs nothing on the sandbox, so there is nothing to set up again.
     NoReinstall(Ade),
     /// A Mac starts only when the user starts it: each start leases a Mac, which costs money.
@@ -65,6 +67,10 @@ impl fmt::Display for SandboxError {
                 "This sandbox runs a newer {} than this computer. Update {} here first.",
                 ade.short_name(),
                 ade.name()
+            ),
+            SandboxError::OwnT3 => write!(
+                f,
+                "T3 already runs on this sandbox through T3 Connect. Open it in T3 Code. InstaADE can only add a second, empty T3."
             ),
             SandboxError::NoReinstall(ade) => {
                 write!(

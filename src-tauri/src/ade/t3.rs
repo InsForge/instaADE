@@ -124,6 +124,12 @@ pub const PAIR_SCRIPT: &str =
 /// Prints T3's version, then `setup <id>` with the setup the running server was started with
 /// (`setup_line`), when its preload is in place.
 pub const VERSION_SCRIPT: &str = r#"t3 --version 2>/dev/null || true; d="$HOME/.local/share/t3-instabox"; [ -f "$d/forwarded-host.cjs" ] && sed 's/^/setup /' "$d/setup" 2>/dev/null || true"#;
+/// Prints `own` when the user's own T3 server (not `t3-instabox`) answers on the sandbox and
+/// T3 Connect reaches it, which T3 writes down in its `server-runtime.json`.
+pub const OWN_SCRIPT: &str = r#"run=$(tr -d ' \n' < "$HOME/.t3/userdata/server-runtime.json" 2>/dev/null) || exit 0
+case "$run" in *'"connectTunnel":{'*'"unreachable":false'*) ;; *) exit 0 ;; esac
+origin=$(printf %s "$run" | sed -n 's/.*"origin":"\(http:[^"]*\)".*/\1/p')
+[ -n "$origin" ] && curl -s -m 5 -o /dev/null "$origin" && echo own || true"#;
 // The setup script starts an inactive service and waits for it, so stop it first.
 // launchd ends the agent in the background, so the Mac's part waits until it is gone.
 pub const STOP_SCRIPT: &str = r#"if [ "$(uname -s)" = Darwin ]; then
@@ -290,7 +296,8 @@ fi
 /// starts it again when the Mac does. macOS has no `/etc/machine-id`, which the probe and the
 /// pairing read: the launcher writes the Mac's hardware UUID there, so a clone of this Mac is
 /// another T3. A login shell runs T3, for Homebrew and the sandbox's environment variables;
-/// this script needs none of its own, as the exec API runs it with `bash -lc`.
+/// this script needs none of its own, as the exec API runs it with `bash -lc`. It names its T3
+/// by path, since a T3 the user installed is first on the PATH and can be another version.
 /// What T3 prints holds its pairing token, so it is not kept.
 const MAC_SERVICE_TEMPLATE: &str = r##"label=sh.instabox.t3
 domain="gui/$(id -u)"
@@ -316,7 +323,7 @@ if [ "$(cat /etc/machine-id 2>/dev/null)" != "$identity" ]; then
 fi
 mkdir -p "$HOME/workspace"
 export NODE_OPTIONS="--require=$dir/forwarded-host.cjs"
-exec t3 serve --host 0.0.0.0 --port 3774 --base-dir "$HOME/.t3-instabox/$identity" "$HOME/workspace"
+exec /usr/local/bin/t3 serve --host 0.0.0.0 --port 3774 --base-dir "$HOME/.t3-instabox/$identity" "$HOME/workspace"
 S
 cat > "$new/agent.plist" <<U
 <?xml version="1.0" encoding="UTF-8"?>
@@ -909,6 +916,56 @@ mod tests {
         assert!(setup_current(&format!("t3 v0.1.12\nsetup {mac}\n")));
     }
 
+    /// `~/.local/bin`, where T3's own installer puts `t3`, is first on the launcher's PATH.
+    #[test]
+    fn a_mac_starts_the_t3_the_setup_linked_and_not_one_the_user_installed() {
+        let s = refresh_on(Os::Mac);
+        assert!(s.contains("\nexec /usr/local/bin/t3 serve "));
+        assert!(!s.contains("exec t3 "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_script_finds_only_a_running_t3_that_t3_connect_reaches() {
+        let home = tempfile::tempdir().unwrap();
+        let userdata = home.path().join(".t3/userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        let run = || {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", OWN_SCRIPT])
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(), "", "no T3");
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut s in server.incoming().flatten() {
+                let _ = s.read(&mut [0; 1024]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let write = |port: u16, tunnel: &str| {
+            let run = format!(
+                r#"{{"version":1,"pid":7,"port":{port},"origin":"http://127.0.0.1:{port}","connectTunnel":{tunnel},"ownerId":"o"}}"#
+            );
+            std::fs::write(userdata.join("server-runtime.json"), run).unwrap();
+        };
+        let reached = r#"{"pid":8,"hostname":"x.example.test","unreachable":false}"#;
+        write(port, reached);
+        assert_eq!(run(), "own\n");
+        write(port, "null");
+        assert_eq!(run(), "", "without T3 Connect");
+        write(port, &reached.replace("false", "true"));
+        assert_eq!(run(), "", "T3 Connect does not reach it");
+        write(1, reached);
+        assert_eq!(run(), "", "it no longer runs");
+    }
+
     /// The launcher hands T3's output, which holds its pairing token, to no file.
     #[test]
     fn a_mac_keeps_no_output_of_t3() {
@@ -924,6 +981,7 @@ mod tests {
             ("setup.sh", setup_script("0.1.10")),
             ("refresh.sh", refresh_script()),
             ("version.sh", VERSION_SCRIPT.to_string()),
+            ("own.sh", OWN_SCRIPT.to_string()),
             ("stop.sh", STOP_SCRIPT.to_string()),
         ] {
             let p = dir.path().join(name);
