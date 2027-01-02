@@ -54,8 +54,9 @@ export interface SandboxView {
   connected: boolean;
   /** The ADEs set up on the sandbox (its mark), in the order they were added. */
   ades: AdeId[];
-  /** It has no T3 of InstaADE's, and the user's own runs there, in reach of T3 Connect. */
-  ownT3: boolean;
+  /** It has no T3 of InstaADE's, and the user's own runs there, in reach of T3 Connect. null: not
+   * looked for yet in this run (`remembered.withOwnT3` fills it in). */
+  ownT3: boolean | null;
   t3Version: string | null;
   free: boolean;
   autoSleep: { seconds: number | null; label: string };
