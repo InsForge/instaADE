@@ -347,7 +347,7 @@ describe("Windows", () => {
     // This one has the size it was saved with, and no other.
     await click("16 vCPU / 32 GB");
     await click("My snapshot");
-    expect(screen.queryByRole("button", { name: "4 vCPU / 8 GB" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: /vCPU/ }).map((b) => b.textContent)).toEqual(["8 vCPU / 16 GB"]);
     await click("Create sandbox");
     expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "s6", windows: true, vcpus: 8, memMiB: 16384 }]);
   });

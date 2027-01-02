@@ -613,6 +613,16 @@ test("My snapshot never creates a Standard sandbox and picks the first snapshot 
   expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ snapshotId: "s2" }));
 });
 
+test("on the free plan too, a snapshot of one size asks for that size", async () => {
+  picked("t3");
+  const onlySize = { label: "8 vCPU / 16 GB", vcpus: 8, memMiB: 16384 };
+  show({ tier: "free", snapshots: [{ id: "s2", name: "snap-s2", onlySize }] });
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  await userEvent.click(screen.getByRole("button", { name: "My snapshot" }));
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", expect.objectContaining({ snapshotId: "s2", vcpus: 8, memMiB: 16384 }));
+});
+
 test("My snapshot is off without snapshots", async () => {
   picked("t3");
   show({ tier: "pro", snapshots: [] });

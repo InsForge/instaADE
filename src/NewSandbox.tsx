@@ -29,7 +29,7 @@ export function suggestedName(sandboxes: SandboxView[], prefix = "dev"): string 
   return `${prefix}-${n}`;
 }
 
-const FREE_SIZE = "4 vCPU / 8 GB";
+const FREE_SIZE = { label: "4 vCPU / 8 GB", vcpus: 4, memMiB: 8192 };
 
 const SYSTEMS = { linux: "Linux", windows: "Windows", mac: "macOS" };
 type System = keyof typeof SYSTEMS;
@@ -92,7 +92,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const [pickedSleep, setPickedSleep] = useState<number | null>(null);
 
   const snapshot = fromSnapshot ? (snapshots.find((s) => s.id === pickedSnapshot) ?? snapshots[0]) : undefined;
-  const sizes = snapshot?.onlySize ? [snapshot.onlySize] : (windows ?? state).sizes;
+  const sizes = snapshot?.onlySize ? [snapshot.onlySize] : free ? [FREE_SIZE] : (windows ?? state).sizes;
   const size = sizes.find((z) => z.label === pickedSize) ?? sizes[0];
   const sleep =
     pickedSleep !== null && state.sleepChoices.some((c) => c.seconds === pickedSleep) ? pickedSleep : defaultSleep(state.sleepChoices);
@@ -108,7 +108,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     !needsPro &&
     !working &&
     !failedWithSandbox &&
-    (offer ? resolveMac(offer, macForm).ready : (free || size !== undefined) && (!fromSnapshot || !!snapshot));
+    (offer ? resolveMac(offer, macForm).ready : size !== undefined && (!fromSnapshot || !!snapshot));
 
   const ade = mode !== "instabox" && (system === "linux" || runsOffLinux(mode)) ? mode : undefined;
 
@@ -130,18 +130,17 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
       );
       return;
     }
-    // The free plan fixes size and sleep, so the app sends the plan's values.
     onCreate(
       {
         name: newName,
         snapshotId: snapshot?.id,
-        vcpus: free ? 4 : size.vcpus,
-        memMiB: free ? 8192 : size.memMiB,
+        vcpus: size.vcpus,
+        memMiB: size.memMiB,
         autoSuspendAfterSeconds: free ? 1800 : sleep,
         ade,
         windows: !!windows || undefined,
       },
-      free ? FREE_SIZE : size.label,
+      size.label,
     );
   };
 
@@ -219,18 +218,12 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                 <span id={sizeId} className="section-label">
                   Size
                 </span>
-                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : windows && sizes.length > 1 ? 2 : sizes.length)}>
-                  {free ? (
-                    <button type="button" aria-pressed={true} disabled>
-                      {FREE_SIZE}
+                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(windows && sizes.length > 1 ? 2 : sizes.length)}>
+                  {sizes.map((z) => (
+                    <button type="button" key={z.label} aria-pressed={z.label === size?.label} disabled={free} onClick={() => setPickedSize(z.label)}>
+                      {z.label}
                     </button>
-                  ) : (
-                    sizes.map((z) => (
-                      <button type="button" key={z.label} aria-pressed={z.label === size?.label} onClick={() => setPickedSize(z.label)}>
-                        {z.label}
-                      </button>
-                    ))
-                  )}
+                  ))}
                 </div>
                 {!!windows?.licenseVcpuHourUsd && size && (
                   <p className="small muted">
