@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import { recall, remember } from "./remembered";
 import { githubCancel, githubDone, githubLater, githubOpenPage, githubSignIn, githubStatus, toErrorView } from "./api";
 import { stepShows } from "./ades";
 import type { Mode } from "./ades";
@@ -213,14 +214,19 @@ export function GitHubSection({ state, sandbox: s, run }: { state: AppState; san
   const labelId = useId();
   const g = githubOf(state, s.id);
   const running = s.state === "running";
+  const [checked, setChecked] = useState(false);
   useEffect(() => {
     // It runs a command on the sandbox, so it never polls.
-    if (running) githubStatus(s.id).catch(() => {});
+    if (running) githubStatus(s.id).catch(() => {}).finally(() => setChecked(true));
   }, [s.id, running]);
+  useEffect(() => {
+    if (g) remember(s.id, "github", g.status === "signedIn" ? (g.login ?? "") : null);
+  }, [s.id, g]);
+  const last = g ? null : recall(s.id, "github");
   const missing = g?.status === "missing";
-  const signedIn = g?.status === "signedIn";
+  const signedIn = g?.status === "signedIn" || last !== null;
   const busy = g?.status === "starting" || g?.status === "stopping" || g?.status === "signing";
-  const line = missing ? "GitHub CLI is not installed" : signedIn && g.login ? g.login : "For git clone and push";
+  const line = missing ? "GitHub CLI is not installed" : signedIn && (g?.login || last) ? g?.login || last : "For git clone and push";
   return (
     <section className="section" aria-labelledby={labelId}>
       <h2 id={labelId} className="section-label">
@@ -240,7 +246,9 @@ export function GitHubSection({ state, sandbox: s, run }: { state: AppState; san
               <Check />
               Signed in
             </span>
-          ) : missing ? null : (
+          ) : missing ? null : !g && running && !checked ? (
+            <span className="small muted">Checking…</span>
+          ) : (
             <button className="btn primary" disabled={!running || busy} onClick={() => void run(() => githubSignIn(s.id))}>
               Sign in
             </button>

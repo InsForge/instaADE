@@ -28,6 +28,7 @@ import { GitHubSection, GitHubStep } from "./GitHubSignIn";
 import { billingText, canHave, desktopUrl, macLine, minimumEnd, sizesFor } from "./mac";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
+import { recall } from "./remembered";
 import TerminalOpen from "./TerminalOpen";
 import type { AdeId, AppState, SandboxView } from "./types";
 import AdeLogo from "./AdeLogo";
@@ -93,10 +94,13 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
     if (running) void check();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, running, agent]);
+  const last = signedIn ?? (recall(id, agent) !== null || null);
   return (
     <div className="group-row">
       <span className="agent-label"><img src={agentLogos[agent]} alt="" aria-hidden="true" />{label}</span>
-      {signedIn ? (
+      {last === null && running ? (
+        <span className="small muted">Checking…</span>
+      ) : last ? (
         <span className="ok">
           <Check />
           Signed in

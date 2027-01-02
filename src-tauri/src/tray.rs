@@ -533,7 +533,7 @@ mod tests {
             size: "4 vCPU / 8 GB".into(),
             connected: true,
             ades: vec![Ade::T3],
-            own_t3: false,
+            own_t3: None,
             t3_version: None,
             free: false,
             auto_sleep: AutoSleep {
