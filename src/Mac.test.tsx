@@ -146,13 +146,13 @@ describe("New sandbox", () => {
     expect(calls("create_sandbox")).toMatchObject([{ ade: undefined }]);
   });
 
-  test("Herdr and Amp are set up on a new Mac", async () => {
-    mode("herdr");
+  test.each([["herdr", "Herdr"], ["amp", "Amp"]])("%s is set up on a new Mac", async (id, name) => {
+    mode(id);
     await open({ ades });
     await click("macOS");
-    expect(screen.getByText(/Installs Herdr on the sandbox\. Then it opens in/)).toBeTruthy();
+    expect(screen.getByText(new RegExp(`Installs ${name} on the sandbox\\. Then it opens in`))).toBeTruthy();
     await click("Create Mac");
-    expect(calls("create_sandbox")).toMatchObject([{ ade: "herdr" }]);
+    expect(calls("create_sandbox")).toMatchObject([{ ade: id }]);
   });
 
   test("a pasted .env file fills the rows, and a wrong name blocks the create", async () => {

@@ -1320,6 +1320,55 @@ mod tests {
         assert!(terminal_setup!().contains(crate::agents::MAC_SESSION));
     }
 
+    /// The launcher stays when what it runs is gone, where a link would lead nowhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_mac_launcher_without_its_ade_gets_the_ade_again() {
+        use std::os::unix::fs::PermissionsExt;
+        for (ade, file, version) in [
+            (Ade::Herdr, ".local/bin/herdr", "herdr 0.9.5"),
+            (Ade::Amp, ".amp/bin/amp", "0.0.1"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let (bin, to, home) = (d.path().join("bin"), d.path().join("to"), d.path());
+            std::fs::create_dir_all(&bin).unwrap();
+            let exe = |name: &str, body: &str| {
+                std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(bin.join(name), mode).unwrap();
+            };
+            exe("uname", "echo Darwin");
+            exe("launchctl", "echo Aqua");
+            exe("sudo", "shift\nexec \"$@\"");
+            // The download: an install script that counts its runs and writes the ADE.
+            exe(
+                "curl",
+                &format!(
+                    "while [ \"$1\" != -o ]; do shift; done\ncat >\"$2\" <<'EOF'\n\
+                     echo run >>\"$HOME/runs\"\nf=\"$HOME/{file}\"\nmkdir -p \"$(dirname \"$f\")\"\n\
+                     printf '#!/bin/sh\\necho {version}\\n' >\"$f\"\nchmod +x \"$f\"\nEOF"
+                ),
+            );
+            let script = ade
+                .setup_script("x")
+                .replace("export PATH=/usr/local/bin:/usr/bin:/bin\n", "")
+                .replace("/usr/local/bin", &to.display().to_string());
+            let setup = || {
+                let path = format!("{}:{}:/usr/bin:/bin", to.display(), bin.display());
+                let mut c = std::process::Command::new("bash");
+                c.args(["-c", &script]).env("PATH", path).env("HOME", home);
+                let out = c.output().unwrap();
+                let runs = std::fs::read_to_string(home.join("runs")).unwrap();
+                (String::from_utf8(out.stdout).unwrap(), runs.lines().count())
+            };
+            let printed = format!("{version}\n");
+            assert_eq!(setup(), (printed.clone(), 1), "{ade:?}");
+            assert_eq!(setup(), (printed.clone(), 1), "{ade:?}: nothing to do");
+            std::fs::remove_file(home.join(file)).unwrap();
+            assert_eq!(setup(), (printed, 2), "{ade:?}: gone");
+        }
+    }
+
     #[test]
     fn amp_parts() {
         let a = Ade::Amp;
