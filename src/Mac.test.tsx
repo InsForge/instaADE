@@ -47,6 +47,8 @@ async function show(sandboxes: SandboxView[], over: Partial<AppState> = {}) {
   return state;
 }
 
+/** An ADE list with all a Mac can have, and one it cannot, each on this computer. */
+const ades = (["t3", "cmux", "herdr", "amp"] as const).map((id) => ({ ...(fixture as AppState).ades[0], id, name: { t3: "T3 Code", cmux: "cmux", herdr: "Herdr", amp: "Amp" }[id], version: "1" }));
 const mode = (m: string) => localStorage.setItem(modeKey((fixture as AppState).login!), m);
 const calls = (cmd: string) => invoke.mock.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
 const click = (name: string | RegExp, role = "button") => userEvent.click(screen.getByRole(role, { name }));
@@ -144,6 +146,15 @@ describe("New sandbox", () => {
     expect(calls("create_sandbox")).toMatchObject([{ ade: undefined }]);
   });
 
+  test("Herdr and Amp are set up on a new Mac", async () => {
+    mode("herdr");
+    await open({ ades });
+    await click("macOS");
+    expect(screen.getByText(/Installs Herdr on the sandbox\. Then it opens in/)).toBeTruthy();
+    await click("Create Mac");
+    expect(calls("create_sandbox")).toMatchObject([{ ade: "herdr" }]);
+  });
+
   test("a pasted .env file fills the rows, and a wrong name blocks the create", async () => {
     await open();
     await click("macOS");
@@ -170,6 +181,15 @@ describe("the list", () => {
     expect(calls("start_mac")).toEqual([{ id: "n", billing: undefined }]);
     expect(calls("pause").concat(calls("resume"))).toEqual([]);
     expect(await menu("mac-1")).toEqual(["Install T3 Code", "Stop", "Open desktop", "Copy SSH command", "Open in Terminal", "Delete sandbox"]);
+  });
+
+  test("the details of a Mac offer Herdr and Amp when this computer can open them", async () => {
+    await show([mac()], { ades });
+    await userEvent.click(screen.getByText("mac-1"));
+    const chips = within(screen.getByLabelText("Connect another ADE")).getAllByRole("button");
+    expect(chips.map((b) => b.textContent)).toEqual(["T3 Code", "Herdr", "Amp"]);
+    await userEvent.click(chips[1]);
+    expect(calls("connect_sandbox")).toEqual([{ id: "m", ade: "herdr" }]);
   });
 
   test("a Mac in line shows its place, and can leave", async () => {

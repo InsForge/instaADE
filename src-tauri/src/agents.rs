@@ -223,7 +223,8 @@ fn start_command(agent: Agent) -> String {
 }
 
 /// Runs what follows as the same user in the desktop session of a Mac.
-const MAC_SESSION: &str = r#"sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -H"#;
+pub(crate) const MAC_SESSION: &str =
+    r#"sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -H"#;
 
 /// Windows ends what an exec started and left behind, unless it got away into a session of its
 /// own. So an exec there waits for the first output of the login it starts.

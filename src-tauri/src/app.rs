@@ -1649,12 +1649,14 @@ fn about_ade(e: &ErrorView) -> bool {
     )
 }
 
-/// Only T3 Code is set up on macOS and Windows sandboxes so far. Paradev's host and Rex's server
-/// need systemd for the user, which most GPU sandboxes lack.
+/// Only T3 Code is set up on Windows sandboxes so far, and on Macs also the ADEs that run in a
+/// terminal. Paradev's host and Rex's server need systemd for the user, which most GPU sandboxes
+/// lack.
 fn runs_on(os: Os, gpu: bool, ade: Ade) -> Res<()> {
     let runs = match os {
         Os::Linux => !gpu || !matches!(ade, Ade::Paradev | Ade::Rex),
-        Os::Mac | Os::Windows => ade == Ade::T3,
+        Os::Mac => matches!(ade, Ade::T3 | Ade::Herdr | Ade::Amp),
+        Os::Windows => ade == Ade::T3,
     };
     if runs {
         Ok(())
@@ -9835,12 +9837,15 @@ mod tests {
         // Nor does one open on a Mac that is marked with it.
         let mut mac = machine("m1", "org-me", "macos", "running", false);
         mac.metadata
-            .insert("instabox-ades".into(), "cmux,amp".into());
+            .insert("instabox-ades".into(), "cmux,rex".into());
         core.update(|i| i.data.machines = vec![mac]);
         let e = core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap_err();
         assert_eq!(e.message, "cmux is not available on Macs yet");
-        let e = core.open_ade_in_terminal("m1", Some(Ade::Amp)).await;
-        assert_eq!(e.unwrap_err().message, "Amp is not available on Macs yet");
+        let e = core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap_err();
+        assert_eq!(e.message, "Rex is not available on Macs yet");
+        for ade in [Ade::T3, Ade::Herdr, Ade::Amp] {
+            assert!(core.can_have("m1", ade).is_ok(), "{ade:?}");
+        }
         assert_eq!(requests(&server).await, r);
     }
 

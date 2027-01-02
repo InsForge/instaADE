@@ -7,7 +7,7 @@ export const systemOf = (s: SandboxView): System => (s.mac ? "mac" : s.windows ?
 
 /** The ADEs a sandbox of the system can have so far (Rust: `app::runs_on`). */
 export const runsOn = (system: System, ade: AdeId) =>
-  system === "linux" || (system === "gpu" ? ade !== "paradev" && ade !== "rex" : ade === "t3");
+  system === "linux" || (system === "gpu" ? ade !== "paradev" && ade !== "rex" : ade === "t3" || (system === "mac" && (ade === "herdr" || ade === "amp")));
 
 /** True when the sandbox can have the ADE. */
 export const canHave = (s: SandboxView, ade: AdeId) => runsOn(systemOf(s), ade);
