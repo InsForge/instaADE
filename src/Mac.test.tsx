@@ -333,9 +333,12 @@ describe("Windows", () => {
     await click("My snapshot");
     await click("Windows");
     expect(button("Windows Server 2025").getAttribute("aria-pressed")).toBe("true");
+    // This one has the size it was saved with, and no other.
+    await click("16 vCPU / 32 GB");
     await click("My snapshot");
+    expect(screen.queryByRole("button", { name: "4 vCPU / 8 GB" })).toBeNull();
     await click("Create sandbox");
-    expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "s6", windows: true }]);
+    expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "s6", windows: true, vcpus: 8, memMiB: 16384 }]);
   });
 
   test("a plan without Windows creates none", async () => {

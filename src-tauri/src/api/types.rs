@@ -331,6 +331,9 @@ pub struct Snapshot {
     /// The size a sandbox made from it gets when the create names none.
     #[serde(default, rename = "defaultSpec", deserialize_with = "lenient")]
     pub default_spec: Option<MachineSpec>,
+    /// That is the only size a create from it may name.
+    #[serde(default, rename = "sizeLocked")]
+    pub size_locked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

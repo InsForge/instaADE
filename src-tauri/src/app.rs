@@ -247,6 +247,9 @@ pub struct OrgView {
 pub struct SnapshotView {
     pub id: String,
     pub name: String,
+    /// The one size a sandbox from it can have. None: any of the offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_size: Option<SizeChoice>,
 }
 
 impl From<&Snapshot> for SnapshotView {
@@ -254,6 +257,11 @@ impl From<&Snapshot> for SnapshotView {
         SnapshotView {
             id: s.id.clone(),
             name: s.name.clone(),
+            only_size: s
+                .default_spec
+                .clone()
+                .filter(|_| s.size_locked)
+                .and_then(|spec| view::size_choices(&[spec]).pop()),
         }
     }
 }
@@ -6726,6 +6734,7 @@ mod tests {
             status: status.into(),
             org_id: org.map(str::to_string),
             default_spec: None,
+            size_locked: false,
         }
     }
 
@@ -6759,7 +6768,11 @@ mod tests {
         let mut win = machine("w", "org-me", "windows", "running", false);
         win.spec = spec(8, 16384);
         d.machines.push(win);
-        d.snapshots.push(snap("s6", "ready", "windows", None));
+        d.snapshots.push(Snapshot {
+            default_spec: Some(spec(8, 16384)),
+            size_locked: true,
+            ..snap("s6", "ready", "windows", None)
+        });
         let mut s = AppState::default();
         s.apply(&d, now());
         s.signed_in = true;

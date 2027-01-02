@@ -78,7 +78,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const system: System = offer ? "mac" : windows ? "windows" : "linux";
   const needsPro = (offer ?? windows)?.allowed === false;
   // Windows has its own sizes and snapshots. The rest of its form is the Linux one.
-  const { sizes, snapshots } = windows ?? state;
+  const { snapshots } = windows ?? state;
   const info = needsPro ? null : setupText(state, mode, system);
   const free = state.tier === "free";
   const fromId = useId();
@@ -91,7 +91,8 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const [pickedSize, setPickedSize] = useState("");
   const [pickedSleep, setPickedSleep] = useState<number | null>(null);
 
-  const snapshotId = snapshots.some((s) => s.id === pickedSnapshot) ? pickedSnapshot : (snapshots[0]?.id ?? "");
+  const snapshot = fromSnapshot ? (snapshots.find((s) => s.id === pickedSnapshot) ?? snapshots[0]) : undefined;
+  const sizes = snapshot?.onlySize ? [snapshot.onlySize] : (windows ?? state).sizes;
   const size = sizes.find((z) => z.label === pickedSize) ?? sizes[0];
   const sleep =
     pickedSleep !== null && state.sleepChoices.some((c) => c.seconds === pickedSleep) ? pickedSleep : defaultSleep(state.sleepChoices);
@@ -107,7 +108,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     !needsPro &&
     !working &&
     !failedWithSandbox &&
-    (offer ? resolveMac(offer, macForm).ready : (free || size !== undefined) && (!fromSnapshot || snapshotId !== ""));
+    (offer ? resolveMac(offer, macForm).ready : (free || size !== undefined) && (!fromSnapshot || !!snapshot));
 
   const ade = mode !== "instabox" && (system === "linux" || runsOffLinux(mode)) ? mode : undefined;
 
@@ -133,7 +134,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     onCreate(
       {
         name: newName,
-        snapshotId: fromSnapshot ? snapshotId : undefined,
+        snapshotId: snapshot?.id,
         vcpus: free ? 4 : size.vcpus,
         memMiB: free ? 8192 : size.memMiB,
         autoSuspendAfterSeconds: free ? 1800 : sleep,
@@ -204,7 +205,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                   </button>
                 </div>
                 {fromSnapshot && (
-                  <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
+                  <select aria-label="Snapshot" className="select wide" value={snapshot?.id ?? ""} onChange={(e) => setPickedSnapshot(e.target.value)}>
                     {snapshots.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
@@ -218,7 +219,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                 <span id={sizeId} className="section-label">
                   Size
                 </span>
-                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : windows ? 2 : sizes.length)}>
+                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : windows && sizes.length > 1 ? 2 : sizes.length)}>
                   {free ? (
                     <button type="button" aria-pressed={true} disabled>
                       {FREE_SIZE}

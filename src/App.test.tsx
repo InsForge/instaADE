@@ -152,7 +152,7 @@ test("fixture and sample have the same nested keys", () => {
       sizes: [{ name: "", vcpus: 6, memMiB: 1, diskGiB: 1, minuteUsd: 1, hourUsd: 1, minimumUsd: 1, minimumHours: 24 }],
       snapshots: [{ id: "", name: "", largeOnly: false }],
     },
-    windows: { allowed: true, sizes: sample.sizes, snapshots: sample.snapshots, licenseVcpuHourUsd: 1 },
+    windows: { allowed: true, sizes: sample.sizes, snapshots: [{ id: "", name: "", onlySize: sample.sizes[0] }], licenseVcpuHourUsd: 1 },
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },
