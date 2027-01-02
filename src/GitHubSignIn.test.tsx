@@ -96,12 +96,14 @@ test("github: a running sandbox signed out gets the steps under its row and atop
 
 test("github: the section shows the account last found until the check is in", async () => {
   const signedIn = { ...signedOut, status: "signedIn", login: "alex-gh" } as const;
+  // The list alone keeps it.
   show([signedIn]);
   await screen.findByText("dev-1");
-  expect((await details()).getByText("alex-gh")).toBeTruthy();
   // The next launch, before its check is in, then signed out since.
   cleanup();
   const state = show([]);
+  const answer = invoke.getMockImplementation()!;
+  invoke.mockImplementation((cmd: string) => (cmd === "github_status" ? new Promise(() => {}) : answer(cmd)));
   await screen.findByText("dev-1");
   const section = await details();
   expect(section.getByText("alex-gh")).toBeTruthy();
@@ -109,6 +111,9 @@ test("github: the section shows the account last found until the check is in", a
   act(() => emit({ ...state, github: [signedOut] }));
   expect(section.queryByText("alex-gh")).toBeNull();
   expect(section.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  // Nothing kept now: the section says that it checks.
+  act(() => emit({ ...state, github: [] }));
+  expect(section.getByText("Checking…")).toBeTruthy();
 });
 
 test("github: the GitHub section comes right after Agents", async () => {

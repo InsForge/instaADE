@@ -1043,6 +1043,15 @@ test("details show what the last check found until the new one is in, and Checki
   expect(agents().getByText("Checking…")).toBeTruthy();
   await act(async () => { answers.claude(false); answers.codex(false); });
   expect(agents().queryByText("Signed in")).toBeNull();
+
+  // A check that fails keeps the last answer.
+  for (const agent_status of [() => Promise.resolve(true), () => Promise.reject({ kind: "timeout", message: "No answer" })]) {
+    cleanup();
+    show({}, [{}], { agent_status });
+    await userEvent.click(await screen.findByText("dev-1"));
+    await act(async () => {});
+    expect(agents().getAllByText("Signed in").length).toBe(2);
+  }
 });
 
 test("the user's own T3 shows as last found until a look says otherwise", async () => {
@@ -2727,7 +2736,7 @@ test("in T3 mode a plain sandbox offers Install T3 Code, and a v0.1.x one Open",
   expect(section.queryByRole("button")).toBeNull();
 });
 
-test("in T3 mode a sandbox with the user's own T3 shows it, and the details still add InstaADE's", async () => {
+test("in T3 mode a sandbox with the user's own T3 shows it and opens T3 Code, and only the menu adds InstaADE's", async () => {
   show({}, [
     { id: "p", name: "mine", connected: false, ades: [], ownT3: true, t3Version: null },
     { id: "o", name: "old", ades: ["t3"] },
@@ -2739,10 +2748,15 @@ test("in T3 mode a sandbox with the user's own T3 shows it, and the details stil
   await userEvent.click(screen.getByText("mine"));
   const section = within(screen.getByRole("region", { name: "Connected ADE" }));
   expect(section.getByText("connected through T3 Connect")).toBeTruthy();
-  expect(section.getByText("Open it in T3 Code")).toBeTruthy();
+  await userEvent.click(section.getByRole("button", { name: "Open T3 Code" }));
+  expect(invoke).toHaveBeenCalledWith("open_url", { url: "t3code://" });
   expect(section.queryByText("No ADE connected")).toBeNull();
   expect(screen.queryByRole("button", { name: "Install T3 Code" })).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: "Install T3 Code on mine" }));
+  expect(screen.queryByRole("button", { name: "Install T3 Code on mine" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await openMenu("mine");
+  expect(screen.getByRole("menuitem", { name: "Open T3 Code" })).toBeTruthy();
+  await userEvent.click(screen.getByRole("menuitem", { name: "Add a second T3 Code" }));
   expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "p", ade: "t3" });
 });
 
@@ -2870,7 +2884,7 @@ test("details of the user's own T3 do not send them to a T3 Code that is not her
   await userEvent.click(await screen.findByText("mine"));
   const section = within(screen.getByRole("region", { name: "Connected ADE" }));
   expect(section.getByText("Not installed on this Mac")).toBeTruthy();
-  expect(section.queryByText("Open it in T3 Code")).toBeNull();
+  expect(section.queryByRole("button", { name: "Open T3 Code" })).toBeNull();
 });
 
 // ---- the old app ----
