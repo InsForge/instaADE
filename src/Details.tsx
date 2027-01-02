@@ -17,7 +17,7 @@ import {
   toErrorView,
 } from "./api";
 import type { Agent } from "./api";
-import { adeName, hasAde, localAde, onThisComputer, pairs, terminalApp } from "./ades";
+import { adeName, hasAde, localAde, onThisComputer, OWN_T3, pairs, terminalApp } from "./ades";
 import type { Mode } from "./ades";
 import { AGENTS, agentKey, copyText, dotState, isAsleep, isFree, notReady, openExternal, sandboxLabel, StateDot, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
@@ -322,6 +322,18 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           <section className="section" aria-labelledby={connectedAdeId}>
             <h2 id={connectedAdeId} className="section-label">Connected ADE</h2>
             <div className="group connected-ade-group">
+              {s.ownT3 && (
+                <div className="group-row connected-ade-row">
+                  <div className="connected-ade-name">
+                    <AdeLogo ade="t3" decorative />
+                    <div className="fact">
+                      <span>{adeName(state, "t3")}</span>
+                      <span className="small muted">{OWN_T3}</span>
+                    </div>
+                  </div>
+                  <span className="small muted">Open it in T3 Code</span>
+                </div>
+              )}
               {s.ades.length ? s.ades.map((id) => {
                 const needsUpdate = id === "t3" && (s.updatePending || s.desktopBehind);
                 // Herdr opens in Herdr Desktop when it is here, and in Terminal one click away.
@@ -365,12 +377,12 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                     </div>
                   </div>
                 );
-              }) : <div className="group-row"><span className="small muted">No ADE connected</span></div>}
+              }) : !s.ownT3 && <div className="group-row"><span className="small muted">No ADE connected</span></div>}
             </div>
             {progress && <Progress state={state} run={run} mode={mode} onConnect={onConnect} />}
           </section>
 
-          {ade && !has && (
+          {ade && !has && !(ade === "t3" && s.ownT3) && (
             <button className="btn primary lg" disabled={notReady(s)} onClick={() => onConnect(s.id, ade)}>
               Install {adeName(state, ade)}
             </button>
