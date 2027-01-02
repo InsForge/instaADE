@@ -1,9 +1,9 @@
-import { useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { recall } from "./remembered";
 import { githubCancel, githubDone, githubLater, githubOpenPage, githubSignIn, githubStatus, toErrorView } from "./api";
 import { stepShows } from "./ades";
 import type { Mode } from "./ades";
-import { copyText } from "./common";
+import { copyText, NoAnswer } from "./common";
 import type { Run } from "./common";
 import { Check, Copy, GitHubMark, Spinner } from "./icons";
 import type { AppState, GithubView, SandboxView } from "./types";
@@ -214,13 +214,15 @@ export function GitHubSection({ state, sandbox: s, run }: { state: AppState; san
   const labelId = useId();
   const g = githubOf(state, s.id);
   const running = s.state === "running";
-  const [checked, setChecked] = useState(false);
-  useEffect(() => {
+  const [answer, setAnswer] = useState<"in" | "failed" | null>(null);
+  const check = useCallback(() => {
+    setAnswer(null);
     // It runs a command on the sandbox, so it never polls.
-    if (!running) return;
-    setChecked(false);
-    githubStatus(s.id).catch(() => {}).finally(() => setChecked(true));
-  }, [s.id, running]);
+    githubStatus(s.id).then(() => setAnswer("in"), () => setAnswer("failed"));
+  }, [s.id]);
+  useEffect(() => {
+    if (running) check();
+  }, [check, running]);
   const last = g ? null : recall(s.id, "github");
   const missing = g?.status === "missing";
   const signedIn = g?.status === "signedIn" || last !== null;
@@ -245,8 +247,8 @@ export function GitHubSection({ state, sandbox: s, run }: { state: AppState; san
               <Check />
               Signed in
             </span>
-          ) : missing ? null : !g && running && !checked ? (
-            <span className="small muted">Checking…</span>
+          ) : missing ? null : !g && running && answer !== "in" ? (
+            <NoAnswer failed={answer === "failed"} again={check} />
           ) : (
             <button className="btn primary" disabled={!running || busy} onClick={() => void run(() => githubSignIn(s.id))}>
               Sign in

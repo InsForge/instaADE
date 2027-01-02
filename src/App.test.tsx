@@ -1055,6 +1055,19 @@ test("details show what the last check found until the new one is in, and Checki
     await act(async () => {});
     expect(agents().getAllByText("Signed in").length).toBe(2);
   }
+
+  // Without one, it says neither, and checks again on a click.
+  cleanup();
+  localStorage.clear();
+  let fails = true;
+  show({}, [{}], { agent_status: () => (fails ? Promise.reject({ kind: "timeout", message: "No answer" }) : Promise.resolve(true)) });
+  await userEvent.click(await screen.findByText("dev-1"));
+  const again = await agents().findAllByRole("button", { name: "Check again" });
+  expect(again.length).toBe(2);
+  expect(agents().queryByRole("button", { name: "Sign in" })).toBeNull();
+  fails = false;
+  await userEvent.click(again[0]);
+  expect(await agents().findAllByText("Signed in")).toHaveLength(1);
 });
 
 test("the user's own T3 shows as last found until a look says otherwise", async () => {
@@ -2888,6 +2901,9 @@ test("details of the user's own T3 do not send them to a T3 Code that is not her
   const section = within(screen.getByRole("region", { name: "Connected ADE" }));
   expect(section.getByText("Not installed on this Mac")).toBeTruthy();
   expect(section.queryByRole("button", { name: "Open T3 Code" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await openMenu("mine");
+  expect(screen.queryByRole("menuitem", { name: /T3 Code/ })).toBeNull();
 });
 
 // ---- the old app ----

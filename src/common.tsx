@@ -65,6 +65,10 @@ export type AgentCache = Record<string, boolean>;
 export const agentKey = (id: string, agent: Agent) => `${id}:${agent}`;
 export type OnAgentStatus = (id: string, agent: Agent, signedIn: boolean) => void;
 
+/** In place of a check's answer while there is none: it runs, or it `failed` and can run `again`. */
+export const NoAnswer = ({ failed, again }: { failed: boolean; again: () => void }) =>
+  failed ? <button className="btn" title="The check failed" onClick={again}>Check again</button> : <span className="small muted">Checking…</span>;
+
 export function openExternal(url: string) {
   void openUrl(url).catch(() => {});
 }
