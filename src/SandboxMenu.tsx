@@ -134,7 +134,8 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
   // Plain Instabox has no ADE actions. T3 pairs from this computer: Pair again and Reinstall
   // need that pairing; cmux has neither.
   // Amp runs the sandboxes of Amp orbs: no ADE, power, size, auto sleep or delete here.
-  const ade = mode === "instabox" || s.role || !canHave(s, mode) ? null : mode;
+  // Nor has the user's own T3 on a computer without T3 Code.
+  const ade = mode === "instabox" || s.role || !canHave(s, mode) || (mode === "t3" && s.ownT3 && !onThisComputer(state, "t3")) ? null : mode;
   const thread = s.role === "ampOrb" ? threadUrl(s.name) : null;
   const has = !!ade && hasAde(s, ade);
   const ownT3 = ade === "t3" && s.ownT3;
@@ -177,7 +178,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       style={pos ? { top: pos.top, right: pos.right } : { top: 0, right: EDGE, visibility: "hidden" }}
       onKeyDown={onKeyDown}
     >
-      {ownT3 && onThisComputer(state, "t3") && <Item onClick={() => act(openT3Code)}>Open T3 Code</Item>}
+      {ownT3 && <Item onClick={() => act(openT3Code)}>Open T3 Code</Item>}
       {ade && (
         <Item
           disabled={busy}
