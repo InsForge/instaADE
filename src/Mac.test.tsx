@@ -242,6 +242,17 @@ describe("billing questions", () => {
     await click("Stop mac-1");
     await click("Schedule stop");
     expect(calls("stop_mac")).toEqual([{ id: "m", now: false }]);
+    cleanup();
+    // Nor does it hide the stop that is scheduled for that end.
+    const end = ahead(5);
+    await show([mac(minimum({ minimumEndsAt: end, stopsAt: end, deletesAt: ahead(300), canCancel: true }))]);
+    await click("Stop mac-1");
+    expect(screen.getByRole("dialog").textContent).toContain(`It already stops ${when(end)}.`);
+    await click("Cancel");
+    await menu("mac-1");
+    await click("Delete sandbox", "menuitem");
+    await click("Schedule delete");
+    expect(calls("delete_mac_at_minimum")).toEqual([{ id: "m" }]);
   });
 
   test("a start whose billing is open asks how it is paid", async () => {
