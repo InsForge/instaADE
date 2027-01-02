@@ -1,14 +1,15 @@
 import { useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
-import { agentSignIn, isBrowserPreview, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
+import { agentSignIn, cancelMacSchedule, isBrowserPreview, leaveMacQueue, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
 import type { Agent } from "./api";
 import { AdeMissing } from "./AdeCards";
-import { AdeBadge, adeName, connectedHere, hasAde, localAde } from "./ades";
+import { AdeBadge, adeName, connectedHere, hasAde, localAde, OWN_T3 } from "./ades";
 import type { Mode } from "./ades";
-import { AGENTS, agentKey, BUSY, cap, isAsleep, Line, openExternal, StateDot, stateLabel, thisComputer } from "./common";
+import { AGENTS, agentKey, cap, dotState, isAsleep, Line, notReady, openExternal, sandboxLabel, StateDot, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
 import { GitHubStep } from "./GitHubSignIn";
-import { ExternalLink, Gear, Plus } from "./icons";
+import { AppleMark, ExternalLink, Gear, Plus, Stop } from "./icons";
+import { canHave, macLine } from "./mac";
 import pauseIcon from "./assets/machine-card/pause.svg";
 import dotsIcon from "./assets/machine-card/dots.svg";
 import runningIcon from "./assets/machine-card/status.svg";
@@ -40,7 +41,7 @@ export type RowLine =
   | { kind: "agent"; agent: Agent; label: string }
   | null;
 
-/** Plain Instabox shows no ADE line; an ADE mode shows Open or Install on every row. */
+/** Plain Instabox shows no ADE line; an ADE mode shows Open or Install on every row that can have the ADE. */
 export function rowLine(s: SandboxView, state: AppState, agents: AgentCache, mode: Mode): RowLine {
   if (state.progress && state.progress.machineId === s.id) return { kind: "progress" };
   // Amp runs the sandboxes of Amp orbs: no ADE line, update or agent sign-in.
@@ -48,7 +49,9 @@ export function rowLine(s: SandboxView, state: AppState, agents: AgentCache, mod
   // Updates belong to the installed ADE, independently of the selected mode.
   if (s.updatePending && !s.desktopBehind) return { kind: "update" };
   if (s.desktopBehind) return { kind: "desktopBehind" };
-  if (mode !== "instabox") return { kind: hasAde(s, mode) ? "open" : "install", ade: mode };
+  // The user's own T3 opens in T3 Code; the menu still adds InstaADE's.
+  if (mode === "t3" && s.ownT3) return null;
+  if (mode !== "instabox") return canHave(s, mode) ? { kind: hasAde(s, mode) ? "open" : "install", ade: mode } : null;
   if (s.state === "running") {
     const a = AGENTS.find((x) => agents[agentKey(s.id, x.id)] === false);
     if (a) return { kind: "agent", agent: a.id, label: a.label };
@@ -67,6 +70,8 @@ export interface ListActions {
   onChooseRepo: (id: string) => void;
   onMenu: (id: string, anchor: HTMLElement) => void;
   onAgentStatus: OnAgentStatus;
+  /** Starts or stops a Mac, and asks first when that decides what it costs. */
+  onMacPower: (s: SandboxView) => Promise<unknown>;
   /** Opens the Amp orbs page. */
   onOrbs: () => void;
 }
@@ -80,16 +85,18 @@ interface RowProps extends ListActions {
   menuOpen: boolean;
 }
 
-function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onChooseRepo, onMenu, onAgentStatus, onOrbs }: RowProps) {
+function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onChooseRepo, onMenu, onAgentStatus, onMacPower, onOrbs }: RowProps) {
   const line = rowLine(s, state, agents, mode);
-  const busy = BUSY.includes(s.state);
+  const busy = notReady(s);
   const adeNeedsUpdate = s.updatePending || s.desktopBehind;
   const [powerPending, setPowerPending] = useState(false);
-  const powerLabel = s.state === "running" ? "Pause" : "Resume";
+  const powerLabel = s.state === "running" ? (s.mac ? "Stop" : "Pause") : s.mac ? "Start" : "Resume";
+  const note = s.mac && macLine(s.mac);
   const changePower = () => {
     if (powerPending) return;
     setPowerPending(true);
-    void run(() => (s.state === "running" ? pause(s.id) : resume(s.id))).finally(() => setPowerPending(false));
+    const changed = s.mac ? onMacPower(s) : run(() => (s.state === "running" ? pause(s.id) : resume(s.id)));
+    void changed.finally(() => setPowerPending(false));
   };
   // A click anywhere on the row opens details, except on its buttons and its next step.
   const open = (e: MouseEvent) => {
@@ -100,18 +107,19 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
     <li className="row machine-card" data-sandbox={s.id} onClick={open}>
       <div className="row-top">
         <button className="row-open" onClick={() => onDetails(s.id)}>
-          {s.state === "running" ? <img className="machine-state-dot" src={runningIcon} alt="" /> : <StateDot state={s.state} />}
+          {s.state === "running" ? <img className="machine-state-dot" src={runningIcon} alt="" /> : <StateDot state={dotState(s)} />}
           <span className="row-text">
             <span className="row-title">
+              {s.mac && <AppleMark />}
               <span className="name" title={s.name}>{s.name}</span>
-              <span className="state">{stateLabel(s.state)}</span>
+              <span className="state">{sandboxLabel(s)}</span>
             </span>
           </span>
         </button>
         <div className="row-controls">
           {!s.role && (s.state === "running" || isAsleep(s)) && (
             <button className="icon-btn" aria-label={`${powerLabel} ${s.name}`} title={powerLabel} disabled={powerPending} onClick={changePower}>
-              <img src={s.state === "running" ? pauseIcon : playIcon} alt="" />
+              {s.mac && s.state === "running" ? <Stop /> : <img src={s.state === "running" ? pauseIcon : playIcon} alt="" />}
             </button>
           )}
           <button
@@ -125,17 +133,29 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           </button>
         </div>
       </div>
-      {s.role ? <RoleLine s={s} onOrbs={onOrbs} /> : <div className="machine-ade-row">
+      {s.role ? <RoleLine s={s} onOrbs={onOrbs} /> : s.mac?.queue ? (
+        <div className="machine-ade-row">
+          <div className="machine-ade-summary">
+            <span className="machine-ade-status">{note}</span>
+          </div>
+          <button className="btn sm" onClick={() => run(() => leaveMacQueue(s.id))}>
+            Leave queue
+          </button>
+        </div>
+      ) : <div className="machine-ade-row">
         <div className="machine-ade-summary" role="group" aria-label="Connected development environments">
           {s.ades.map((id) => <AdeLogo key={id} ade={id} />)}
+          {s.ownT3 && <AdeLogo ade="t3" />}
           <span className={adeNeedsUpdate ? "machine-ade-status needs-update" : "machine-ade-status"}>
             {adeNeedsUpdate
               ? "needs update"
               : s.ades.some((id) => connectedHere(state, s, id))
                 ? "connected"
-                : s.ades.length
-                  ? `not connected on ${thisComputer()}`
-                  : "no ADE connected"}
+                : s.ownT3
+                  ? OWN_T3
+                  : s.ades.length
+                    ? `not connected on ${thisComputer()}`
+                    : "no ADE connected"}
           </span>
         </div>
         {line?.kind === "update" || line?.kind === "desktopBehind" ? (
@@ -150,6 +170,15 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           </button>
         ) : null}
       </div>}
+      {note && !s.mac?.queue && (
+        <Line tone={s.mac?.queueExpired ? "amber" : "muted"} text={note}>
+          {s.mac?.canCancel && (
+            <button className="btn sm" onClick={() => run(() => cancelMacSchedule(s.id))}>
+              {s.mac.deletesAt ? "Cancel delete" : "Cancel stop"}
+            </button>
+          )}
+        </Line>
+      )}
       {line?.kind === "progress" && <Progress state={state} run={run} mode={mode} onConnect={onConnect} />}
       <NextSteps state={state} id={s.id} run={run} mode={mode} connect={line?.kind === "install" ? line.ade : undefined} onChooseRepo={onChooseRepo} />
       <GitHubStep state={state} id={s.id} run={run} mode={mode} />
@@ -158,7 +187,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           <button
             className="btn sm"
             // No status check from the list: it would run a command on the sandbox.
-            onClick={() => run(() => agentSignIn(s.id, line.agent)).then((ok) => ok && onAgentStatus(s.id, line.agent, null))}
+            onClick={() => run(() => agentSignIn(s.id, line.agent)).then((ok) => ok && onAgentStatus(s.id, line.agent, true))}
           >
             Sign in
           </button>

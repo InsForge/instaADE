@@ -41,6 +41,8 @@ use crate::sandbox::ensure_running;
 use crate::ssh::{self, SshTokenStore};
 
 const EXEC_TIMEOUT_SECS: u32 = 30;
+/// The start of a login on a Mac may install the agent first.
+const MAC_START_TIMEOUT_SECS: u32 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +64,34 @@ impl Agent {
         match self {
             Agent::Claude => "claude auth status >/dev/null 2>&1",
             Agent::Codex => "codex login status >/dev/null 2>&1",
+        }
+    }
+
+    /// `status` on a Mac. Claude Code keeps its login in the Keychain there, which only the
+    /// user's desktop session can read: an exec and SSH are outside of it.
+    fn mac_status(self) -> String {
+        format!(
+            "{MAC_SESSION} bash -lc 'PATH=\"$HOME/.local/bin:$PATH\"; {}'",
+            self.status()
+        )
+    }
+
+    fn status_on(self, mac: bool) -> String {
+        if mac {
+            self.mac_status()
+        } else {
+            self.status().to_string()
+        }
+    }
+
+    /// The agent's command, and what installs it on a Mac, whose image has neither agent.
+    fn mac_install(self) -> (&'static str, &'static str) {
+        match self {
+            Agent::Claude => (
+                "claude",
+                "curl -fsSL https://claude.ai/install.sh | bash >&2",
+            ),
+            Agent::Codex => ("codex", "npm install -g @openai/codex >&2"),
         }
     }
 
@@ -180,6 +210,46 @@ fn start_command(agent: Agent) -> String {
     )
 }
 
+/// Runs what follows as the same user in the desktop session of a Mac.
+pub(crate) const MAC_SESSION: &str =
+    r#"sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -H"#;
+
+/// `start_command` on a Mac. It installs the agent when it is missing. macOS has no `setsid`,
+/// and its `script` needs a terminal, so perl, which macOS brings, puts the login in a session
+/// of its own and writes its id to `$d/pid`. It runs in the desktop session, where the Keychain
+/// is. Codex prints its sign-in URL and ignores `$BROWSER`: the URL is then in `$d/log`.
+fn mac_start_command(agent: Agent) -> String {
+    let (cli, install) = agent.mac_install();
+    format!(
+        r##"export PATH="$HOME/.local/bin:$PATH"
+if ! command -v {cli} >/dev/null 2>&1; then
+  {install}
+  hash -r
+  command -v {cli} >/dev/null 2>&1 || {{ echo "{label} could not be installed" >&2; exit {MAC_NOT_INSTALLED}; }}
+fi
+d=$(mktemp -d {DIR_PREFIX}{random}) || exit 1
+printf '#!/bin/sh
+echo "$1" > %s/url
+' "$d" > "$d/browser"
+cat > "$d/run" <<'__RUN_EOF__'
+#!/bin/bash -l
+d=$(dirname "$0")
+export PATH="$HOME/.local/bin:$PATH" BROWSER="$d/browser"
+exec perl -MPOSIX -e 'POSIX::setsid(); open F, ">", shift; print F "$$
+"; close F; exec @ARGV' "$d/pid" {login} </dev/null >"$d/log" 2>&1
+__RUN_EOF__
+chmod +x "$d/browser" "$d/run"
+{MAC_SESSION} sh -c 'nohup "$1/run" >/dev/null 2>&1 </dev/null &' _ "$d" || exit 1
+echo "$d""##,
+        label = agent.label(),
+        random = "X".repeat(DIR_RANDOM),
+        login = agent.login(),
+    )
+}
+
+/// Exit code of `mac_start_command` when the agent is missing and does not install.
+const MAC_NOT_INSTALLED: i32 = 4;
+
 /// Best effort: stops the process group the login runs in (its id is in `$d/pid`), so a login
 /// the user runs on the sandbox stays, then drops the temp dir. Both happen only when the dir
 /// is a real dir of this user, not a link: the path has the right shape (`LoginDir`), but what
@@ -196,19 +266,22 @@ fn stop_command(dir: &LoginDir) -> String {
 }
 
 async fn exec(client: &Client, id: &str, cmd: String) -> Result<ExecResult> {
+    exec_within(client, id, cmd, EXEC_TIMEOUT_SECS).await
+}
+
+async fn exec_within(client: &Client, id: &str, cmd: String, secs: u32) -> Result<ExecResult> {
     let req = ExecRequest {
         cmd,
-        timeout_seconds: Some(EXEC_TIMEOUT_SECS),
+        timeout_seconds: Some(secs),
         ..Default::default()
     };
     Ok(client.exec(id, &req).await?)
 }
 
-/// True when the agent's own status command exits 0. Runs one exec; do not call on a timer.
-pub async fn signed_in(client: &Client, id: &str, agent: Agent) -> bool {
-    exec(client, id, agent.status().to_string())
-        .await
-        .is_ok_and(|r| r.exit_code == 0)
+/// True when the agent's own status command exits 0. An error when it did not run. One exec; do not call on a timer.
+pub async fn signed_in(client: &Client, id: &str, agent: Agent, mac: bool) -> Result<bool> {
+    let r = exec(client, id, agent.status_on(mac)).await?;
+    Ok(r.exit_code == 0)
 }
 
 /// Marks Claude Code's first-run setup as done for the sandbox's user, so the first `claude`
@@ -594,8 +667,15 @@ async fn sign_in_with(
     spawner: &dyn ForwardSpawner,
     timing: Timing,
 ) -> Result<()> {
-    ensure_running(client, id).await?;
-    let out = exec(client, id, start_command(agent)).await?;
+    let mac = ensure_running(client, id).await?.is_mac();
+    let out = if mac {
+        exec_within(client, id, mac_start_command(agent), MAC_START_TIMEOUT_SECS).await?
+    } else {
+        exec(client, id, start_command(agent)).await?
+    };
+    if mac && out.exit_code == MAC_NOT_INSTALLED {
+        bail!("{} could not be installed on the Mac", agent.label());
+    }
     let last = out.stdout.lines().last().unwrap_or_default();
     if out.exit_code != 0 || last.is_empty() {
         bail!("The {} login did not start on the sandbox", agent.label());
@@ -610,7 +690,7 @@ async fn sign_in_with(
         );
     };
     let result = finish(
-        client, store, id, agent, &open_url, gate, spawner, timing, &dir,
+        client, store, id, agent, mac, &open_url, gate, spawner, timing, &dir,
     )
     .await;
     // Best effort: stop a login nobody finished, and drop the temp dir.
@@ -634,6 +714,7 @@ async fn finish(
     store: &dyn SshTokenStore,
     id: &str,
     agent: Agent,
+    mac: bool,
     open_url: &impl Fn(&str) -> Result<()>,
     gate: &dyn Gate,
     spawner: &dyn ForwardSpawner,
@@ -642,11 +723,19 @@ async fn finish(
 ) -> Result<()> {
     let started = Instant::now();
     let url = loop {
-        let cmd = format!("cat '{}/url' 2>/dev/null", dir.as_str());
+        let d = dir.as_str();
+        // On a Mac also what the login printed (`mac_start_command`). Claude Code prints
+        // another URL too, for a code typed by hand, so only one with a local callback counts.
+        let cmd = if mac {
+            format!("cat '{d}/url' '{d}/log' 2>/dev/null")
+        } else {
+            format!("cat '{d}/url' 2>/dev/null")
+        };
         let out = exec(client, id, cmd).await?;
         if let Some(url) = out
             .stdout
             .split_whitespace()
+            .filter(|w| !mac || callback_port(w).is_some())
             .find(|w| w.starts_with("https://"))
         {
             break url.to_owned();
@@ -669,11 +758,7 @@ async fn finish(
     let waiting = Instant::now();
     loop {
         tokio::time::sleep(timing.status_poll).await;
-        if exec(client, id, agent.status().to_string())
-            .await?
-            .exit_code
-            == 0
-        {
+        if exec(client, id, agent.status_on(mac)).await?.exit_code == 0 {
             return Ok(());
         }
         // ssh exits at once when the port is busy or the login is refused.
@@ -731,6 +816,46 @@ mod tests {
         assert!(cmd.contains("'echo $$ >\"$INSTAADE_LOGIN_DIR/pid\"; exec claude auth login'"));
         assert!(cmd.trim_end().ends_with("echo \"$d\""));
         assert!(start_command(Agent::Codex).contains("; exec codex login'"));
+    }
+
+    #[test]
+    fn a_mac_logs_in_and_reads_its_status_in_the_desktop_session() {
+        for (agent, install) in [
+            (Agent::Claude, "https://claude.ai/install.sh"),
+            (Agent::Codex, "npm install -g @openai/codex"),
+        ] {
+            let cmd = mac_start_command(agent);
+            let cli = agent.login().split(' ').next().unwrap();
+            // Installed only when missing, and the login starts only once it is there.
+            let check = cmd.find(&format!("if ! command -v {cli}")).unwrap();
+            assert!(check < cmd.find(install).unwrap());
+            assert!(cmd.find(install).unwrap() < cmd.find("mktemp").unwrap());
+            assert!(cmd.contains(&format!("\"$d/pid\" {} </dev/null", agent.login())));
+            assert!(cmd.contains("launchctl asuser"));
+            // macOS has neither of these, or not as Linux has them.
+            assert!(!cmd.contains("setsid -f") && !cmd.contains("script -q"));
+            assert!(cmd.ends_with("\necho \"$d\""));
+            let status = agent.status_on(true);
+            assert!(status.contains("launchctl asuser") && status.contains(agent.status()));
+            assert_eq!(agent.status_on(false), agent.status());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_mac_commands_are_valid_sh() {
+        for cmd in [
+            mac_start_command(Agent::Claude),
+            mac_start_command(Agent::Codex),
+            Agent::Claude.mac_status(),
+            Agent::Codex.mac_status(),
+        ] {
+            let st = std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", &cmd])
+                .status()
+                .unwrap();
+            assert!(st.success(), "{cmd}");
+        }
     }
 
     /// A dir of the login's own shape, as a sandbox prints it.
@@ -2499,7 +2624,7 @@ fs.openSync = (file, flags, ...rest) => {{
             .mount(&server)
             .await;
         let c = client(&server);
-        assert!(!signed_in(&c, "m1", Agent::Claude).await);
-        assert!(signed_in(&c, "m1", Agent::Claude).await);
+        assert!(!signed_in(&c, "m1", Agent::Claude, false).await.unwrap());
+        assert!(signed_in(&c, "m1", Agent::Claude, false).await.unwrap());
     }
 }

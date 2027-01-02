@@ -67,6 +67,9 @@ impl LoginDir {
     }
 }
 
+/// `setsid -f` where there is none: macOS, whose perl makes the session.
+const SETSID: &str = r#"command -v setsid >/dev/null 2>&1 || setsid() { shift; perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' -- "$@"; }"#;
+
 /// Starts the login detached and prints its temp dir as the last line. `setsid -f` keeps the
 /// login alive after the exec returns, in a session and process group of its own, whose id the
 /// shell around gh writes to `$d/pid`. gh's output goes to `$d/log`, and its exit code to
@@ -75,6 +78,7 @@ fn start_command() -> String {
     let template = format!("{DIR_PREFIX}{}", "X".repeat(DIR_RANDOM));
     format!(
         "command -v gh >/dev/null 2>&1 || exit {NO_GH}\n\
+         {SETSID}\n\
          d=$(mktemp -d {template}) || exit 1\n\
          GH_PROMPT_DISABLED=1 GH_BROWSER=true NO_COLOR=1 GH_NO_UPDATE_NOTIFIER=1 \
          setsid -f nohup sh -c 'echo $$ >\"$1/pid\"; {LOGIN} </dev/null >\"$1/log\" 2>&1; \
@@ -226,8 +230,14 @@ fn parse_status(r: &ExecResult) -> Result<Status> {
 pub fn parse_device(log: &str) -> Option<Device> {
     let code = log
         .lines()
-        .find_map(|l| l.split_once("one-time code:"))
-        .map(|(_, c)| c.trim())?;
+        .find_map(|l| {
+            l.split_once("one-time code:").map(|(_, c)| c).or_else(|| {
+                // Once gh put the code on a clipboard, as it does on a Mac.
+                let (_, c) = l.split_once("One-time code (")?;
+                c.split_once(')').map(|(c, _)| c)
+            })
+        })?
+        .trim();
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
     if code.is_empty() || code.len() > 16 || !code.chars().all(plain) {
         return None;
@@ -478,6 +488,9 @@ mod tests {
 
     #[test]
     fn waits_for_a_code_and_takes_nothing_else_for_one() {
+        // A Mac has a clipboard, and gh says so in place of asking for a copy.
+        let copied = "\n! One-time code (WXYZ-9876) copied to clipboard\nOpen this URL to continue in your web browser: https://github.com/login/device\n";
+        assert_eq!(parse_device(copied).unwrap().code, "WXYZ-9876");
         assert_eq!(parse_device(""), None);
         // The clipboard line names the code but holds none.
         assert_eq!(
@@ -711,6 +724,34 @@ mod tests {
             std::fs::read_to_string(&seen).unwrap(),
             "auth login --hostname github.com --git-protocol https --web prompt=1 browser=true\n"
         );
+    }
+
+    /// A Mac has no `setsid`, so its stand-in must make a session too: the stop kills the
+    /// login by its process group.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_s_login_leads_a_process_group_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("ids");
+        let script = format!(
+            "{SETSID}\nsetsid -f nohup sh -c 'echo $$ $(ps -o pgid= -p $$) >\"$1\"' _ '{}'",
+            out.display()
+        );
+        let st = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let mut ids = String::new();
+        for _ in 0..100 {
+            ids = std::fs::read_to_string(&out).unwrap_or_default();
+            if ids.ends_with('\n') {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ids: Vec<&str> = ids.split_whitespace().collect();
+        assert!(ids.len() == 2 && ids[0] == ids[1], "{ids:?}");
     }
 
     #[cfg(unix)]

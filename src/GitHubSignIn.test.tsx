@@ -94,6 +94,41 @@ test("github: a running sandbox signed out gets the steps under its row and atop
   expect(calls("github_status")).toEqual([{ id: "a" }]);
 });
 
+test("github: the section shows the account last found until the check is in", async () => {
+  const signedIn = { ...signedOut, status: "signedIn", login: "alex-gh" } as const;
+  // The list alone keeps it.
+  show([signedIn]);
+  await screen.findByText("dev-1");
+  // The next launch, before its check is in, then signed out since.
+  cleanup();
+  const state = show([]);
+  const answer = invoke.getMockImplementation()!;
+  invoke.mockImplementation((cmd: string) => (cmd === "github_status" ? new Promise(() => {}) : answer(cmd)));
+  await screen.findByText("dev-1");
+  const section = await details();
+  expect(section.getByText("alex-gh")).toBeTruthy();
+  expect(section.getByText("Signed in")).toBeTruthy();
+  act(() => emit({ ...state, github: [signedOut] }));
+  expect(section.queryByText("alex-gh")).toBeNull();
+  expect(section.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  // Nothing kept now: the section says that it checks.
+  act(() => emit({ ...state, github: [] }));
+  expect(section.getByText("Checking…")).toBeTruthy();
+});
+
+test("github: a check that fails offers Check again, not Sign in", async () => {
+  show([]);
+  const answer = invoke.getMockImplementation()!;
+  invoke.mockImplementation((cmd: string) => (cmd === "github_status" ? Promise.reject({ kind: "timeout", message: "No answer" }) : answer(cmd)));
+  await screen.findByText("dev-1");
+  const section = await details();
+  const again = await section.findByRole("button", { name: "Check again" });
+  expect(section.queryByRole("button", { name: "Sign in" })).toBeNull();
+  invoke.mockImplementation(answer);
+  await userEvent.click(again);
+  expect(await section.findByRole("button", { name: "Sign in" })).toBeTruthy();
+});
+
 test("github: the GitHub section comes right after Agents", async () => {
   show([]);
   await screen.findByText("dev-1");
@@ -226,6 +261,7 @@ test("github: the steps show in every mode, after the ADE's next step", async ()
     localStorage.setItem(modeKey("alex"), mode);
     const state = show([signedOut]);
     await screen.findByText("dev-1");
+    await act(async () => {}); // The effect that tells the back end runs after the list shows.
     // Paseo's step came in the pick the screen shows (a pick of an ADE not on this computer
     // shows No ADE), as the back end heard of it.
     const cameIn = invoke.mock.calls.filter((c) => c[0] === "set_screen").at(-1)![1].ade;

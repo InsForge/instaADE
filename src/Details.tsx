@@ -2,8 +2,11 @@ import { useEffect, useId, useState } from "react";
 import {
   agentSignIn,
   agentStatus,
+  cancelMacSchedule,
   copyT3PairingLink,
+  leaveMacQueue,
   openSsh,
+  openT3Code,
   pairAgain,
   pause,
   reinstallT3,
@@ -15,16 +18,18 @@ import {
   toErrorView,
 } from "./api";
 import type { Agent } from "./api";
-import { adeName, hasAde, localAde, onThisComputer, pairs, terminalApp } from "./ades";
+import { adeName, hasAde, localAde, onThisComputer, OWN_T3, pairs, terminalApp } from "./ades";
 import type { Mode } from "./ades";
-import { AGENTS, agentKey, BUSY, copyText, isAsleep, isFree, openExternal, StateDot, stateLabel, thisComputer } from "./common";
+import { AGENTS, agentKey, copyText, dotState, isAsleep, isFree, NoAnswer, notReady, openExternal, sandboxLabel, StateDot, thisComputer, useCheck } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
 import { Check, Copy, Plus, Terminal } from "./icons";
 import claudeLogo from "./assets/agents/claude-code.svg";
 import codexLogo from "./assets/agents/codex.svg";
 import { GitHubSection, GitHubStep } from "./GitHubSignIn";
+import { billingText, canHave, desktopUrl, macLine, minimumEnd } from "./mac";
 import NextSteps from "./NextSteps";
 import Progress from "./Progress";
+import { recall } from "./remembered";
 import TerminalOpen from "./TerminalOpen";
 import type { AdeId, AppState, SandboxView } from "./types";
 import AdeLogo from "./AdeLogo";
@@ -43,6 +48,8 @@ interface Props {
   /** Opens the repo picker of Paradev's repo step on the sandbox. */
   onChooseRepo: (id: string) => void;
   onDelete: (s: SandboxView) => void;
+  /** Starts or stops a Mac, and asks first when that decides what it costs. */
+  onMacPower: (s: SandboxView) => Promise<unknown>;
 }
 
 export function formatMinutes(m: number): string {
@@ -54,12 +61,12 @@ export function formatMinutes(m: number): string {
 
 /** Keep the existing ability to add an installed ADE without switching modes first. */
 function ConnectAdes({ state, s, onConnect }: { state: AppState; s: SandboxView; onConnect: (id: string, ade: AdeId) => void }) {
-  const more = state.ades.filter((a) => a.version !== null && !hasAde(s, a.id));
+  const more = state.ades.filter((a) => a.version !== null && !hasAde(s, a.id) && !(a.id === "t3" && s.ownT3) && canHave(s, a.id));
   if (!more.length) return null;
   return (
     <div className="chips" aria-label="Connect another ADE">
       {more.map((a) => (
-        <button key={a.id} className="chip add" aria-label={`Install ${a.name} on ${s.name}`} disabled={BUSY.includes(s.state)} onClick={() => onConnect(s.id, a.id)}>
+        <button key={a.id} className="chip add" aria-label={`Install ${a.name} on ${s.name}`} disabled={notReady(s)} onClick={() => onConnect(s.id, a.id)}>
           <Plus />{a.name}
         </button>
       ))}
@@ -78,20 +85,14 @@ interface AgentRowProps {
 }
 
 function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentRowProps) {
-  const check = () =>
-    // One check per open or sign-in. It runs a command on the sandbox, so it never polls.
-    agentStatus(id, agent).then(
-      (v) => onStatus(id, agent, v),
-      () => onStatus(id, agent, false),
-    );
-  useEffect(() => {
-    if (running) void check();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, running, agent]);
+  const { answer, check } = useCheck(id, running, () => agentStatus(id, agent), (v) => onStatus(id, agent, v));
+  const last = signedIn ?? (recall(id, agent) !== null || null);
   return (
     <div className="group-row">
       <span className="agent-label"><img src={agentLogos[agent]} alt="" aria-hidden="true" />{label}</span>
-      {signedIn ? (
+      {last === null && running ? (
+        <NoAnswer failed={answer === "failed"} again={check} />
+      ) : last ? (
         <span className="ok">
           <Check />
           Signed in
@@ -105,13 +106,62 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
   );
 }
 
+/** The power of a Mac. It starts and stops, and has one size, no auto sleep, and a price. */
+function MacPower({ s, run, onMacPower }: { s: SandboxView; run: Run; onMacPower: Props["onMacPower"] }) {
+  const mac = s.mac!;
+  const [pending, setPending] = useState(false);
+  const power = () => {
+    setPending(true);
+    void onMacPower(s).finally(() => setPending(false));
+  };
+  const line = macLine(mac);
+  return (
+    <>
+      <div className="group-row plain">
+        <span>Size</span>
+        <span className="small muted">
+          {mac.sizeName} · {s.size}
+        </span>
+      </div>
+      <div className="group-row plain">
+        <span>Billing</span>
+        <span className="small muted">{billingText(mac)}</span>
+      </div>
+      {line && (
+        <div className="group-row">
+          <span className={`small ${mac.queueExpired ? "amber" : "muted"}`}>{line}</span>
+          {mac.queue ? (
+            <button className="btn" onClick={() => run(() => leaveMacQueue(s.id))}>
+              Leave queue
+            </button>
+          ) : (
+            mac.canCancel && (
+              <button className="btn" onClick={() => run(() => cancelMacSchedule(s.id))}>
+                {mac.deletesAt ? "Cancel delete" : "Cancel stop"}
+              </button>
+            )
+          )}
+        </div>
+      )}
+      {(s.state === "running" || isAsleep(s)) && (
+        <div className="group-row">
+          <span>{s.state === "running" ? "Stop now" : "Start now"}</span>
+          <button className="btn" disabled={pending} onClick={power}>
+            {s.state === "running" ? "Stop" : "Start"}
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
 /** The SSH box: nothing asked yet, the login command, or why it could not be made. */
 type Ssh = { command: string } | { error: string } | null;
 
-export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo, onDelete }: Props) {
+export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo, onDelete, onMacPower }: Props) {
   const free = isFree(s, state.tier);
   // Pairing and reconnect controls follow the selected ADE; the connection list shows every ADE.
-  const ade = mode === "instabox" ? null : mode;
+  const ade = mode === "instabox" || !canHave(s, mode) ? null : mode;
   const has = !!ade && hasAde(s, ade);
   const paired = !!ade && pairs(ade) && has && s.connected;
   const running = s.state === "running";
@@ -145,6 +195,8 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
   const [sleepPick, setSleepPick] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const progress = state.progress?.machineId === s.id ? state.progress : null;
+  /** Why an ADE without its app here has no Open. */
+  const notHere = (id: AdeId) => `Not ${localAde(state, id) ? "installed" : "available"} on ${thisComputer()}`;
 
   // Asked only when the user asks: each new command may mint a 30-day token.
   const fetchSsh = () =>
@@ -184,79 +236,83 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
             <div className="group">
               <div className="group-row power-status" role="group" aria-label="Machine status">
                 <span>Status</span>
-                <span className="power-status-label"><StateDot state={s.state} /><span>{stateLabel(s.state)}</span></span>
+                <span className="power-status-label"><StateDot state={dotState(s)} /><span>{sandboxLabel(s)}</span></span>
               </div>
-              <div className="group-row">
-                <label htmlFor={sleepId}>Auto sleep</label>
-                <select id={sleepId} className="select" value={sleepValue} disabled={free} onChange={(e) => pickSleep(Number(e.target.value))}>
-                  {!sleepKnown && (
-                    <option value="current" disabled>
-                      {s.autoSleep.label}
-                    </option>
+              {s.mac ? <MacPower s={s} run={run} onMacPower={onMacPower} /> : (
+                <>
+                  <div className="group-row">
+                    <label htmlFor={sleepId}>Auto sleep</label>
+                    <select id={sleepId} className="select" value={sleepValue} disabled={free} onChange={(e) => pickSleep(Number(e.target.value))}>
+                      {!sleepKnown && (
+                        <option value="current" disabled>
+                          {s.autoSleep.label}
+                        </option>
+                      )}
+                      {state.sleepChoices.map((c) => (
+                        <option key={c.seconds} value={c.seconds}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="group-row">
+                    <label htmlFor={sizeId}>Size</label>
+                    <select id={sizeId} className="select" value={newSize} disabled={free} onChange={(e) => setNewSize(e.target.value)}>
+                      {!state.sizes.some((z) => z.label === s.size) && (
+                        <option value={s.size} disabled>
+                          {s.size}
+                        </option>
+                      )}
+                      {state.sizes.map((z) => (
+                        <option key={z.label} value={z.label}>
+                          {z.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {resizePending && (
+                    <div className="group-row">
+                      <span className="small amber">Restarts the sandbox</span>
+                      <span className="row-buttons">
+                        <button className="btn" onClick={() => setNewSize(s.size)}>
+                          Cancel
+                        </button>
+                        <button
+                          className="btn primary"
+                          onClick={() => {
+                            const z = state.sizes.find((x) => x.label === newSize);
+                            if (!z) return;
+                            const before = s.size;
+                            setApplied(newSize);
+                            void run(() => resize(s.id, z.vcpus, z.memMiB)).then((ok) => {
+                              if (ok) return;
+                              setApplied(null);
+                              setNewSize(before);
+                            });
+                          }}
+                        >
+                          Apply
+                        </button>
+                      </span>
+                    </div>
                   )}
-                  {state.sleepChoices.map((c) => (
-                    <option key={c.seconds} value={c.seconds}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="group-row">
-                <label htmlFor={sizeId}>Size</label>
-                <select id={sizeId} className="select" value={newSize} disabled={free} onChange={(e) => setNewSize(e.target.value)}>
-                  {!state.sizes.some((z) => z.label === s.size) && (
-                    <option value={s.size} disabled>
-                      {s.size}
-                    </option>
+                  {running && (
+                    <div className="group-row">
+                      <span>Pause now</span>
+                      <button className="btn" onClick={() => run(() => pause(s.id))}>
+                        Pause
+                      </button>
+                    </div>
                   )}
-                  {state.sizes.map((z) => (
-                    <option key={z.label} value={z.label}>
-                      {z.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {resizePending && (
-                <div className="group-row">
-                  <span className="small amber">Restarts the sandbox</span>
-                  <span className="row-buttons">
-                    <button className="btn" onClick={() => setNewSize(s.size)}>
-                      Cancel
-                    </button>
-                    <button
-                      className="btn primary"
-                      onClick={() => {
-                        const z = state.sizes.find((x) => x.label === newSize);
-                        if (!z) return;
-                        const before = s.size;
-                        setApplied(newSize);
-                        void run(() => resize(s.id, z.vcpus, z.memMiB)).then((ok) => {
-                          if (ok) return;
-                          setApplied(null);
-                          setNewSize(before);
-                        });
-                      }}
-                    >
-                      Apply
-                    </button>
-                  </span>
-                </div>
-              )}
-              {running && (
-                <div className="group-row">
-                  <span>Pause now</span>
-                  <button className="btn" onClick={() => run(() => pause(s.id))}>
-                    Pause
-                  </button>
-                </div>
-              )}
-              {isAsleep(s) && (
-                <div className="group-row">
-                  <span>Resume now</span>
-                  <button className="btn" onClick={() => run(() => resume(s.id))}>
-                    Resume
-                  </button>
-                </div>
+                  {isAsleep(s) && (
+                    <div className="group-row">
+                      <span>Resume now</span>
+                      <button className="btn" onClick={() => run(() => resume(s.id))}>
+                        Resume
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </section>
@@ -264,6 +320,26 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           <section className="section" aria-labelledby={connectedAdeId}>
             <h2 id={connectedAdeId} className="section-label">Connected ADE</h2>
             <div className="group connected-ade-group">
+              {s.ownT3 && (
+                <div className="group-row connected-ade-row">
+                  <div className="connected-ade-name">
+                    <AdeLogo ade="t3" decorative />
+                    <div className="fact">
+                      <span>{adeName(state, "t3")}</span>
+                      <span className="small muted">{OWN_T3}</span>
+                    </div>
+                  </div>
+                  <div className="connected-ade-state">
+                    {onThisComputer(state, "t3") ? (
+                      <button className="btn primary sm" title="Open T3 Code" aria-label="Open T3 Code" onClick={() => run(openT3Code)}>
+                        Open
+                      </button>
+                    ) : (
+                      <span className="small muted">{notHere("t3")}</span>
+                    )}
+                  </div>
+                </div>
+              )}
               {s.ades.length ? s.ades.map((id) => {
                 const needsUpdate = id === "t3" && (s.updatePending || s.desktopBehind);
                 // Herdr opens in Herdr Desktop when it is here, and in Terminal one click away.
@@ -284,10 +360,10 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                     </div>
                     <div className="connected-ade-state">
                       {onThisComputer(state, id) && (
-                        <TerminalOpen state={state} id={s.id} ade={id} disabled={BUSY.includes(s.state) || !!progress} run={run} />
+                        <TerminalOpen state={state} id={s.id} ade={id} disabled={notReady(s) || !!progress} run={run} />
                       )}
                       {needsUpdate && !progress && (
-                        <button className="btn sm" disabled={BUSY.includes(s.state)}
+                        <button className="btn sm" disabled={notReady(s)}
                           title={s.desktopBehind ? `Update T3 Code on ${thisComputer()}` : "Update T3 Code on this sandbox"}
                           onClick={() => s.desktopBehind ? openExternal(localAde(state, "t3")?.downloadUrl ?? T3_DOWNLOAD_URL) : run(() => reinstallT3(s.id))}>
                           Update
@@ -295,25 +371,25 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                       )}
                       {onThisComputer(state, id) ? (
                         <button className="btn primary sm" title={`Open in ${adeName(state, id)}`} aria-label={`Open in ${adeName(state, id)}`}
-                          disabled={BUSY.includes(s.state) || !!progress}
+                          disabled={notReady(s) || !!progress}
                           onClick={() => onOpen(s.id, id)}>
                           Open
                         </button>
                       ) : (
                         <span className="small muted">
-                          {localAde(state, id) ? `Not installed on ${thisComputer()}` : `Not available on ${thisComputer()}`}
+                          {notHere(id)}
                         </span>
                       )}
                     </div>
                   </div>
                 );
-              }) : <div className="group-row"><span className="small muted">No ADE connected</span></div>}
+              }) : !s.ownT3 && <div className="group-row"><span className="small muted">No ADE connected</span></div>}
             </div>
             {progress && <Progress state={state} run={run} mode={mode} onConnect={onConnect} />}
           </section>
 
-          {ade && !has && (
-            <button className="btn primary lg" onClick={() => onConnect(s.id, ade)}>
+          {ade && !has && !(ade === "t3" && s.ownT3) && (
+            <button className="btn primary lg" disabled={notReady(s)} onClick={() => onConnect(s.id, ade)}>
               Install {adeName(state, ade)}
             </button>
           )}
@@ -336,7 +412,22 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                 />
               ))}
             </div>
+            {s.mac && running && <p className="small muted">The first sign-in installs the agent on the Mac, which can take a minute.</p>}
           </section>
+
+          {s.mac && (
+            <section className="section">
+              <h2 className="section-label">Desktop</h2>
+              <div className="group">
+                <div className="group-row">
+                  <span className="small muted">Opens in your browser</span>
+                  <button className="btn" disabled={!running} onClick={() => openExternal(desktopUrl(s.id))}>
+                    Open desktop
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
 
           <GitHubSection state={state} sandbox={s} run={run} />
 
@@ -388,7 +479,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
             // starts a stopped daemon; Rex's does too, for its server. Herdr's and Amp's install
             // the ADE again when the sandbox lost it, and open it.
             <div className="pair">
-              <button className="btn md" disabled={BUSY.includes(s.state)} onClick={() => onConnect(s.id, ade)}>
+              <button className="btn md" disabled={notReady(s)} onClick={() => onConnect(s.id, ade)}>
                 Reconnect
               </button>
             </div>
@@ -408,7 +499,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           )}
 
           <hr className="delete-divider" />
-          <button className="btn text red lg" onClick={() => (confirmDelete ? onDelete(s) : setConfirmDelete(true))}>
+          <button className="btn text red lg" onClick={() => (confirmDelete || minimumEnd(s) ? onDelete(s) : setConfirmDelete(true))}>
             {confirmDelete ? "Confirm delete" : "Delete sandbox"}
           </button>
         </div>

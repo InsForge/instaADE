@@ -37,6 +37,7 @@ const sample: AppState = {
   ],
   sleepChoices: [{ seconds: 1800, label: "After 30 min" }],
   snapshots: [{ id: "s1", name: "snap-s1" }],
+  mac: null,
   mcp: { claudeCode: true, codex: false },
   progress: null,
   oldApp: null,
@@ -56,6 +57,7 @@ const box: SandboxView = {
   size: "4 vCPU / 8 GB",
   connected: true,
   ades: ["t3"],
+  ownT3: false,
   t3Version: "0.1.10",
   free: true,
   autoSleep: { seconds: 1800, label: "After 30 min" },
@@ -64,6 +66,7 @@ const box: SandboxView = {
   updatePending: false,
   desktopBehind: false,
   role: null,
+  mac: null,
 };
 
 type Answer = (args: Record<string, unknown>) => unknown;
@@ -143,6 +146,11 @@ test("fixture and sample have the same nested keys", () => {
   const sampleWithRows: AppState = {
     ...sample,
     sandboxes: [box],
+    mac: {
+      allowed: true,
+      sizes: [{ name: "", vcpus: 6, memMiB: 1, diskGiB: 1, minuteUsd: 1, hourUsd: 1, minimumUsd: 1, minimumHours: 24 }],
+      snapshots: [{ id: "", name: "", largeOnly: false }],
+    },
     progress: { kind: "create", step: "x", machineId: null, ade: "t3", error: null },
     oldApp: { paths: [""] },
     t3Switch: { id: "", name: "", oldAddress: "", newAddress: "" },
@@ -444,6 +452,20 @@ test("details have every action inline, with no … menu in the header", async (
 });
 
 // ---- the line under a row ----
+
+test("a sandbox with the user's own T3 says so, and adds another only when asked", async () => {
+  const message = "T3 already runs on this sandbox through T3 Connect.";
+  show({ progress: { kind: "connect", step: "connecting", machineId: "a", ade: "t3", error: { kind: "ownT3", message } } }, [
+    { id: "a", name: "p-own", connected: false, ades: [] },
+    { id: "b", name: "p-open" },
+  ]);
+  await screen.findByText("p-own");
+  const row = within(rowOf("p-own"));
+  expect(row.getByText(message)).toBeTruthy();
+  expect(row.queryByRole("button", { name: "Retry" })).toBeNull();
+  await userEvent.click(row.getByRole("button", { name: "Add anyway" }));
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "t3" });
+});
 
 test("each row shows at most one line, by priority", async () => {
   show({ progress: { kind: "connect", step: "installing", machineId: "a", ade: "t3", error: null } }, [
@@ -987,6 +1009,72 @@ test("details check agent status once for a running sandbox, never for a paused 
   expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
   expect(calls("agent_status").length).toBe(2);
   expect(calls("github_status").length).toBe(1);
+});
+
+test("details show what the last check found until the new one is in, and Checking… without one", async () => {
+  const answers: Record<string, (v: boolean) => void> = {};
+  const slow = { agent_status: (a: Record<string, unknown>) => new Promise<boolean>((r) => { answers[String(a.agent)] = r; }), github_status: () => new Promise(() => {}) };
+  show({}, [{}], slow);
+  await userEvent.click(await screen.findByText("dev-1"));
+  const agents = () => within(screen.getByRole("heading", { name: "Agents" }).parentElement!);
+  expect(agents().getAllByText("Checking…").length).toBe(2);
+  await act(async () => { answers.claude(true); answers.codex(false); });
+  expect(agents().getAllByText("Signed in").length).toBe(1);
+  expect(agents().getAllByRole("button", { name: "Sign in" }).length).toBe(1);
+
+  // The next launch: Claude Code shows at once, and a sign-out since then replaces it.
+  cleanup();
+  show({}, [{}], slow);
+  await userEvent.click(await screen.findByText("dev-1"));
+  expect(agents().getByText("Signed in")).toBeTruthy();
+  expect(agents().getByText("Checking…")).toBeTruthy();
+  await act(async () => { answers.claude(false); answers.codex(false); });
+  expect(agents().queryByText("Signed in")).toBeNull();
+
+  // A check that fails keeps the last answer.
+  for (const agent_status of [() => Promise.resolve(true), () => Promise.reject({ kind: "timeout", message: "No answer" })]) {
+    cleanup();
+    show({}, [{}], { agent_status });
+    await userEvent.click(await screen.findByText("dev-1"));
+    await act(async () => {});
+    expect(agents().getAllByText("Signed in").length).toBe(2);
+  }
+
+  // Without one, it says neither, and checks again on a click.
+  cleanup();
+  localStorage.clear();
+  let fails = true;
+  show({}, [{}], { agent_status: () => (fails ? Promise.reject({ kind: "timeout", message: "No answer" }) : Promise.resolve(true)) });
+  await userEvent.click(await screen.findByText("dev-1"));
+  const again = await agents().findAllByRole("button", { name: "Check again" });
+  expect(again.length).toBe(2);
+  expect(agents().queryByRole("button", { name: "Sign in" })).toBeNull();
+  fails = false;
+  await userEvent.click(again[0]);
+  expect(await agents().findAllByText("Signed in")).toHaveLength(1);
+
+  // A check from before a stop fails late: the one since then still runs.
+  cleanup();
+  localStorage.clear();
+  const fail: (() => void)[] = [];
+  const { state } = show({}, [{}], { agent_status: () => new Promise((_, no) => { fail.push(() => no({ kind: "timeout", message: "No answer" })); }) });
+  await userEvent.click(await screen.findByText("dev-1"));
+  act(() => emit({ ...state, sandboxes: [{ ...state.sandboxes[0], state: "paused" }] }));
+  act(() => emit(state));
+  await waitFor(() => expect(fail.length).toBe(4));
+  await act(async () => { fail[0](); fail[1](); });
+  expect(agents().getAllByText("Checking…").length).toBe(2);
+});
+
+test("the user's own T3 shows as last found until a look says otherwise", async () => {
+  const text = "connected through T3 Connect";
+  const sandbox = (ownT3: boolean | null) => [{ id: "p", name: "mine", connected: false, ades: [], ownT3, t3Version: null }, { id: "o", name: "old" }];
+  for (const [ownT3, shows] of [[null, false], [true, true], [null, true], [false, false], [null, false]] as const) {
+    show({}, sandbox(ownT3));
+    const row = within(await screen.findByText("mine").then(() => rowOf("mine")));
+    expect(row.queryByText(text) !== null).toBe(shows);
+    cleanup();
+  }
 });
 
 test("details copy one pairing link at a time without opening T3 and confirm only successful copies", async () => {
@@ -2660,6 +2748,30 @@ test("in T3 mode a plain sandbox offers Install T3 Code, and a v0.1.x one Open",
   expect(section.queryByRole("button")).toBeNull();
 });
 
+test("in T3 mode a sandbox with the user's own T3 shows it and opens T3 Code, and only the menu adds InstaADE's", async () => {
+  show({}, [
+    { id: "p", name: "mine", connected: false, ades: [], ownT3: true, t3Version: null },
+    { id: "o", name: "old", ades: ["t3"] },
+  ]);
+  const row = within(await screen.findByText("mine").then(() => rowOf("mine")));
+  expect(row.getByRole("img", { name: "T3 Code" })).toBeTruthy();
+  expect(row.getByText("connected through T3 Connect")).toBeTruthy();
+  expect(row.queryByRole("button", { name: "Connect" })).toBeNull();
+  await userEvent.click(screen.getByText("mine"));
+  const section = within(screen.getByRole("region", { name: "Connected ADE" }));
+  expect(section.getByText("connected through T3 Connect")).toBeTruthy();
+  await userEvent.click(section.getByRole("button", { name: "Open T3 Code" }));
+  expect(invoke).toHaveBeenCalledWith("open_url", { url: "t3code://" });
+  expect(section.queryByText("No ADE connected")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Install T3 Code" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Install T3 Code on mine" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await openMenu("mine");
+  expect(screen.getByRole("menuitem", { name: "Open T3 Code" })).toBeTruthy();
+  await userEvent.click(screen.getByRole("menuitem", { name: "Add a second T3 Code" }));
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "p", ade: "t3" });
+});
+
 // ---- details: the ADEs on a sandbox ----
 
 test("details show an Open button for each connected ADE and preserve adding another", async () => {
@@ -2777,6 +2889,17 @@ test("details without T3 Code on this computer say so instead of Open", async ()
   const section = screen.getByRole("region", { name: "Connected ADE" });
   expect(within(section).queryByRole("button", { name: "Open in T3 Code" })).toBeNull();
   expect(within(section).getByText("Not installed on this Mac")).toBeTruthy();
+});
+
+test("details of the user's own T3 do not send them to a T3 Code that is not here", async () => {
+  show(noT3, [{ id: "p", name: "mine", connected: false, ades: [], ownT3: true, t3Version: null }, { id: "o", name: "old" }]);
+  await userEvent.click(await screen.findByText("mine"));
+  const section = within(screen.getByRole("region", { name: "Connected ADE" }));
+  expect(section.getByText("Not installed on this Mac")).toBeTruthy();
+  expect(section.queryByRole("button", { name: "Open T3 Code" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await openMenu("mine");
+  expect(screen.queryByRole("menuitem", { name: /T3 Code/ })).toBeNull();
 });
 
 // ---- the old app ----

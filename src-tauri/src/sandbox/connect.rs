@@ -6,14 +6,17 @@
 //! and gets its link. A terminal ADE (Herdr, Amp) is installed, and the app opens it in a
 //! terminal afterwards.
 
+use std::collections::BTreeMap;
+
 use crate::ade::{Ade, Host, HostState, Open, SETUP_EXIT_BUSY};
 use crate::api::{
-    Client, CreateMachineRequest, ExecRequest, ExecResult, MachineSpec, UpdateMachineRequest,
+    Client, CreateMachineRequest, ExecRequest, ExecResult, MAC_TEMPLATE, MachineSpec,
+    StartMacRequest, UpdateMachineRequest,
 };
 use crate::sandbox::sync::{Refresh, SyncOutcome, refresh, sync_if_pairing_needs_it};
-use crate::sandbox::view::mark;
+use crate::sandbox::view::{mark, marked_ades};
 use crate::sandbox::{
-    CREATE_WAIT, SandboxError, ensure_running, new_key, retry_transient, wait_op,
+    CREATE_WAIT, MAC_WAIT, SandboxError, ensure_running, new_key, retry_transient, wait_op,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,13 +25,23 @@ pub enum Source {
     Snapshot(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a create says only of a Mac.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMac {
+    /// How it is paid, and whether it waits in line when no Mac is free.
+    pub start: StartMacRequest,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewSandbox {
     pub name: String,
     pub source: Source,
     pub spec: MachineSpec,
     pub auto_suspend_after_seconds: Option<i64>,
     pub org_id: Option<String>,
+    /// Some: a macOS sandbox.
+    pub mac: Option<NewMac>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +148,8 @@ pub async fn create_and_connect(
     install_and_pair(client, ade, &id, desktop_version, &progress).await
 }
 
-/// Creates a sandbox with no ADE and waits until it runs. Returns its id.
+/// Creates a sandbox with no ADE and waits until it runs. Returns its id. A Mac that waits in
+/// line for a free one is `MacWaiting`: it exists, and starts by itself later.
 pub async fn create(
     client: &Client,
     req: &NewSandbox,
@@ -143,9 +157,11 @@ pub async fn create(
 ) -> Result<String, SandboxError> {
     check_free_limit(client, req.org_id.as_deref()).await?;
     progress(Step::Creating);
+    let mac = req.mac.as_ref();
     let body = CreateMachineRequest {
         name: req.name.clone(),
         template_id: match req.source {
+            Source::Standard if mac.is_some() => Some(MAC_TEMPLATE.to_string()),
             Source::Standard => Some("agent-browser".to_string()),
             Source::Snapshot(_) => None,
         },
@@ -158,11 +174,17 @@ pub async fn create(
         metadata: None,
         auto_suspend_after_seconds: req.auto_suspend_after_seconds,
         org_id: req.org_id.clone(),
+        env: mac.map(|m| m.env.clone()).unwrap_or_default(),
+        mac: mac.map(|m| m.start.clone()).unwrap_or_default(),
     };
     let key = new_key();
     let op = retry_transient(|| client.create(&body, &key)).await?;
     progress(Step::Created(op.machine_id.clone()));
-    let machine = wait_op(client, &op, CREATE_WAIT).await?;
+    let wait = if mac.is_some() { MAC_WAIT } else { CREATE_WAIT };
+    let machine = wait_op(client, &op, wait).await?;
+    if machine.waits_for_mac() {
+        return Err(SandboxError::MacWaiting);
+    }
     Ok(machine.id)
 }
 
@@ -178,6 +200,40 @@ pub async fn connect_existing(
     }
     ensure_running(client, machine_id).await?;
     install_and_pair(client, ade, machine_id, desktop_version, &progress).await
+}
+
+/// Refuses to add T3 to a sandbox InstaADE has set none up on while the user's own T3 there is
+/// in reach of T3 Code (`t3::OWN_SCRIPT`): the new one would have none of its threads. Wakes the
+/// sandbox to look. A look that fails refuses nothing.
+pub async fn refuse_own_t3(
+    client: &Client,
+    id: &str,
+    progress: impl Fn(Step),
+) -> Result<(), SandboxError> {
+    let machine = client.machine(id).await?;
+    if marked_ades(&machine.metadata).contains(&Ade::T3) {
+        return Ok(());
+    }
+    if machine.state != "running" {
+        progress(Step::Waking);
+        ensure_running(client, id).await?;
+    }
+    match own_t3(client, id).await {
+        Some(true) => Err(SandboxError::OwnT3),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the user's own T3 runs on running sandbox `id` (`t3::OWN_SCRIPT`). None when the look
+/// fails.
+pub async fn own_t3(client: &Client, id: &str) -> Option<bool> {
+    let look = ExecRequest {
+        cmd: crate::ade::t3::OWN_SCRIPT.to_string(),
+        timeout_seconds: Some(30),
+        ..Default::default()
+    };
+    let r = client.exec(id, &look).await.ok()?;
+    Some(r.stdout.trim() == "own")
 }
 
 /// Writes `ade` into the sandbox's mark, next to any ADE already there.
@@ -716,6 +772,7 @@ mod tests {
             },
             auto_suspend_after_seconds: Some(1800),
             org_id: None,
+            mac: None,
         }
     }
 
@@ -854,7 +911,7 @@ mod tests {
     }
 
     /// The start of the refresh exec's body: the setup without its version part.
-    const REFRESH: &str = r#""cmd":"set -eu\nprobe="#;
+    const REFRESH: &str = r##""cmd":"# T3 refresh\n"##;
 
     async fn refresh_mock(server: &MockServer, answer: ResponseTemplate, times: u64) {
         Mock::given(method("POST"))
@@ -1028,7 +1085,7 @@ mod tests {
         };
         for marker in [
             REFRESH.to_string(),
-            format!(r#""cmd":"set -eu\nv={desktop}\n"#),
+            format!(r##""cmd":"# T3 setup {desktop}\n"##),
         ] {
             Mock::given(method("POST"))
                 .and(path("/v1/machines/m1/exec"))
@@ -2336,6 +2393,99 @@ mod tests {
                 .any(|x| x.ends_with("/exec") || x.starts_with("PATCH")),
             "{c:?}"
         );
+    }
+
+    fn mac_req(source: Source) -> NewSandbox {
+        NewSandbox {
+            source,
+            spec: MachineSpec {
+                vcpus: 6,
+                mem_mib: 12288,
+            },
+            auto_suspend_after_seconds: None,
+            mac: Some(NewMac {
+                start: StartMacRequest::new(Some(crate::api::MacBilling::PerMinute), true),
+                env: BTreeMap::from([("API_URL".into(), "https://x.test".into())]),
+            }),
+            ..req()
+        }
+    }
+
+    /// The server refuses unknown and contradicting fields, so the body is checked whole.
+    #[tokio::test]
+    async fn a_mac_s_create_sends_its_template_billing_and_variables() {
+        for (source, from) in [
+            (Source::Standard, ("templateId", "macos")),
+            (Source::Snapshot("s1".into()), ("snapshotId", "s1")),
+        ] {
+            let server = MockServer::start().await;
+            me(&server, "pro").await;
+            let mut body = serde_json::json!({
+                "name": mac_req(source.clone()).name, "vcpus": 6, "memMiB": 12288,
+                "macPerMinute": true, "queue": {}, "env": {"API_URL": "https://x.test"}
+            });
+            body[from.0] = from.1.into();
+            Mock::given(method("POST"))
+                .and(path("/v1/machines"))
+                .and(wiremock::matchers::body_json(body))
+                .respond_with(ResponseTemplate::new(202).set_body_json(op("queued", None)))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut m = machine("running", serde_json::json!({}));
+            m["template"]["id"] = "macos".into();
+            mock(
+                &server,
+                "GET",
+                "/v1/operations/op1",
+                ResponseTemplate::new(200).set_body_json(op("succeeded", Some(m))),
+            )
+            .await;
+            let id = create(&client(&server), &mac_req(source), &|_| {})
+                .await
+                .unwrap();
+            assert_eq!(id, "m1");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mac_in_line_is_made_but_gets_no_ade_yet() {
+        let server = MockServer::start().await;
+        me(&server, "pro").await;
+        mock(
+            &server,
+            "POST",
+            "/v1/machines",
+            ResponseTemplate::new(202).set_body_json(op("queued", None)),
+        )
+        .await;
+        let mut m = machine("stopped", serde_json::json!({}));
+        m["template"]["id"] = "macos".into();
+        m["queue"] = serde_json::json!({"id": "q1", "state": "queued", "position": 1});
+        mock(
+            &server,
+            "GET",
+            "/v1/operations/op1",
+            ResponseTemplate::new(200).set_body_json(op("succeeded", Some(m))),
+        )
+        .await;
+        let steps = Mutex::new(Vec::new());
+        let e = create_and_connect(
+            &client(&server),
+            Ade::T3,
+            &mac_req(Source::Standard),
+            "0.1.12",
+            |s| steps.lock().unwrap().push(s),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, SandboxError::MacWaiting);
+        assert_eq!(
+            *steps.lock().unwrap(),
+            vec![Step::Creating, Step::Created("m1".into())]
+        );
+        let c = calls(&server).await;
+        assert!(!c.iter().any(|x| x.ends_with("/exec")), "{c:?}");
     }
 
     #[tokio::test]

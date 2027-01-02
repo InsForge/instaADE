@@ -43,6 +43,9 @@ export const modeName = (state: AppState, mode: Mode) => (mode === "instabox" ? 
 /** True when the ADE is set up on the sandbox (its mark lists it). */
 export const hasAde = (s: SandboxView, id: AdeId) => s.ades.includes(id);
 
+/** What the app says of a T3 the user runs on the sandbox themselves (`SandboxView.ownT3`). */
+export const OWN_T3 = "connected through T3 Connect";
+
 /** A next step shows while the switcher picks its ADE, or the pick it came in, such as cmux or
  * No ADE for an Open in Orca from a sandbox's details. Another pick hides it, but it stays:
  * picking either again shows it as it is, and only Done takes it off. */

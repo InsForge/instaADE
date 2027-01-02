@@ -1,5 +1,6 @@
 import { adeName, hasAde } from "./ades";
 import type { Mode } from "./ades";
+import { canHave } from "./mac";
 import type { AdeId, AppState, ErrorView, SandboxView } from "./types";
 
 interface Props {
@@ -27,13 +28,13 @@ export function errorCopy(error: ErrorView): string {
 
 export function errorTone(error: ErrorView): "info" | "warn" | "danger" {
   if (error.kind === "cooldown") return "info";
-  if (error.kind === "freeLimit" || error.kind === "t3Busy") return "warn";
+  if (error.kind === "freeLimit" || error.kind === "t3Busy" || error.kind === "ownT3") return "warn";
   return "danger";
 }
 
 /** In an ADE mode, the free-limit error offers Connect on the sandbox that does not have the ADE yet. */
 export const unconnectedFor = (error: ErrorView, sandboxes: SandboxView[], mode: Mode) =>
-  error.kind === "freeLimit" && mode !== "instabox" ? sandboxes.find((s) => !hasAde(s, mode)) : undefined;
+  error.kind === "freeLimit" && mode !== "instabox" ? sandboxes.find((s) => !hasAde(s, mode) && canHave(s, mode)) : undefined;
 
 /** The compact banner under the header. */
 export default function ErrorNotice({ error, state, mode, onConnect, onRetry }: Props) {

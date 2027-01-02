@@ -126,22 +126,23 @@ pub const VERSION_SCRIPT: &str = "herdr --version 2>/dev/null || true";
 
 /// Installs Herdr on the sandbox when an SSH command cannot find it, then prints its version.
 /// An SSH command runs with sshd's PATH, which has no `~/.local/bin`, where Herdr's install
-/// script puts it (and checks its SHA-256). So the script links it as `/usr/local/bin/herdr`,
-/// as the sandbox does with its own tools. A Herdr the sandbox already has stays as it is, and
-/// so does one in `~/.local/bin`, which `herdr update` keeps up to date.
-pub const SETUP_SCRIPT: &str = r#"set -eu
-export PATH=/usr/local/bin:/usr/bin:/bin
-if ! command -v herdr >/dev/null 2>&1; then
+/// script puts it (and checks its SHA-256). So the script puts it there as
+/// `/usr/local/bin/herdr` (`terminal_setup`), as the sandbox does with its own
+/// tools. A Herdr the sandbox already has stays as it is, and so does one in `~/.local/bin`, which `herdr update` keeps up to date.
+pub const SETUP_SCRIPT: &str = concat!(
+    terminal_setup!(),
+    r#"if ! found "$HOME/.local/bin/herdr" herdr; then
   if [ ! -x "$HOME/.local/bin/herdr" ]; then
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     curl -fsSL https://herdr.dev/install.sh -o "$tmp/install.sh"
     sh "$tmp/install.sh" >/dev/null
   fi
-  sudo ln -sfn "$HOME/.local/bin/herdr" /usr/local/bin/herdr
+  on_path "$HOME/.local/bin/herdr" herdr
 fi
 herdr --version 2>/dev/null || true
-"#;
+"#
+);
 
 /// Parses `herdr 0.9.5` into `0.9.5`: the last such line of the output.
 pub fn parse_version(out: &str) -> Option<String> {
@@ -204,18 +205,15 @@ mod tests {
     fn setup_installs_only_when_an_ssh_command_cannot_find_herdr() {
         let s = SETUP_SCRIPT;
         assert!(s.starts_with("set -eu\nexport PATH=/usr/local/bin:/usr/bin:/bin\n"));
-        let check = s.find("if ! command -v herdr").unwrap();
+        let check = s.find("if ! found ").unwrap();
         let install = s
             .find("curl -fsSL https://herdr.dev/install.sh -o")
             .unwrap();
-        let link = s
-            .find("sudo ln -sfn \"$HOME/.local/bin/herdr\" /usr/local/bin/herdr")
-            .unwrap();
+        let link = s.find("on_path \"$HOME/.local/bin/herdr\" herdr").unwrap();
         assert!(check < install && install < link);
         // The installer's banner stays out of the output the version is read from.
         assert!(s.contains("sh \"$tmp/install.sh\" >/dev/null\n"));
-        // Nothing else needs root, and the last line prints the version.
-        assert_eq!(s.matches("sudo ").count(), 1);
+        // The last line prints the version.
         assert!(s.ends_with(&format!("{VERSION_SCRIPT}\n")));
     }
 

@@ -11,11 +11,15 @@ use tauri::{AppHandle, State};
 
 use crate::ade::Ade;
 use crate::agents::Agent;
-use crate::app::{AppState, Core, CreateArgs, StepsShown, parse_mcp_client, parse_provider};
+use crate::api::MacBilling;
+use crate::app::{
+    AppState, Core, CreateArgs, CreateMac, StepsShown, parse_mcp_client, parse_provider,
+};
 use crate::errors::ErrorView;
 use crate::login;
 use crate::old_app;
 use crate::repos::RepoView;
+use crate::sandbox::lifecycle::When;
 use crate::updater::Updater;
 
 type Shared<'a> = State<'a, Arc<Core>>;
@@ -45,7 +49,7 @@ pub fn switch_org(core: Shared<'_>, org_id: String) -> Res<()> {
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(non_snake_case, clippy::too_many_arguments)]
 pub async fn create_sandbox(
     core: Shared<'_>,
     name: String,
@@ -54,6 +58,7 @@ pub async fn create_sandbox(
     memMiB: u32,
     auto_suspend_after_seconds: Option<i64>,
     ade: Option<Ade>,
+    mac: Option<CreateMac>,
 ) -> Res<()> {
     core.inner()
         .clone()
@@ -64,6 +69,7 @@ pub async fn create_sandbox(
             mem_mib: memMiB,
             auto_suspend_after_seconds,
             ade,
+            mac,
         })
         .await
 }
@@ -177,6 +183,39 @@ pub async fn resume(core: Shared<'_>, id: String) -> Res<()> {
 #[tauri::command]
 pub async fn delete(core: Shared<'_>, id: String) -> Res<()> {
     core.inner().clone().delete(&id).await
+}
+
+/// Starts a stopped Mac. `billing` says how this start is paid; without it, as before.
+#[tauri::command]
+pub async fn start_mac(core: Shared<'_>, id: String, billing: Option<MacBilling>) -> Res<()> {
+    core.inner().clone().start_mac(&id, billing).await
+}
+
+/// Stops a Mac: with `now` at once, else at the end of its 24-hour minimum if one runs.
+#[tauri::command]
+pub async fn stop_mac(core: Shared<'_>, id: String, now: bool) -> Res<()> {
+    core.inner().clone().stop_mac(&id, now).await
+}
+
+/// Deletes a Mac at the end of its 24-hour minimum. Without one it is deleted now.
+#[tauri::command]
+pub async fn delete_mac_at_minimum(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner()
+        .clone()
+        .delete_when(&id, When::MinimumEnd)
+        .await
+}
+
+/// Cancels a Mac's stop or delete that waits for the end of its 24-hour minimum.
+#[tauri::command]
+pub async fn cancel_mac_schedule(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().cancel_scheduled(&id).await
+}
+
+/// Takes a Mac out of the line for a free one.
+#[tauri::command]
+pub async fn leave_mac_queue(core: Shared<'_>, id: String) -> Res<()> {
+    core.inner().clone().leave_mac_queue(&id).await
 }
 
 #[tauri::command]

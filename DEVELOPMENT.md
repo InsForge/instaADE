@@ -15,7 +15,7 @@ Read this before you change the code, open a pull request, build a preview or cu
   - `agents.rs`: signing Claude Code or Codex in on a sandbox. `github.rs`: signing GitHub's CLI in on a sandbox and setting up git there (see [GitHub sign-in](docs/ades.md#github-sign-in)). `repos.rs`: the GitHub repos `gh` lists on a sandbox, the repo names InstaADE takes, and the check of a repo's folder there (see [Bring your repo](docs/ades.md#bring-your-repo)). `settings.rs`: the app's saved settings, `settings.json`, which keep Later on that sign-in and Done on Orca's and Paseo's next steps (see [Next steps](docs/ades.md#next-steps)). `tray.rs`: the menu bar popover. `login.rs`: start at login.
   - `orbs.rs`: Amp orbs, which make the workspace an orb provider for Amp (see [docs/amp-orbs.md](docs/amp-orbs.md)): the provider sandbox, its instabox key, its install script and its status. `assets/amp-orbs/` holds the dispatch program `amp-orbs` that runs on the provider and its systemd units. The tests in `orbs.rs` run the program with a fake `instabox`, `amp`, `sudo` and `systemctl`. `orbs::INSTABOX_CLI` pins the instabox CLI the provider installs. To bump it, set the version and its `npm view instabox@<version> dist.integrity`; Repair installs it.
   - `updater.rs`: checks for a new version of InstaADE and installs it when the user clicks Update in Settings (see [In-app updates](#in-app-updates)).
-- `src/` is the React UI. `api.ts` wraps the Rust commands and `types.ts` mirrors the Rust state. `mode.ts` keeps the ADE the user picked, and whether they saw the tip under the switcher.
+- `src/` is the React UI. `api.ts` wraps the Rust commands and `types.ts` mirrors the Rust state. `mode.ts` keeps the ADE the user picked, and whether they saw the tip under the switcher. `remembered.ts` keeps what the last check found on each sandbox, to show until the next one is in.
 
 The UI never calls the instabox API itself. Every action on a sandbox, the account or this computer is a Rust command, and is tested in Rust. The UI owns what it shows, such as the picked ADE, and is tested with Vitest.
 
@@ -26,6 +26,7 @@ The UI never calls the instabox API itself. Every action on a sandbox, the accou
 3. UI changes reload at once. Rust changes rebuild and restart the app.
 
 - On a Mac with a notch, a full menu bar hides the icon behind the notch. Make room in the menu bar, or use the popover that opens on launch.
+- `bun run dev` shows the popover with sample data at `http://localhost:1420`. `?macs=on` adds macOS sandboxes to it.
 - `INSTABOX_API_URL` points the app at another API. `INSTABOX_API_KEY` signs in with an API key instead of the browser.
 
 ## Before a pull request
