@@ -2707,6 +2707,7 @@ test("in T3 mode a sandbox with the user's own T3 shows it, and the details stil
   await userEvent.click(screen.getByText("mine"));
   const section = within(screen.getByRole("region", { name: "Connected ADE" }));
   expect(section.getByText("connected through T3 Connect")).toBeTruthy();
+  expect(section.getByText("Open it in T3 Code")).toBeTruthy();
   expect(section.queryByText("No ADE connected")).toBeNull();
   expect(screen.queryByRole("button", { name: "Install T3 Code" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Install T3 Code on mine" }));
@@ -2830,6 +2831,14 @@ test("details without T3 Code on this computer say so instead of Open", async ()
   const section = screen.getByRole("region", { name: "Connected ADE" });
   expect(within(section).queryByRole("button", { name: "Open in T3 Code" })).toBeNull();
   expect(within(section).getByText("Not installed on this Mac")).toBeTruthy();
+});
+
+test("details of the user's own T3 do not send them to a T3 Code that is not here", async () => {
+  show(noT3, [{ id: "p", name: "mine", connected: false, ades: [], ownT3: true, t3Version: null }, { id: "o", name: "old" }]);
+  await userEvent.click(await screen.findByText("mine"));
+  const section = within(screen.getByRole("region", { name: "Connected ADE" }));
+  expect(section.getByText("Not installed on this Mac")).toBeTruthy();
+  expect(section.queryByText("Open it in T3 Code")).toBeNull();
 });
 
 // ---- the old app ----
