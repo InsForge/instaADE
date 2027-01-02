@@ -1,7 +1,7 @@
 import type { AdeId, MacOffer, MacView, SandboxView } from "./types";
 
 /** The ADEs a Mac can have so far (Rust: `app::runs_on_mac`). */
-export const runsOnMac = (ade: AdeId) => ade === "t3";
+export const runsOnMac = (ade: AdeId) => ade === "t3" || ade === "herdr" || ade === "amp";
 
 /** True when the sandbox can have the ADE: a Linux sandbox any, a Mac only some. */
 export const canHave = (s: SandboxView, ade: AdeId) => !s.mac || runsOnMac(ade);

@@ -31,7 +31,7 @@ When no Mac is free, the new one waits in line and starts by itself. Its row sho
 
 ## What works on one
 
-- [T3 Code](ades.md#on-a-mac). The other ADEs are not available on Macs yet.
+- [T3 Code](ades.md#on-a-mac), [Herdr](ades.md#herdr) and [Amp](ades.md#amp). The other ADEs are not available on Macs yet.
 - SSH, and the terminal.
-- Claude Code and Codex. A new Mac has neither, so the first sign-in installs the agent. The sign-in runs in the Mac's desktop session, where the Keychain is. Over SSH the Keychain is locked, so an agent there may ask you to sign in again.
+- Claude Code and Codex. A new Mac has neither, so the first sign-in installs the agent. The sign-in runs in the Mac's desktop session, where the Keychain is. Over SSH the Keychain is locked, so an agent there may ask you to sign in again. Herdr and Amp do not have this: they run in the desktop session too.
 - GitHub's CLI.

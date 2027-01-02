@@ -48,10 +48,11 @@ function setupText(state: AppState, mode: Mode): string | null {
   return `Sets the sandbox up for ${name}. Then it opens in ${name}.`;
 }
 
-/** What the create of a Mac sets up, by mode: only T3 Code runs on one. */
+/** What the create of a Mac sets up, by mode: only some ADEs run on one. */
 function macSetupText(state: AppState, mode: Mode): string | null {
   if (mode === "instabox") return null;
-  if (!runsOnMac(mode)) return `${adeName(state, mode)} does not work with Macs yet. You can use this one over SSH, or pick T3 Code in the switcher first.`;
+  if (!runsOnMac(mode)) return `${adeName(state, mode)} does not work with Macs yet. You can use this one over SSH, or pick T3 Code, Herdr or Amp in the switcher first.`;
+  if (mode !== "t3") return setupText(state, mode);
   return `Installs T3${state.t3 ? ` ${state.t3}` : ""}, the same version as T3 Code on ${thisComputer()}. Then the new Mac opens in T3 Code.`;
 }
 

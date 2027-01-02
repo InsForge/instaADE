@@ -211,7 +211,8 @@ fn start_command(agent: Agent) -> String {
 }
 
 /// Runs what follows as the same user in the desktop session of a Mac.
-const MAC_SESSION: &str = r#"sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -H"#;
+pub(crate) const MAC_SESSION: &str =
+    r#"sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -H"#;
 
 /// `start_command` on a Mac. It installs the agent when it is missing. macOS has no `setsid`,
 /// and its `script` needs a terminal, so perl, which macOS brings, puts the login in a session
