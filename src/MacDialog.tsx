@@ -109,13 +109,15 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
     const end = minimumEnd(s);
     const act = stop ? onStop : onDelete;
     const verb = stop ? "Stop" : "Delete";
-    // A schedule for the end of the minimum leaves only the other choice. A date set elsewhere does not.
-    const set = m.canCancel ? (stop ? (m.deletesAt ?? m.stopsAt) : m.deletesAt) : null;
+    // A date by the end of the minimum (or minutes after, as the API sets it) leaves only the other
+    // choice. A later one, set elsewhere, does not.
+    const byEnd = (t: string | null) => (t && end && Date.parse(t) - Date.parse(end) <= 300_000 ? t : null);
+    const set = byEnd(m.deletesAt) ?? (stop ? byEnd(m.stopsAt) : null);
     const now = !end || !!set || at === "now";
     title = `${verb} ${s.name}?`;
     body = (
       <>
-        {set && <p className="soft">{`It already ${m.deletesAt ? "deletes" : "stops"} ${when(set)}.`}</p>}
+        {set && <p className="soft">{`It already ${set === m.deletesAt ? "deletes" : "stops"} ${when(set)}.`}</p>}
         {end && !set && (
           <p className="soft">
             {`Its 24-hour minimum ends ${when(end)}. You pay ${m.hourUsd === null ? "the minimum" : `the ${usd(m.hourUsd * 24)}`} either way.`}
