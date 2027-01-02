@@ -194,6 +194,8 @@ export interface AppView {
 export interface SnapshotView {
   id: string;
   name: string;
+  /** The one size a sandbox from it can have. Absent: any of the offer. */
+  onlySize?: SizeChoice;
 }
 
 export interface McpStatus {

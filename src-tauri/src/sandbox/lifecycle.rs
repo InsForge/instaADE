@@ -557,7 +557,6 @@ mod tests {
         }
     }
 
-    /// The operation stays open until the minimum ends, so nothing asks for it.
     #[tokio::test]
     async fn a_scheduled_stop_is_not_waited_for() {
         let server = MockServer::start().await;

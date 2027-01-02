@@ -96,13 +96,13 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const [pickedGpu, setPickedGpu] = useState("");
   const [pickedSleep, setPickedSleep] = useState<number | null>(null);
 
-  const snapshotId = snapshots.some((s) => s.id === pickedSnapshot) ? pickedSnapshot : (snapshots[0]?.id ?? "");
+  const snapshot = fromSnapshot ? (snapshots.find((s) => s.id === pickedSnapshot) ?? snapshots[0]) : undefined;
   // A snapshot keeps its GPU type, and starts from the count and the size it was saved with.
-  const saved = fromSnapshot ? gpus?.snapshots.find((s) => s.id === snapshotId) : undefined;
+  const saved = gpus?.snapshots.find((s) => s.id === snapshot?.id);
   const type = (gpu: string) => gpu.split(":")[0];
   const choices = (gpus?.choices ?? []).filter((c) => !saved || type(c.gpu) === type(saved.gpu));
   const choice = choices.find((c) => c.gpu === pickedGpu) ?? choices.find((c) => c.gpu === saved?.gpu) ?? choices[0];
-  const sizes = gpus ? (choice?.sizes ?? []) : (windows ?? state).sizes;
+  const sizes = gpus ? (choice?.sizes ?? []) : snapshot?.onlySize ? [snapshot.onlySize] : (windows ?? state).sizes;
   const size = sizes.find((z) => z.label === pickedSize) ?? sizes.find((z) => z.label === saved?.size) ?? sizes[0];
   const unpickGpu = () => {
     if (!gpus) return;
@@ -123,7 +123,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     !needsPro &&
     !working &&
     !failedWithSandbox &&
-    (offer ? resolveMac(offer, macForm).ready : (free || size !== undefined) && (!fromSnapshot || snapshotId !== ""));
+    (offer ? resolveMac(offer, macForm).ready : (free || size !== undefined) && (!fromSnapshot || !!snapshot));
 
   const ade = mode !== "instabox" && runsOn(system, mode) ? mode : undefined;
 
@@ -149,7 +149,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     onCreate(
       {
         name: newName,
-        snapshotId: fromSnapshot ? snapshotId : undefined,
+        snapshotId: snapshot?.id,
         vcpus: free ? 4 : size.vcpus,
         memMiB: free ? 8192 : size.memMiB,
         autoSuspendAfterSeconds: free ? 1800 : sleep,
@@ -224,7 +224,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                   </button>
                 </div>
                 {fromSnapshot && (
-                  <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => {
+                  <select aria-label="Snapshot" className="select wide" value={snapshot?.id ?? ""} onChange={(e) => {
                     setPickedSnapshot(e.target.value);
                     unpickGpu();
                   }}>
@@ -263,7 +263,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                 <span id={sizeId} className="section-label">
                   Size
                 </span>
-                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : windows ? 2 : sizes.length)}>
+                <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : windows && sizes.length > 1 ? 2 : sizes.length)}>
                   {free ? (
                     <button type="button" aria-pressed={true} disabled>
                       {FREE_SIZE}

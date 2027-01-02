@@ -106,9 +106,11 @@ impl Machine {
         self.os() == Os::Mac
     }
 
-    /// It waits in line for a free Mac or GPU. It is `stopped` until it gets one.
+    /// It waits in line for a free Mac or GPU. It is `stopped` until it gets one. One whose Mac or
+    /// GPU is held for it (`offered`) waits for the user's Start, so it counts as stopped.
     pub fn waits_in_line(&self) -> bool {
-        self.mac.queue.is_some() && self.state != "running"
+        let waits = |q: &MacQueue| q.state != "offered" && self.state != "running";
+        self.mac.queue.as_ref().is_some_and(waits)
     }
 
     /// A GPU sandbox that has the whole GPU, whose memory cannot be saved: it stops in place of
@@ -372,6 +374,9 @@ pub struct Snapshot {
     /// The size a sandbox made from it gets when the create names none.
     #[serde(default, rename = "defaultSpec", deserialize_with = "lenient")]
     pub default_spec: Option<MachineSpec>,
+    /// That is the only size a create from it may name.
+    #[serde(default, rename = "sizeLocked")]
+    pub size_locked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

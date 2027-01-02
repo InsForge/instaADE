@@ -247,6 +247,9 @@ pub struct OrgView {
 pub struct SnapshotView {
     pub id: String,
     pub name: String,
+    /// The one size a sandbox from it can have. None: any of the offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_size: Option<SizeChoice>,
 }
 
 impl From<&Snapshot> for SnapshotView {
@@ -254,6 +257,11 @@ impl From<&Snapshot> for SnapshotView {
         SnapshotView {
             id: s.id.clone(),
             name: s.name.clone(),
+            only_size: s
+                .default_spec
+                .clone()
+                .filter(|_| s.size_locked)
+                .and_then(|spec| view::size_choices(&[spec]).pop()),
         }
     }
 }
@@ -5501,9 +5509,9 @@ impl Core {
     }
 
     /// Deletes the sandbox. A delete scheduled for the end of a Mac's minimum leaves it in the
-    /// list, with all the app knows of it. A flow of it whose error comes meanwhile, such as an ADE's setup
-    /// whose connection the delete cuts, waits for the delete to end, and shows its error only
-    /// when the sandbox is still there (`deleted_here`).
+    /// list, with all the app knows of it. A flow of it whose error comes meanwhile, such as an
+    /// ADE's setup whose connection the delete cuts, waits for the delete to end, and shows its
+    /// error only when the sandbox is still there (`deleted_here`).
     pub async fn delete_when(self: &Arc<Self>, id: &str, when: When) -> Res<()> {
         let (client, account) = self.signed_in()?;
         // Only a Mac has a minimum to skip: any other sandbox keeps the plain delete.
@@ -6775,6 +6783,7 @@ mod tests {
             status: status.into(),
             org_id: org.map(str::to_string),
             default_spec: None,
+            size_locked: false,
         }
     }
 
@@ -6808,7 +6817,11 @@ mod tests {
         let mut win = machine("w", "org-me", "windows", "running", false);
         win.spec = spec(8, 16384);
         d.machines.push(win);
-        d.snapshots.push(snap("s6", "ready", "windows", None));
+        d.snapshots.push(Snapshot {
+            default_spec: Some(spec(8, 16384)),
+            size_locked: true,
+            ..snap("s6", "ready", "windows", None)
+        });
         // A GPU sandbox in line for its GPUs.
         d.templates.push(gpu_template());
         let mut gpu = machine("x", "org-me", "gpu", "stopped", false);
@@ -9719,6 +9732,16 @@ mod tests {
         assert!(!r.contains(&"POST /v1/machines".to_string()), "{r:?}");
         assert!(runs_on(Os::Linux, true, Ade::Cmux).is_ok());
         assert!(runs_on(Os::Linux, false, Ade::Paradev).is_ok());
+        // Nor does one open on a Mac that is marked with it.
+        let mut mac = machine("m1", "org-me", "macos", "running", false);
+        mac.metadata
+            .insert("instabox-ades".into(), "cmux,amp".into());
+        core.update(|i| i.data.machines = vec![mac]);
+        let e = core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap_err();
+        assert_eq!(e.message, "cmux is not available on Macs yet");
+        let e = core.open_ade_in_terminal("m1", Some(Ade::Amp)).await;
+        assert_eq!(e.unwrap_err().message, "Amp is not available on Macs yet");
+        assert_eq!(requests(&server).await, r);
     }
 
     #[tokio::test]

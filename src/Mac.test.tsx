@@ -197,6 +197,11 @@ describe("the list", () => {
     await show([mac()]);
     expect(within(row("mac-1")).queryByRole("button", { name: "Connect" })).toBeNull();
     expect((await menu("mac-1"))[0]).toBe("Stop");
+    // Nor does another line take the place of the ADE's.
+    const signedOut = { [agentKey("m", "claude")]: false };
+    const state = { ...(fixture as AppState), progress: null };
+    expect(rowLine(mac(), state, signedOut, "instabox")?.kind).toBe("agent");
+    expect(rowLine(mac(), state, signedOut, "cmux")).toBeNull();
   });
 });
 
@@ -230,6 +235,13 @@ describe("billing questions", () => {
     await click(/^Delete now/, "radio");
     await click("Delete now");
     expect(calls("delete")).toEqual([{ id: "m" }]);
+  });
+
+  test("a delete date set elsewhere does not take the end of the minimum away", async () => {
+    await show([mac(minimum({ deletesAt: ahead(300) }))]);
+    await click("Stop mac-1");
+    await click("Schedule stop");
+    expect(calls("stop_mac")).toEqual([{ id: "m", now: false }]);
   });
 
   test("a start whose billing is open asks how it is paid", async () => {
@@ -441,9 +453,12 @@ describe("Windows", () => {
     await click("My snapshot");
     await click("Windows");
     expect(button("Windows Server 2025").getAttribute("aria-pressed")).toBe("true");
+    // This one has the size it was saved with, and no other.
+    await click("16 vCPU / 32 GB");
     await click("My snapshot");
+    expect(screen.queryByRole("button", { name: "4 vCPU / 8 GB" })).toBeNull();
     await click("Create sandbox");
-    expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "s6", windows: true }]);
+    expect(calls("create_sandbox")).toMatchObject([{ snapshotId: "s6", windows: true, vcpus: 8, memMiB: 16384 }]);
   });
 
   test("a plan without Windows creates none", async () => {

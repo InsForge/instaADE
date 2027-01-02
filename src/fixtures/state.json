@@ -299,7 +299,12 @@
     "snapshots": [
       {
         "id": "s6",
-        "name": "snap-s6"
+        "name": "snap-s6",
+        "onlySize": {
+          "vcpus": 8,
+          "memMiB": 16384,
+          "label": "8 vCPU / 16 GB"
+        }
       }
     ],
     "licenseVcpuHourUsd": 0.04
