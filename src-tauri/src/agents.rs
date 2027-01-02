@@ -339,7 +339,12 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent, os: Os) -> bool 
 const ONBOARDING_COMMAND: &str = r#"if [ -n "${MSYSTEM:-}" ]; then
 perl -e '
 my ($file, $held, $tries) = ($ARGV[0], 0, 0);
-my ($lock, $temp) = ("$file.lock", "$file.$$");
+my $lock = "$file.lock";
+for (1 .. 40) {
+  my $to = readlink $file // last;
+  $file = $to =~ m{^(?:/|\w:)} ? $to : $file =~ s{[^/]*$}{$to}r;
+}
+my $temp = "$file.$$";
 END { if ($held) { unlink $temp; rmdir $lock } }
 until ($held = mkdir $lock) {
   rmdir $lock if time - ((stat $lock)[9] // time) > 10;
@@ -1860,6 +1865,16 @@ fs.openSync = (file, flags, ...rest) => {{
             let once = std::fs::read(&file).unwrap();
             assert!(mark_on_windows(home.path()).status.success());
             assert_eq!(std::fs::read(&file).unwrap(), once);
+            // A link stays, and the file it leads to changes.
+            let real = home.path().join("dir/real.json");
+            std::fs::create_dir(real.parent().unwrap()).unwrap();
+            std::fs::write(&real, before.unwrap_or("{}")).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink("dir/link.json", &file).unwrap();
+            std::os::unix::fs::symlink(&real, home.path().join("dir/link.json")).unwrap();
+            assert!(mark_on_windows(home.path()).status.success());
+            assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+            assert_eq!(&read_json(&real), after);
         }
     }
 

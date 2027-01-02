@@ -7,7 +7,7 @@ A Windows sandbox runs Windows Server 2025. It needs the Pro plan or higher, and
   <img src="images/windows-details.png" alt="The details of a Windows sandbox" width="200">
 </p>
 
-Click **New sandbox**, then **Windows**. Pick a size, or start from one of your Windows snapshots, which keeps the size it was saved with. The sandbox then pauses, resumes, resizes and sleeps like a Linux sandbox. **Open desktop** in its details opens its screen in the instabox dashboard.
+Click **New sandbox**, then **Windows**. Pick a size, or start from one of your Windows snapshots. Newer snapshots have only the size they were saved with. The sandbox then pauses, resumes, resizes and sleeps like a Linux sandbox. **Open desktop** in its details opens its screen in the instabox dashboard.
 
 ## What works on one
 
