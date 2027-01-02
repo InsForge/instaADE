@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { recall } from "./remembered";
 import { githubCancel, githubDone, githubLater, githubOpenPage, githubSignIn, githubStatus, toErrorView } from "./api";
 import { stepShows } from "./ades";
 import type { Mode } from "./ades";
-import { copyText, NoAnswer } from "./common";
+import { copyText, NoAnswer, useCheck } from "./common";
 import type { Run } from "./common";
 import { Check, Copy, GitHubMark, Spinner } from "./icons";
 import type { AppState, GithubView, SandboxView } from "./types";
@@ -214,15 +214,7 @@ export function GitHubSection({ state, sandbox: s, run }: { state: AppState; san
   const labelId = useId();
   const g = githubOf(state, s.id);
   const running = s.state === "running";
-  const [answer, setAnswer] = useState<"in" | "failed" | null>(null);
-  const check = useCallback(() => {
-    setAnswer(null);
-    // It runs a command on the sandbox, so it never polls.
-    githubStatus(s.id).then(() => setAnswer("in"), () => setAnswer("failed"));
-  }, [s.id]);
-  useEffect(() => {
-    if (running) check();
-  }, [check, running]);
+  const { answer, check } = useCheck(s.id, running, () => githubStatus(s.id));
   const last = g ? null : recall(s.id, "github");
   const missing = g?.status === "missing";
   const signedIn = g?.status === "signedIn" || last !== null;

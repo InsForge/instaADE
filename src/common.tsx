@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { openUrl } from "./api";
 import type { Agent } from "./api";
@@ -64,6 +65,26 @@ export const AGENTS: { id: Agent; label: string }[] = [
 export type AgentCache = Record<string, boolean>;
 export const agentKey = (id: string, agent: Agent) => `${id}:${agent}`;
 export type OnAgentStatus = (id: string, agent: Agent, signedIn: boolean) => void;
+
+/** Runs `ask` once each time sandbox `id` is open and running, and on `check`. It is a command on
+ * the sandbox, so it never polls. Only the newest check counts: its answer goes to `on`. */
+export function useCheck<T>(id: string, running: boolean, ask: () => Promise<T>, on?: (found: T) => void) {
+  const [answer, setAnswer] = useState<"in" | "failed" | null>(null);
+  const newest = useRef(0);
+  const check = async () => {
+    const n = ++newest.current;
+    setAnswer(null);
+    const found = await ask().then((v) => ({ v }), () => null);
+    if (n !== newest.current) return;
+    if (found) on?.(found.v);
+    setAnswer(found ? "in" : "failed");
+  };
+  useEffect(() => {
+    if (running) void check();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, running]);
+  return { answer, check };
+}
 
 /** In place of a check's answer while there is none: it runs, or it `failed` and can run `again`. */
 export const NoAnswer = ({ failed, again }: { failed: boolean; again: () => void }) =>
