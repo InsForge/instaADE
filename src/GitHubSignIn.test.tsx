@@ -116,6 +116,19 @@ test("github: the section shows the account last found until the check is in", a
   expect(section.getByText("Checking…")).toBeTruthy();
 });
 
+test("github: a check that fails offers Check again, not Sign in", async () => {
+  show([]);
+  const answer = invoke.getMockImplementation()!;
+  invoke.mockImplementation((cmd: string) => (cmd === "github_status" ? Promise.reject({ kind: "timeout", message: "No answer" }) : answer(cmd)));
+  await screen.findByText("dev-1");
+  const section = await details();
+  const again = await section.findByRole("button", { name: "Check again" });
+  expect(section.queryByRole("button", { name: "Sign in" })).toBeNull();
+  invoke.mockImplementation(answer);
+  await userEvent.click(again);
+  expect(await section.findByRole("button", { name: "Sign in" })).toBeTruthy();
+});
+
 test("github: the GitHub section comes right after Agents", async () => {
   show([]);
   await screen.findByText("dev-1");

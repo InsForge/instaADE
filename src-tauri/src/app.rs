@@ -5905,12 +5905,12 @@ impl Core {
     }
 
     /// Whether `agent` is signed in on the sandbox. One status exec, and only when the
-    /// sandbox is running: a sleeping sandbox answers false without being woken. An error when the check failed.
+    /// sandbox is running: a sleeping sandbox is not woken. An error when there is no answer.
     pub async fn agent_status(&self, id: &str, agent: Agent) -> Res<bool> {
         let client = self.client()?;
         let machine = client.machine(id).await.map_err(ErrorView::from)?;
         if machine.state != "running" {
-            return Ok(false);
+            return Err(ErrorView::other("The sandbox is not running"));
         }
         agents::signed_in(&client, id, agent, machine.is_mac())
             .await
