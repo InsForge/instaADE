@@ -1,6 +1,6 @@
 # macOS sandboxes
 
-A macOS sandbox ("a Mac") runs on a Mac that instabox leases to your workspace. It needs the Pro plan or higher. See the [instabox docs](https://docs.instabox.sh) for what is on it and for prices.
+A macOS sandbox ("a Mac") runs on a Mac that instabox leases to your workspace. It needs the Pro plan or higher. See the [instabox docs](https://instabox.sh/docs/machines/macos) for what is on it and for prices.
 
 <p>
   <img src="images/mac-list.png" alt="Macs and Linux sandboxes in one list" width="200">

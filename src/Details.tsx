@@ -372,7 +372,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
           </section>
 
           {ade && !has && (
-            <button className="btn primary lg" disabled={!!s.mac && notReady(s)} onClick={() => onConnect(s.id, ade)}>
+            <button className="btn primary lg" disabled={notReady(s)} onClick={() => onConnect(s.id, ade)}>
               Install {adeName(state, ade)}
             </button>
           )}

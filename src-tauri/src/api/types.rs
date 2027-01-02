@@ -90,9 +90,11 @@ impl Machine {
         self.os() == Os::Mac
     }
 
-    /// The Mac waits in line for a free Mac. It is `stopped` until it gets one.
+    /// The Mac waits in line for a free Mac. It is `stopped` until it gets one. One whose Mac is
+    /// held for it (`offered`) waits for the user's Start, so it counts as stopped.
     pub fn waits_for_mac(&self) -> bool {
-        self.is_mac() && self.mac.queue.is_some() && self.state != "running"
+        let waits = |q: &MacQueue| q.state != "offered" && self.state != "running";
+        self.is_mac() && self.mac.queue.as_ref().is_some_and(waits)
     }
 }
 

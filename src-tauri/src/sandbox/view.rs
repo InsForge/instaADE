@@ -546,6 +546,9 @@ mod tests {
         assert_eq!(v.queue, Some(MacQueueView { position: Some(2) }));
         assert!(!v.needs_billing, "it has its billing already");
         assert_eq!(shown(&mac("running", queue)).queue, None);
+        // A Mac is held for it until the user starts it.
+        let held = serde_json::json!({"queue": {"id": "q", "state": "offered"}});
+        assert_eq!(shown(&mac("stopped", held)).queue, None);
         let v = shown(&mac(
             "stopped",
             serde_json::json!({"lastError": {"code": "queue_expired", "message": "m", "retryable": false}}),
