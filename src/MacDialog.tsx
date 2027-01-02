@@ -109,8 +109,8 @@ export default function MacDialog({ ask, sandbox: s, offer, onStop, onDelete, on
     const end = minimumEnd(s);
     const act = stop ? onStop : onDelete;
     const verb = stop ? "Stop" : "Delete";
-    // A schedule that is there already leaves only the other choice.
-    const set = stop ? (m.deletesAt ?? m.stopsAt) : m.deletesAt;
+    // A schedule for the end of the minimum leaves only the other choice. A date set elsewhere does not.
+    const set = m.canCancel ? (stop ? (m.deletesAt ?? m.stopsAt) : m.deletesAt) : null;
     const now = !end || !!set || at === "now";
     title = `${verb} ${s.name}?`;
     body = (

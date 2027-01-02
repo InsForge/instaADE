@@ -2932,6 +2932,15 @@ impl Core {
         i.data.machines.iter().any(|m| m.id == id && m.is_mac())
     }
 
+    /// Refuses an ADE that sandbox `id` cannot run, also one it is marked with.
+    fn can_have(&self, id: &str, ade: Ade) -> Res<()> {
+        if self.is_mac(id) {
+            runs_on_mac(ade)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether the server lets a Mac wait in line for a free one.
     fn mac_queue(&self) -> bool {
         self.lock().data.me.as_ref().is_some_and(|m| m.mac_queue)
@@ -3052,9 +3061,7 @@ impl Core {
             Ok(a) => a,
             Err(e) => return self.settle_in(account, Err(e)),
         };
-        if self.is_mac(id)
-            && let Err(e) = runs_on_mac(ade)
-        {
+        if let Err(e) = self.can_have(id, ade) {
             return self.settle_in(account, Err(e));
         }
         let version = match self.desktop_version(ade).await {
@@ -3221,7 +3228,9 @@ impl Core {
             (ready, ade, ade.and_then(|a| i.sync_version(a)))
         });
         let (client, account, ade, version) = match snapshot {
-            Ok((client, account, (true, Some(ade), version))) => (client, account, ade, version),
+            Ok((client, account, (true, Some(ade), version))) if self.can_have(id, ade).is_ok() => {
+                (client, account, ade, version)
+            }
             // `open_in_ade` notes its error and turns it into Ok when the sandbox was deleted.
             _ => return self.connect_sandbox_now(id, asked).await,
         };
@@ -4327,6 +4336,9 @@ impl Core {
             }
             None => return self.settle_in(account, Err(unknown_ade())),
         };
+        if let Err(e) = self.can_have(id, ade) {
+            return self.settle_in(account, Err(e));
+        }
         if !has {
             return self.settle_in(
                 account,
@@ -5408,9 +5420,9 @@ impl Core {
     }
 
     /// Deletes the sandbox. A delete scheduled for the end of a Mac's minimum leaves it in the
-    /// list, with all the app knows of it. A flow of it whose error comes meanwhile, such as an ADE's setup
-    /// whose connection the delete cuts, waits for the delete to end, and shows its error only
-    /// when the sandbox is still there (`deleted_here`).
+    /// list, with all the app knows of it. A flow of it whose error comes meanwhile, such as an
+    /// ADE's setup whose connection the delete cuts, waits for the delete to end, and shows its
+    /// error only when the sandbox is still there (`deleted_here`).
     pub async fn delete_when(self: &Arc<Self>, id: &str, when: When) -> Res<()> {
         let (client, account) = self.signed_in()?;
         // Only a Mac has a minimum to skip: any other sandbox keeps the plain delete.
@@ -9491,6 +9503,16 @@ mod tests {
         assert_eq!(e.message, "cmux is not available on Macs yet");
         let r = requests(&server).await;
         assert!(!r.contains(&"POST /v1/machines".to_string()), "{r:?}");
+        // Nor does one open on a Mac that is marked with it.
+        let mut mac = machine("m1", "org-me", "macos", "running", false);
+        mac.metadata
+            .insert("instabox-ades".into(), "cmux,amp".into());
+        core.update(|i| i.data.machines = vec![mac]);
+        let e = core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap_err();
+        assert_eq!(e.message, "cmux is not available on Macs yet");
+        let e = core.open_ade_in_terminal("m1", Some(Ade::Amp)).await;
+        assert_eq!(e.unwrap_err().message, "Amp is not available on Macs yet");
+        assert_eq!(requests(&server).await, r);
     }
 
     #[tokio::test]

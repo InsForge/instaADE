@@ -75,6 +75,9 @@ pub async fn start_mac(
 pub async fn stop_mac(client: &Client, id: &str, now: bool) -> Result<(), SandboxError> {
     let key = new_key();
     let op = retry_transient(|| client.stop_mac(id, now, &key)).await?;
+    if op.scheduled_at.is_some() {
+        return Ok(());
+    }
     wait_op(client, &op, WAKE_WAIT).await.map(|_| ())
 }
 
@@ -552,6 +555,18 @@ mod tests {
             };
             assert_eq!(sent, body);
         }
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_stop_is_not_waited_for() {
+        let server = MockServer::start().await;
+        let answer = ResponseTemplate::new(202).set_body_json(serde_json::json!({
+            "id": "op1", "machineId": "m1", "type": "stop", "state": "queued", "error": null,
+            "scheduledAt": "2099-01-01T00:00:00Z"
+        }));
+        mount(&server, "POST", "/v1/machines/m1/stop", answer).await;
+        stop_mac(&client(&server), "m1", false).await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

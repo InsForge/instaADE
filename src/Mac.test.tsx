@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import fixture from "./fixtures/state.json";
+import { agentKey } from "./common";
 import { clock, envError, parseEnv, when } from "./mac";
 import { modeKey } from "./mode";
 import type { AppState, MacView, SandboxView } from "./types";
@@ -18,6 +19,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import App from "./App";
+import { rowLine } from "./SandboxList";
 
 const ahead = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
 const perMinute: MacView = {
@@ -195,6 +197,11 @@ describe("the list", () => {
     await show([mac()]);
     expect(within(row("mac-1")).queryByRole("button", { name: "Connect" })).toBeNull();
     expect((await menu("mac-1"))[0]).toBe("Stop");
+    // Nor does another line take the place of the ADE's.
+    const signedOut = { [agentKey("m", "claude")]: false };
+    const state = { ...(fixture as AppState), progress: null };
+    expect(rowLine(mac(), state, signedOut, "instabox")?.kind).toBe("agent");
+    expect(rowLine(mac(), state, signedOut, "cmux")).toBeNull();
   });
 });
 
@@ -228,6 +235,13 @@ describe("billing questions", () => {
     await click(/^Delete now/, "radio");
     await click("Delete now");
     expect(calls("delete")).toEqual([{ id: "m" }]);
+  });
+
+  test("a delete date set elsewhere does not take the end of the minimum away", async () => {
+    await show([mac(minimum({ deletesAt: ahead(300) }))]);
+    await click("Stop mac-1");
+    await click("Schedule stop");
+    expect(calls("stop_mac")).toEqual([{ id: "m", now: false }]);
   });
 
   test("a start whose billing is open asks how it is paid", async () => {
@@ -287,6 +301,13 @@ describe("parseEnv", () => {
       { name: "F", value: "a=b#c" },
     ]);
     expect(parseEnv("just a name")).toEqual([]);
+    // Text after the closing quote is not dropped.
+    expect(parseEnv('A="x"y\nB=\'x\'y # z\nC="x" # y\r\nD=\'x\'#y')).toEqual([
+      { name: "A", value: '"x"y' },
+      { name: "B", value: "'x'y" },
+      { name: "C", value: "x" },
+      { name: "D", value: "x" },
+    ]);
   });
 
   test("keeps a name the API refuses, for the form to say so", () => {
