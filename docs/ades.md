@@ -66,7 +66,9 @@ InstaADE installs T3 at the same version as your T3 Code desktop app, then pairs
 
 Every **Open in T3 Code** pairs again. It wakes the sandbox, updates T3 to the app's version when it is behind and idle, and pairs them with a new code. The sandbox keeps the same address, so T3 Code updates the environment it saved, or adds it again when it lost it. On a sandbox that has T3 but was never paired from this computer, Open first runs the same setup as **Install T3 Code**.
 
-Before InstaADE first adds T3 to a sandbox, it looks for a T3 you run there yourself (in `~/.t3`) that T3 Connect reaches. When there is one, **Install T3 Code** adds nothing and says so: open that one in T3 Code. InstaADE cannot pair with it, since it runs without the preload. **Add anyway** sets up a second T3, which has none of your threads.
+InstaADE also finds a T3 you run on a sandbox yourself (in `~/.t3`) that T3 Connect reaches, and shows the sandbox as connected through T3 Connect. Open that one in T3 Code. InstaADE cannot pair with it, since it runs without the preload. It looks with one command when it first lists the running sandbox, each time the sandbox starts and when you open its details, and on a Mac, which never sleeps by itself, also every 5 minutes. A look that finds none is repeated once, 30 seconds later. It never wakes a sandbox to look.
+
+**Install T3 Code** looks first too. When your T3 runs there, it adds nothing and says so. **Add anyway** sets up a second T3, which has none of your threads.
 
 InstaADE never moves T3 on a sandbox back to an older version. When the sandbox runs a newer T3 than the app, InstaADE only pairs.
 

@@ -3,7 +3,7 @@ import type { MouseEvent, ReactNode } from "react";
 import { agentSignIn, cancelMacSchedule, isBrowserPreview, leaveQueue, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
 import type { Agent } from "./api";
 import { AdeMissing } from "./AdeCards";
-import { AdeBadge, adeName, connectedHere, hasAde, localAde } from "./ades";
+import { AdeBadge, adeName, connectedHere, hasAde, localAde, OWN_T3 } from "./ades";
 import type { Mode } from "./ades";
 import { AGENTS, agentKey, cap, dotState, isAsleep, Line, notReady, openExternal, sandboxLabel, StateDot, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
@@ -49,6 +49,8 @@ export function rowLine(s: SandboxView, state: AppState, agents: AgentCache, mod
   // Updates belong to the installed ADE, independently of the selected mode.
   if (s.updatePending && !s.desktopBehind) return { kind: "update" };
   if (s.desktopBehind) return { kind: "desktopBehind" };
+  // The user's own T3 opens in T3 Code; the menu and the details still add InstaADE's.
+  if (mode === "t3" && s.ownT3) return null;
   if (mode !== "instabox") return canHave(s, mode) ? { kind: hasAde(s, mode) ? "open" : "install", ade: mode } : null;
   if (s.state === "running") {
     const a = AGENTS.find((x) => agents[agentKey(s.id, x.id)] === false);
@@ -143,14 +145,17 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
       ) : <div className="machine-ade-row">
         <div className="machine-ade-summary" role="group" aria-label="Connected development environments">
           {s.ades.map((id) => <AdeLogo key={id} ade={id} />)}
+          {s.ownT3 && <AdeLogo ade="t3" />}
           <span className={adeNeedsUpdate ? "machine-ade-status needs-update" : "machine-ade-status"}>
             {adeNeedsUpdate
               ? "needs update"
               : s.ades.some((id) => connectedHere(state, s, id))
                 ? "connected"
-                : s.ades.length
-                  ? `not connected on ${thisComputer()}`
-                  : "no ADE connected"}
+                : s.ownT3
+                  ? OWN_T3
+                  : s.ades.length
+                    ? `not connected on ${thisComputer()}`
+                    : "no ADE connected"}
           </span>
         </div>
         {line?.kind === "update" || line?.kind === "desktopBehind" ? (

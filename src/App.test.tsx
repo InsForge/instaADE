@@ -59,6 +59,7 @@ const box: SandboxView = {
   size: "4 vCPU / 8 GB",
   connected: true,
   ades: ["t3"],
+  ownT3: false,
   t3Version: "0.1.10",
   free: true,
   autoSleep: { seconds: 1800, label: "After 30 min" },
@@ -2695,6 +2696,24 @@ test("in T3 mode a plain sandbox offers Install T3 Code, and a v0.1.x one Open",
   const section = within(screen.getByRole("region", { name: "Connected ADE" }));
   expect(section.getByText("No ADE connected")).toBeTruthy();
   expect(section.queryByRole("button")).toBeNull();
+});
+
+test("in T3 mode a sandbox with the user's own T3 shows it, and the details still add InstaADE's", async () => {
+  show({}, [
+    { id: "p", name: "mine", connected: false, ades: [], ownT3: true, t3Version: null },
+    { id: "o", name: "old", ades: ["t3"] },
+  ]);
+  const row = within(await screen.findByText("mine").then(() => rowOf("mine")));
+  expect(row.getByRole("img", { name: "T3 Code" })).toBeTruthy();
+  expect(row.getByText("connected through T3 Connect")).toBeTruthy();
+  expect(row.queryByRole("button", { name: "Connect" })).toBeNull();
+  await userEvent.click(screen.getByText("mine"));
+  const section = within(screen.getByRole("region", { name: "Connected ADE" }));
+  expect(section.getByText("connected through T3 Connect")).toBeTruthy();
+  expect(section.queryByText("No ADE connected")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Install T3 Code" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Install T3 Code on mine" }));
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "p", ade: "t3" });
 });
 
 // ---- details: the ADEs on a sandbox ----

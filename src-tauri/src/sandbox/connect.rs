@@ -235,15 +235,22 @@ pub async fn refuse_own_t3(
         progress(Step::Waking);
         ensure_running(client, id).await?;
     }
+    match own_t3(client, id).await {
+        Some(true) => Err(SandboxError::OwnT3),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the user's own T3 runs on running sandbox `id` (`t3::OWN_SCRIPT`). None when the look
+/// fails.
+pub async fn own_t3(client: &Client, id: &str) -> Option<bool> {
     let look = ExecRequest {
         cmd: crate::ade::t3::OWN_SCRIPT.to_string(),
         timeout_seconds: Some(30),
         ..Default::default()
     };
-    match client.exec(id, &look).await {
-        Ok(r) if r.stdout.trim() == "own" => Err(SandboxError::OwnT3),
-        _ => Ok(()),
-    }
+    let r = client.exec(id, &look).await.ok()?;
+    Some(r.stdout.trim() == "own")
 }
 
 /// Writes `ade` into the sandbox's mark, next to any ADE already there.
