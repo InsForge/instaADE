@@ -33,7 +33,7 @@ pub const MISSING: &str =
 /// 2026-11-30T16:00:41.000Z, 4h ago)`, or nothing when it is not installed.
 pub const VERSION_SCRIPT: &str = "amp --version 2>/dev/null || true";
 
-/// Installs Amp on the sandbox when an SSH command cannot find it, then prints its version.
+/// Installs Amp on the sandbox when an SSH command cannot run it, then prints its version.
 /// Amp's install script puts Amp in `~/.amp/bin/amp` and checks its SHA-256. Run with
 /// `~/.local/bin` on its PATH, it links Amp there and leaves the shell profiles alone. An SSH
 /// command runs with sshd's PATH, which has neither, so the script puts Amp there as
@@ -44,7 +44,7 @@ pub const VERSION_SCRIPT: &str = "amp --version 2>/dev/null || true";
 pub const SETUP_SCRIPT: &str = concat!(
     terminal_setup!(),
     r#"command -v timeout >/dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
-if ! command -v amp >/dev/null 2>&1; then
+if ! amp --version >/dev/null 2>&1; then
   if [ ! -x "$HOME/.amp/bin/amp" ]; then
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
@@ -122,10 +122,10 @@ mod tests {
     }
 
     #[test]
-    fn setup_installs_only_when_an_ssh_command_cannot_find_amp() {
+    fn setup_installs_only_when_an_ssh_command_cannot_run_amp() {
         let s = SETUP_SCRIPT;
         assert!(s.starts_with("set -eu\nexport PATH=/usr/local/bin:/usr/bin:/bin\n"));
-        let check = s.find("if ! command -v amp").unwrap();
+        let check = s.find("if ! amp --version").unwrap();
         let installed = s.find("if [ ! -x \"$HOME/.amp/bin/amp\" ]").unwrap();
         let download = s
             .find("curl -fsSL --max-time 60 https://ampcode.com/install.sh -o")

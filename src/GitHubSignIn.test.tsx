@@ -261,6 +261,7 @@ test("github: the steps show in every mode, after the ADE's next step", async ()
     localStorage.setItem(modeKey("alex"), mode);
     const state = show([signedOut]);
     await screen.findByText("dev-1");
+    await act(async () => {}); // The effect that tells the back end runs after the list shows.
     // Paseo's step came in the pick the screen shows (a pick of an ADE not on this computer
     // shows No ADE), as the back end heard of it.
     const cameIn = invoke.mock.calls.filter((c) => c[0] === "set_screen").at(-1)![1].ade;

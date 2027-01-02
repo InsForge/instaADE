@@ -124,14 +124,14 @@ pub fn version(ssh: &Path) -> Result<String> {
 /// installed.
 pub const VERSION_SCRIPT: &str = "herdr --version 2>/dev/null || true";
 
-/// Installs Herdr on the sandbox when an SSH command cannot find it, then prints its version.
+/// Installs Herdr on the sandbox when an SSH command cannot run it, then prints its version.
 /// An SSH command runs with sshd's PATH, which has no `~/.local/bin`, where Herdr's install
 /// script puts it (and checks its SHA-256). So the script puts it there as
 /// `/usr/local/bin/herdr` (`terminal_setup`), as the sandbox does with its own
 /// tools. A Herdr the sandbox already has stays as it is, and so does one in `~/.local/bin`, which `herdr update` keeps up to date.
 pub const SETUP_SCRIPT: &str = concat!(
     terminal_setup!(),
-    r#"if ! command -v herdr >/dev/null 2>&1; then
+    r#"if ! herdr --version >/dev/null 2>&1; then
   if [ ! -x "$HOME/.local/bin/herdr" ]; then
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
@@ -202,10 +202,10 @@ mod tests {
     }
 
     #[test]
-    fn setup_installs_only_when_an_ssh_command_cannot_find_herdr() {
+    fn setup_installs_only_when_an_ssh_command_cannot_run_herdr() {
         let s = SETUP_SCRIPT;
         assert!(s.starts_with("set -eu\nexport PATH=/usr/local/bin:/usr/bin:/bin\n"));
-        let check = s.find("if ! command -v herdr").unwrap();
+        let check = s.find("if ! herdr --version").unwrap();
         let install = s
             .find("curl -fsSL https://herdr.dev/install.sh -o")
             .unwrap();
