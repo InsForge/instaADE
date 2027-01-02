@@ -35,6 +35,8 @@ pub enum ErrorKind {
     /// The ADE is busy on the sandbox. The UI knows it as `t3Busy`.
     #[serde(rename = "t3Busy")]
     AdeBusy,
+    /// The user's own T3 runs there. Connecting again adds a second one.
+    OwnT3,
     Setup,
     SignedOut,
     Timeout,
@@ -125,6 +127,7 @@ impl From<SandboxError> for ErrorView {
                 ..ErrorView::new(ErrorKind::Cooldown, message)
             },
             SandboxError::AdeBusy(_) => ErrorView::new(ErrorKind::AdeBusy, message),
+            SandboxError::OwnT3 => ErrorView::new(ErrorKind::OwnT3, message),
             SandboxError::Setup { .. } => ErrorView::new(ErrorKind::Setup, message),
             SandboxError::Timeout => ErrorView::new(ErrorKind::Timeout, message),
             SandboxError::MacStopped | SandboxError::InLine => {

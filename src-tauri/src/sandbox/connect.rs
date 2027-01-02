@@ -14,7 +14,7 @@ use crate::api::{
     UpdateMachineRequest, WINDOWS_TEMPLATE,
 };
 use crate::sandbox::sync::{Refresh, SyncOutcome, refresh, sync_if_pairing_needs_it};
-use crate::sandbox::view::mark;
+use crate::sandbox::view::{mark, marked_ades};
 use crate::sandbox::{
     CREATE_WAIT, MAC_WAIT, SandboxError, ensure_running, new_key, retry_transient, wait_op,
 };
@@ -217,6 +217,33 @@ pub async fn connect_existing(
     }
     ensure_running(client, machine_id).await?;
     install_and_pair(client, ade, machine_id, desktop_version, &progress).await
+}
+
+/// Refuses to add T3 to a sandbox InstaADE has set none up on while the user's own T3 there is
+/// in reach of T3 Code (`t3::OWN_SCRIPT`): the new one would have none of its threads. Wakes the
+/// sandbox to look. A look that fails refuses nothing.
+pub async fn refuse_own_t3(
+    client: &Client,
+    id: &str,
+    progress: impl Fn(Step),
+) -> Result<(), SandboxError> {
+    let machine = client.machine(id).await?;
+    if marked_ades(&machine.metadata).contains(&Ade::T3) {
+        return Ok(());
+    }
+    if machine.state != "running" {
+        progress(Step::Waking);
+        ensure_running(client, id).await?;
+    }
+    let look = ExecRequest {
+        cmd: crate::ade::t3::OWN_SCRIPT.to_string(),
+        timeout_seconds: Some(30),
+        ..Default::default()
+    };
+    match client.exec(id, &look).await {
+        Ok(r) if r.stdout.trim() == "own" => Err(SandboxError::OwnT3),
+        _ => Ok(()),
+    }
 }
 
 /// Writes `ade` into the sandbox's mark, next to any ADE already there.

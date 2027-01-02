@@ -72,7 +72,7 @@ export default function Progress({ state, run, mode, onConnect }: Props) {
         {machineId && retryAde && (
           // Retry connects the sandbox that already exists. It never creates another.
           <button type="button" className="btn sm" onClick={() => onConnect(machineId, retryAde)}>
-            Retry
+            {p.error.kind === "ownT3" ? "Add anyway" : "Retry"}
           </button>
         )}
         {unconnected && mode !== "instabox" && (
