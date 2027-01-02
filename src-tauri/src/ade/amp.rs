@@ -36,13 +36,15 @@ pub const VERSION_SCRIPT: &str = "amp --version 2>/dev/null || true";
 /// Installs Amp on the sandbox when an SSH command cannot find it, then prints its version.
 /// Amp's install script puts Amp in `~/.amp/bin/amp` and checks its SHA-256. Run with
 /// `~/.local/bin` on its PATH, it links Amp there and leaves the shell profiles alone. An SSH
-/// command runs with sshd's PATH, which has neither, so the script links Amp as
-/// `/usr/local/bin/amp`, as the sandbox does with its own tools. Amp updates itself in place.
-/// An Amp the sandbox already has stays as it is. The download stops after 60 s and the
+/// command runs with sshd's PATH, which has neither, so the script puts Amp there as
+/// `/usr/local/bin/amp` (`terminal_setup`), as the sandbox does with its own tools. Amp
+/// updates itself in place. An Amp the sandbox already has stays as it is. The download stops after 60 s and the
 /// install script after 5 minutes. A failure prints the script's last lines and one short line.
-pub const SETUP_SCRIPT: &str = r#"set -eu
-export PATH=/usr/local/bin:/usr/bin:/bin
-if ! command -v amp >/dev/null 2>&1; then
+/// macOS has no `timeout`: perl's alarm takes its place, and ends the script with 142.
+pub const SETUP_SCRIPT: &str = concat!(
+    terminal_setup!(),
+    r#"command -v timeout >/dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+if ! found "$HOME/.amp/bin/amp" amp; then
   if [ ! -x "$HOME/.amp/bin/amp" ]; then
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
@@ -54,7 +56,7 @@ if ! command -v amp >/dev/null 2>&1; then
     PATH="$HOME/.local/bin:$PATH" timeout 300 bash "$tmp/install.sh" </dev/null >"$tmp/log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
       tail -n 3 "$tmp/log" >&2
-      if [ "$rc" -eq 124 ]; then
+      if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
         echo "Amp's install script did not finish in 5 minutes." >&2
       else
         echo "Amp's install script failed." >&2
@@ -62,10 +64,11 @@ if ! command -v amp >/dev/null 2>&1; then
       exit 1
     fi
   fi
-  sudo -n ln -sfn "$HOME/.amp/bin/amp" /usr/local/bin/amp
+  on_path "$HOME/.amp/bin/amp" amp
 fi
 amp --version 2>/dev/null || true
-"#;
+"#
+);
 
 /// Parses `0.0.1796054441-g594c87 (released ...)` into `0.0.1796054441-g594c87`: the first
 /// word of the last line that starts with a version.
@@ -122,15 +125,13 @@ mod tests {
     fn setup_installs_only_when_an_ssh_command_cannot_find_amp() {
         let s = SETUP_SCRIPT;
         assert!(s.starts_with("set -eu\nexport PATH=/usr/local/bin:/usr/bin:/bin\n"));
-        let check = s.find("if ! command -v amp").unwrap();
+        let check = s.find("if ! found ").unwrap();
         let installed = s.find("if [ ! -x \"$HOME/.amp/bin/amp\" ]").unwrap();
         let download = s
             .find("curl -fsSL --max-time 60 https://ampcode.com/install.sh -o")
             .unwrap();
         let install = s.find("timeout 300 bash \"$tmp/install.sh\"").unwrap();
-        let link = s
-            .find("sudo -n ln -sfn \"$HOME/.amp/bin/amp\" /usr/local/bin/amp")
-            .unwrap();
+        let link = s.find("on_path \"$HOME/.amp/bin/amp\" amp").unwrap();
         assert!(check < installed && installed < download && download < install && install < link);
         // The script links Amp into ~/.local/bin, on its PATH, and edits no shell profile.
         assert!(s.contains("PATH=\"$HOME/.local/bin:$PATH\" timeout 300 bash"));
@@ -139,8 +140,7 @@ mod tests {
         // A failure says so in one plain line, after the script's last lines.
         assert!(s.contains("tail -n 3 \"$tmp/log\" >&2"));
         assert!(s.contains("echo \"Amp's install script failed.\" >&2"));
-        // Nothing else needs root, and the last line prints the version.
-        assert_eq!(s.matches("sudo ").count(), 1);
+        // The last line prints the version.
         assert!(s.ends_with(&format!("{VERSION_SCRIPT}\n")));
     }
 

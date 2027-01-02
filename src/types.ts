@@ -17,9 +17,11 @@ export type ErrorKind =
   | "freeLimit"
   | "cooldown"
   | "t3Busy"
+  | "ownT3"
   | "setup"
   | "signedOut"
   | "timeout"
+  | "macPower"
   | "api"
   | "other";
 
@@ -52,6 +54,9 @@ export interface SandboxView {
   connected: boolean;
   /** The ADEs set up on the sandbox (its mark), in the order they were added. */
   ades: AdeId[];
+  /** It has no T3 of InstaADE's, and the user's own runs there, in reach of T3 Connect. null: not
+   * looked for yet in this run (`remembered.withRemembered` fills it in). */
+  ownT3: boolean | null;
   t3Version: string | null;
   free: boolean;
   autoSleep: { seconds: number | null; label: string };
@@ -63,6 +68,93 @@ export interface SandboxView {
   desktopBehind: boolean;
   /** Amp orbs' provider or one of its orbs: Amp runs it, no ADE connects to it. */
   role: SandboxRole | null;
+  /** What only a macOS sandbox has; null for Linux. */
+  mac: MacView | null;
+  /** A Windows sandbox: everything of a Linux one, its own sizes, and a desktop. */
+  windows: boolean;
+  /** What only a Linux sandbox with a GPU has. Its size cannot change. */
+  gpu: GpuView | null;
+}
+
+/** A sandbox's GPU and its place in line (Rust: `sandbox::view::GpuView`). */
+export interface GpuView {
+  /** Such as "T4", or "2 × T4". */
+  name: string;
+  /** It stops in place of pausing, also when idle. */
+  stops: boolean;
+  /** Set while it waits in line for a free GPU. position: 1 is next; null when not known. */
+  queue: { position: number | null } | null;
+  /** Its last wait in line ended with no GPU. */
+  queueExpired: boolean;
+}
+
+/** perMinute: no minimum. minimum: cheaper by the hour, paid for at least 24 hours. */
+export type MacBilling = "perMinute" | "minimum";
+
+/** A macOS sandbox's lease, schedule and place in line (Rust: `sandbox::view::MacView`). */
+export interface MacView {
+  /** "Mac" or "Mac Large". */
+  sizeName: string;
+  billing: MacBilling;
+  /** What the lease it has costs; null without one. */
+  hourUsd: number | null;
+  minuteUsd: number | null;
+  /** The end of its 24-hour minimum, while it lies ahead: until then a stop or delete saves nothing. */
+  minimumEndsAt: string | null;
+  stopsAt: string | null;
+  deletesAt: string | null;
+  /** That stop or delete waits for the end of the minimum, so the user can cancel it. */
+  canCancel: boolean;
+  /** Set while it waits in line for a free Mac. position: 1 is next; null when not known. */
+  queue: { position: number | null } | null;
+  /** Its last wait in line ended with no Mac. */
+  queueExpired: boolean;
+  /** Its next start must name how it is paid. */
+  needsBilling: boolean;
+}
+
+/** What New sandbox offers for Windows, besides what it shares with Linux. */
+export interface WindowsOffer {
+  /** False when the workspace's plan has no Windows. */
+  allowed: boolean;
+  sizes: SizeChoice[];
+  snapshots: SnapshotView[];
+  /** What the license adds for each vCPU and hour, when the API tells. */
+  licenseVcpuHourUsd: number | null;
+}
+
+/** What a new GPU sandbox can be (Rust: `sandbox::view::GpuOffer`). */
+export interface GpuOffer {
+  /** The plan includes GPUs. */
+  allowed: boolean;
+  /** Each GPU type with each count it can have, the cheapest first. gpu: what the create asks for,
+   * such as "t4" or "t4:2". hourUsd: of all its GPUs, on top of vCPU and memory. */
+  choices: { gpu: string; name: string; hourUsd: number; stops: boolean; sizes: SizeChoice[] }[];
+  /** gpu and size: what it was saved from. A sandbox from it keeps the GPU type. */
+  snapshots: (SnapshotView & { gpu: string; size: string })[];
+}
+
+/** A size a new Mac can have, and its prices. */
+export interface MacSize {
+  name: string;
+  vcpus: number;
+  memMiB: number;
+  diskGiB: number | null;
+  /** null: no per-minute plan. */
+  minuteUsd: number | null;
+  hourUsd: number;
+  minimumUsd: number;
+  minimumHours: number;
+}
+
+/** What a new macOS sandbox can be (Rust: `sandbox::view::MacOffer`). */
+export interface MacOffer {
+  /** The plan includes Macs. */
+  allowed: boolean;
+  /** The smallest first. */
+  sizes: MacSize[];
+  /** largeOnly: a snapshot of a Mac Large, which starts only on one. */
+  snapshots: { id: string; name: string; largeOnly: boolean }[];
 }
 
 export interface SizeChoice {
@@ -106,6 +198,8 @@ export interface AppView {
 export interface SnapshotView {
   id: string;
   name: string;
+  /** The one size a sandbox from it can have. Absent: any of the offer. */
+  onlySize?: SizeChoice;
 }
 
 export interface McpStatus {
@@ -293,6 +387,12 @@ export interface AppState {
   sizes: SizeChoice[];
   sleepChoices: SleepChoice[];
   snapshots: SnapshotView[];
+  /** null: no macOS sandboxes to offer. */
+  mac: MacOffer | null;
+  /** null: no Windows sandboxes to offer. */
+  windows: WindowsOffer | null;
+  /** null: no GPU sandboxes to offer. */
+  gpu: GpuOffer | null;
   mcp: McpStatus;
   progress: ProgressView | null;
   oldApp: OldAppView | null;

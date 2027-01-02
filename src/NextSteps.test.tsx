@@ -223,6 +223,7 @@ test("next steps: each screen tells the back end which steps it shows, so only t
   show([paseo, paradev]);
   const screens = () => invoke.mock.calls.filter((c) => c[0] === "set_screen").map((c) => c[1]);
   await screen.findByText("name-a");
+  await act(async () => {}); // The effect that tells the back end runs after the list shows.
   // The list shows every step, in the picked ADE.
   expect(screens().at(-1)).toEqual({ list: true, sandbox: null, ade: "t3" });
   // A sandbox's details show its own step only.

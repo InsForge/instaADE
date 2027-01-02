@@ -2,12 +2,15 @@
 //! auto sleep and reinstall the ADE. Each mutating call uses one Idempotency-Key.
 
 use crate::ade::{Ade, SETUP_EXIT_BUSY, parse_probe};
-use crate::api::{Action, Client, ExecRequest, PatchResult, UpdateMachineRequest};
+use crate::api::{
+    Action, Client, ExecRequest, MacBilling, PatchResult, StartRequest, UpdateMachineRequest,
+};
 use crate::sandbox::connect::{SETUP_TIMEOUT_SECS, setup_failure};
 use crate::sandbox::sync::{SyncOutcome, sync};
 use crate::sandbox::view::marked_ades;
 use crate::sandbox::{
-    SandboxError, WAKE_WAIT, cooldown_or_api, ensure_running, new_key, retry_transient, wait_op,
+    MAC_WAIT, SandboxError, WAKE_WAIT, cooldown_or_api, ensure_running, new_key, retry_transient,
+    wait_op,
 };
 
 const FREE_AUTO_SLEEP_SECS: i64 = 1800;
@@ -51,17 +54,77 @@ pub async fn resume(
     sync(client, ade, id, desktop_version).await.map(Some)
 }
 
-/// Deletes the sandbox and waits for the operation. The client sends X-Confirm-Delete.
-pub async fn delete(client: &Client, id: &str) -> Result<(), SandboxError> {
+/// Starts a stopped Mac. `billing` names how this start is paid; None keeps what the Mac has,
+/// which works for a per-minute one and inside a 24-hour minimum. With `queue` it waits in line
+/// when no Mac is free. True once it runs, false while it waits in line.
+pub async fn start_mac(
+    client: &Client,
+    id: &str,
+    billing: Option<MacBilling>,
+    queue: bool,
+) -> Result<bool, SandboxError> {
+    let req = StartRequest::mac(billing, queue);
     let key = new_key();
-    let op = match retry_transient(|| client.delete(id, &key)).await {
+    let op = retry_transient(|| client.start(id, &req, &key)).await?;
+    let m = wait_op(client, &op, MAC_WAIT).await?;
+    Ok(!m.waits_in_line())
+}
+
+/// Stops a Mac, or a GPU sandbox that cannot pause. Inside a Mac's 24-hour minimum the stop is
+/// scheduled for the end of it, unless `now`.
+pub async fn stop_mac(client: &Client, id: &str, now: bool) -> Result<(), SandboxError> {
+    let key = new_key();
+    let op = retry_transient(|| client.stop_mac(id, now, &key)).await?;
+    if op.scheduled_at.is_some() {
+        return Ok(());
+    }
+    wait_op(client, &op, WAKE_WAIT).await.map(|_| ())
+}
+
+/// Clears a Mac's stop or delete scheduled for the end of its 24-hour minimum.
+pub async fn cancel_scheduled(client: &Client, id: &str) -> Result<(), SandboxError> {
+    let req = UpdateMachineRequest {
+        cancel_scheduled: true,
+        ..Default::default()
+    };
+    patch_and_wait(client, id, &req).await
+}
+
+/// Takes a Mac or GPU sandbox out of the line for a free one. The server deletes one whose
+/// create waited, unless it came from a snapshot, and leaves one whose start waited stopped.
+pub async fn leave_queue(client: &Client, id: &str) -> Result<(), SandboxError> {
+    let Some(entry) = client.machine(id).await?.mac.queue else {
+        return Ok(());
+    };
+    let key = new_key();
+    retry_transient(|| client.leave_queue(&entry.id, &key)).await?;
+    Ok(())
+}
+
+/// When a delete is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    Now,
+    /// At the end of a Mac's 24-hour minimum. Outside one, now.
+    MinimumEnd,
+}
+
+/// Deletes the sandbox and waits for the operation. The client sends X-Confirm-Delete. False
+/// when the delete is only scheduled, for the end of a Mac's 24-hour minimum (`when`).
+pub async fn delete(client: &Client, id: &str, when: When) -> Result<bool, SandboxError> {
+    let key = new_key();
+    let now = when == When::Now;
+    let op = match retry_transient(|| client.delete(id, now, &key)).await {
         Ok(op) => op,
         Err(e) => return Err(map_cooldown(client, id, e).await),
     };
+    if op.scheduled_at.is_some() {
+        return Ok(false);
+    }
     match wait_op(client, &op, WAKE_WAIT).await {
         // A finished delete may leave no machine to read back: a 404 means it is gone.
-        Err(SandboxError::Api(e)) if e.status == 404 => Ok(()),
-        other => other.map(|_| ()),
+        Err(SandboxError::Api(e)) if e.status == 404 => Ok(true),
+        other => other.map(|_| true),
     }
 }
 
@@ -289,7 +352,9 @@ mod tests {
     #[tokio::test]
     async fn delete_cooldown_uses_machine_cooldown_until() {
         let server = cooldown_server("DELETE", "/v1/machines/m1").await;
-        let e = delete(&client(&server), "m1").await.unwrap_err();
+        let e = delete(&client(&server), "m1", When::MinimumEnd)
+            .await
+            .unwrap_err();
         assert_eq!(e, SandboxError::Cooldown { minutes: 12 });
     }
 
@@ -327,7 +392,9 @@ mod tests {
             .mount(&server)
             .await;
         mount(&server, "GET", "/v1/operations/op1", op_done()).await;
-        delete(&client(&server), "m1").await.unwrap();
+        delete(&client(&server), "m1", When::MinimumEnd)
+            .await
+            .unwrap();
         assert!(polled_op(&server).await);
     }
 
@@ -354,7 +421,9 @@ mod tests {
             })),
         )
         .await;
-        delete(&client(&server), "m1").await.unwrap();
+        delete(&client(&server), "m1", When::MinimumEnd)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -372,8 +441,256 @@ mod tests {
             })),
         )
         .await;
-        let e = delete(&client(&server), "m1").await.unwrap_err();
+        let e = delete(&client(&server), "m1", When::MinimumEnd)
+            .await
+            .unwrap_err();
         assert!(matches!(e, SandboxError::Api(ref a) if a.code == "internal"));
+    }
+
+    /// A Mac as the API returns it, with `extra` on top.
+    fn mac(state: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut m = machine(state, false, serde_json::json!({}));
+        m["template"]["id"] = "macos".into();
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        m
+    }
+
+    /// Answers `verb path` with exactly `body` once, by an operation that ends with `after`.
+    async fn mac_op(
+        verb: &str,
+        p: &str,
+        body: serde_json::Value,
+        after: serde_json::Value,
+    ) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method(verb))
+            .and(path(p))
+            .and(header_exists("Idempotency-Key"))
+            .and(body_json(body))
+            .respond_with(accepted())
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            "GET",
+            "/v1/operations/op1",
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "op1", "machineId": "m1", "type": "x", "state": "succeeded",
+                "error": null, "machine": after
+            })),
+        )
+        .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_mac_s_start_names_its_billing_and_says_when_it_waits_in_line() {
+        let waits = serde_json::json!({"queue": {"id": "q1", "state": "queued", "position": 2}});
+        for (billing, queue, body, after, runs) in [
+            (
+                None,
+                false,
+                serde_json::json!({}),
+                mac("running", serde_json::json!({})),
+                true,
+            ),
+            (
+                Some(MacBilling::PerMinute),
+                true,
+                serde_json::json!({"macPerMinute": true, "queue": {}}),
+                mac("stopped", waits),
+                false,
+            ),
+            (
+                Some(MacBilling::Minimum),
+                false,
+                serde_json::json!({"acceptMinimumLease": true}),
+                mac("running", serde_json::json!({})),
+                true,
+            ),
+        ] {
+            let server = mac_op("POST", "/v1/machines/m1/start", body, after).await;
+            let got = start_mac(&client(&server), "m1", billing, queue)
+                .await
+                .unwrap();
+            assert_eq!(got, runs, "{billing:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mac_s_schedule_is_cancelled_by_a_patch_of_its_own() {
+        let server = mac_op(
+            "PATCH",
+            "/v1/machines/m1",
+            serde_json::json!({"cancelScheduled": true}),
+            mac("running", serde_json::json!({})),
+        )
+        .await;
+        cancel_scheduled(&client(&server), "m1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_stop_now_skips_the_minimum() {
+        for (now, body) in [
+            (true, serde_json::json!({"now": true})),
+            (false, serde_json::json!({})),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/stop"))
+                .respond_with(accepted())
+                .expect(1)
+                .mount(&server)
+                .await;
+            mount(&server, "GET", "/v1/operations/op1", op_done()).await;
+            stop_mac(&client(&server), "m1", now).await.unwrap();
+            let r = &server.received_requests().await.unwrap()[0];
+            let sent: serde_json::Value = if r.body.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_slice(&r.body).unwrap()
+            };
+            assert_eq!(sent, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_stop_is_not_waited_for() {
+        let server = MockServer::start().await;
+        let answer = ResponseTemplate::new(202).set_body_json(serde_json::json!({
+            "id": "op1", "machineId": "m1", "type": "stop", "state": "queued", "error": null,
+            "scheduledAt": "2099-01-01T00:00:00Z"
+        }));
+        mount(&server, "POST", "/v1/machines/m1/stop", answer).await;
+        stop_mac(&client(&server), "m1", false).await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_delete_scheduled_for_the_end_of_the_minimum_is_not_done() {
+        for (when, query, scheduled) in [
+            (When::MinimumEnd, None, true),
+            (When::Now, Some("now=true"), false),
+        ] {
+            let server = MockServer::start().await;
+            let mut answer = serde_json::json!({
+                "id": "op1", "machineId": "m1", "type": "delete", "state": "succeeded", "error": null
+            });
+            if scheduled {
+                answer["scheduledAt"] = "2099-01-01T00:00:00Z".into();
+            }
+            mount(
+                &server,
+                "DELETE",
+                "/v1/machines/m1",
+                ResponseTemplate::new(202).set_body_json(&answer),
+            )
+            .await;
+            mount(&server, "GET", "/v1/operations/op1", op_done()).await;
+            let gone = delete(&client(&server), "m1", when).await.unwrap();
+            assert_eq!(gone, !scheduled);
+            let r = &server.received_requests().await.unwrap()[0];
+            assert_eq!(r.url.query(), query);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_leaves_its_line_by_its_entry_and_one_out_of_line_asks_nothing() {
+        for (extra, line, left) in [
+            (
+                serde_json::json!({"queue": {"id": "q1"}}),
+                "mac-queue/q1",
+                1,
+            ),
+            (
+                serde_json::json!({"queue": {"id": "gq_1"}}),
+                "gpu-queue/gq_1",
+                1,
+            ),
+            (serde_json::json!({}), "mac-queue/q1", 0),
+        ] {
+            let server = MockServer::start().await;
+            mount(
+                &server,
+                "GET",
+                "/v1/machines/m1",
+                ResponseTemplate::new(200).set_body_json(mac("stopped", extra)),
+            )
+            .await;
+            Mock::given(method("DELETE"))
+                .and(path(format!("/v1/{line}")))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(left)
+                .mount(&server)
+                .await;
+            leave_queue(&client(&server), "m1").await.unwrap();
+        }
+    }
+
+    /// A start leases a Mac, which costs money: no wake on the way to something else does it.
+    #[tokio::test]
+    async fn nothing_but_start_starts_a_stopped_mac() {
+        for (extra, want) in [
+            (serde_json::json!({}), SandboxError::MacStopped),
+            (
+                serde_json::json!({"queue": {"id": "q1"}}),
+                SandboxError::InLine,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount(
+                &server,
+                "GET",
+                "/v1/machines/m1",
+                ResponseTemplate::new(200).set_body_json(mac("stopped", extra)),
+            )
+            .await;
+            Mock::given(method("POST"))
+                .respond_with(accepted())
+                .expect(0)
+                .mount(&server)
+                .await;
+            let e = ensure_running(&client(&server), "m1").await.unwrap_err();
+            assert_eq!(e, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_gpu_sandbox_starts_in_line() {
+        for (queue, want) in [
+            (serde_json::json!(null), None),
+            (
+                serde_json::json!({"id": "gq_1"}),
+                Some(SandboxError::InLine),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let mut m = machine("stopped", false, serde_json::json!({}));
+            m["spec"]["gpus"] = 1.into();
+            m["spec"]["gpuType"] = "t4".into();
+            let found = ResponseTemplate::new(200).set_body_json(&m);
+            mount(&server, "GET", "/v1/machines/m1", found).await;
+            if want.is_none() {
+                m["state"] = "running".into();
+            }
+            m["queue"] = queue;
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/start"))
+                .and(body_json(
+                    serde_json::json!({"queue": {"maxWaitSeconds": 86400}}),
+                ))
+                .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                    "id": "op1", "machineId": "m1", "type": "start", "state": "succeeded",
+                    "error": null, "machine": m
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(ensure_running(&client(&server), "m1").await.err(), want);
+        }
     }
 
     #[tokio::test]
@@ -513,7 +830,7 @@ mod tests {
         )
         .await;
         exec_mock(&server, VERSION, "0.1.11\n", "", 0, 1).await;
-        exec_mock(&server, r#""cmd":"set -eu\nprobe="#, "", "", 0, 1).await;
+        exec_mock(&server, r##""cmd":"# T3 refresh\n"##, "", "", 0, 1).await;
         exec_mock(&server, SETUP, "", "", 0, 0).await;
         let d = resume(&client(&server), Ade::T3, "m1", "0.1.11")
             .await

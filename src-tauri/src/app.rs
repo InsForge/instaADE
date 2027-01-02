@@ -5,14 +5,14 @@
 //! modules, and reports every change through one emit callback. The Tauri glue stays in
 //! `lib.rs`, `commands.rs` and `tray.rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use url::Url;
 
@@ -21,7 +21,10 @@ use crate::ade::{
     Project, ProjectAsk, SessionShown, SshLogin,
 };
 use crate::agents::{self, Agent};
-use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
+use crate::api::{
+    Client, Credentials, MacBilling, Machine, MachineSpec, Me, Org, Os, Snapshot, StartRequest,
+    Template, WINDOWS_TEMPLATE,
+};
 use crate::auth::{self, Provider, Session};
 use crate::clipboard::SecretClipboard;
 use crate::connected::ConnectedStore;
@@ -31,10 +34,11 @@ use crate::github::{self, CommitsAs};
 use crate::mcp::{self, KeyStore, McpClient};
 use crate::old_app::OldAppView;
 use crate::repos::{self, Folder, RepoName, RepoView};
-use crate::sandbox::connect::{Connected, NewSandbox, Source, Step};
+use crate::sandbox::connect::{Connected, NewMac, NewSandbox, Source, Step};
+use crate::sandbox::lifecycle::When;
 use crate::sandbox::sync::{Decision, SyncOutcome};
 use crate::sandbox::view::{
-    self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template,
+    self, SandboxView, SizeChoice, SleepChoice, ViewState, is_linux_template, is_shown_template,
 };
 use crate::sandbox::{self, SandboxError, connect, lifecycle};
 use crate::settings::SettingsStore;
@@ -58,6 +62,13 @@ const REFRESH_RETRY: Duration = if cfg!(test) {
     Duration::from_millis(20)
 } else {
     Duration::from_secs(2)
+};
+/// A look for the user's own T3 that finds none looks once more this long after, since T3 and its
+/// tunnel need a moment once a sandbox starts.
+const OWN_T3_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(30)
 };
 /// The longest a quit waits to clear a copied secret.
 const QUIT_WAIT: Duration = Duration::from_secs(1);
@@ -243,6 +254,23 @@ pub struct OrgView {
 pub struct SnapshotView {
     pub id: String,
     pub name: String,
+    /// The one size a sandbox from it can have. None: any of the offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_size: Option<SizeChoice>,
+}
+
+impl From<&Snapshot> for SnapshotView {
+    fn from(s: &Snapshot) -> Self {
+        SnapshotView {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            only_size: s
+                .default_spec
+                .clone()
+                .filter(|_| s.size_locked)
+                .and_then(|spec| view::size_choices(&[spec]).pop()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -542,7 +570,14 @@ pub struct AppState {
     pub sandboxes: Vec<SandboxView>,
     pub sizes: Vec<SizeChoice>,
     pub sleep_choices: Vec<SleepChoice>,
+    /// The ready Linux snapshots. The macOS ones are in `mac`, the Windows ones in `windows`.
     pub snapshots: Vec<SnapshotView>,
+    /// The Macs a new sandbox can have. None: the server offers none.
+    pub mac: Option<view::MacOffer>,
+    /// The same for Windows.
+    pub windows: Option<WindowsOffer>,
+    /// The same for GPU sandboxes.
+    pub gpu: Option<view::GpuOffer>,
     pub mcp: McpStatus,
     pub progress: Option<ProgressView>,
     /// The old app (Instabox.app) left next to this one, offered to move to the Trash.
@@ -578,8 +613,12 @@ pub struct Data {
     /// Sandboxes whose ADE is newer than the desktop's: the app on this computer is behind.
     pub desktop_behind: HashSet<String>,
     /// Sandboxes the signed-in user paired a pairing ADE (T3) with from this computer. Only
-    /// these get commands without a user action. A link ADE (cmux) never adds one.
+    /// these get commands without a user action, besides the look for the user's own T3
+    /// (`Core::find_own_t3`). A link ADE (cmux) never adds one.
     pub connected: HashSet<String>,
+    /// The sandboxes the app looked for the user's own T3 on: the sandbox's revision then, and
+    /// whether it was there, once the look is done.
+    pub own_t3: HashMap<String, (Option<i64>, Option<bool>)>,
     /// The user `connected` was loaded for. `None` until the account is known.
     pub connected_user: Option<i64>,
     /// The hash of the probe an Open installed or found on each sandbox, per ADE
@@ -811,7 +850,15 @@ fn template_is_linux(templates: &[Template], id: &str) -> bool {
         .is_none_or(is_linux_template)
 }
 
-/// Machines of the selected org on a Linux template. An unknown template shows.
+/// A sandbox of this template shows in the list. An unknown template shows.
+fn template_shows(templates: &[Template], id: &str) -> bool {
+    templates
+        .iter()
+        .find(|t| t.id == id)
+        .is_none_or(is_shown_template)
+}
+
+/// Machines of the selected org on a Linux, macOS or Windows template. An unknown template shows.
 pub fn visible_machines<'a>(
     machines: &'a [Machine],
     templates: &[Template],
@@ -820,7 +867,7 @@ pub fn visible_machines<'a>(
     machines
         .iter()
         .filter(|m| org_id.is_none_or(|o| m.org_id == o))
-        .filter(|m| template_is_linux(templates, &m.template.id))
+        .filter(|m| template_shows(templates, &m.template.id))
         .collect()
 }
 
@@ -835,29 +882,81 @@ pub fn sandbox_views(d: &Data, org_id: Option<&str>, now: DateTime<Utc>) -> Vec<
             v.update_pending = d.update_pending.contains(&m.id);
             v.desktop_behind = d.desktop_behind.contains(&m.id);
             v.connected = d.connected.contains(&m.id);
+            v.own_t3 = if v.ades.contains(&Ade::T3) {
+                Some(false)
+            } else {
+                d.own_t3.get(&m.id).and_then(|(_, own)| *own)
+            };
             v
         })
         .collect()
 }
 
-/// Ready snapshots of a Linux template in the selected org. Unknown template or org shows.
+/// Ready snapshots in the selected org. Unknown org shows.
+fn ready_snapshots<'a>(snapshots: &'a [Snapshot], org_id: Option<&str>) -> Vec<&'a Snapshot> {
+    snapshots
+        .iter()
+        .filter(|s| s.status == "ready")
+        .filter(|s| match (&s.org_id, org_id) {
+            (Some(own), Some(sel)) => own == sel,
+            _ => true,
+        })
+        .collect()
+}
+
+/// What a new Windows sandbox can be.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsOffer {
+    /// False on the free plan: Windows needs Pro or higher.
+    pub allowed: bool,
+    pub sizes: Vec<SizeChoice>,
+    pub snapshots: Vec<SnapshotView>,
+    /// The Windows license of each vCPU, on top of vCPU and memory, when the API says.
+    pub license_vcpu_hour_usd: Option<f64>,
+}
+
+/// What the Windows template offers. None when the server has none to create from.
+fn windows_offer(d: &Data, org_id: Option<&str>, free: bool) -> Option<WindowsOffer> {
+    let t = d
+        .templates
+        .iter()
+        .find(|t| t.id == WINDOWS_TEMPLATE && t.creatable && !t.hidden)?;
+    let specs: Vec<MachineSpec> = t
+        .default_spec
+        .iter()
+        .chain(t.sizes.iter().flatten())
+        .map(|s| MachineSpec {
+            vcpus: s.vcpus,
+            mem_mib: s.mem_mib,
+            gpu: None,
+        })
+        .collect();
+    (!specs.is_empty()).then(|| WindowsOffer {
+        allowed: !free,
+        sizes: view::size_choices(&specs),
+        snapshots: ready_snapshots(&d.snapshots, org_id)
+            .into_iter()
+            .filter(|s| s.template.id == WINDOWS_TEMPLATE)
+            .map(SnapshotView::from)
+            .collect(),
+        license_vcpu_hour_usd: t.license_vcpu_hour_usd,
+    })
+}
+
+/// Ready snapshots of a Linux template in the selected org. Unknown template or org shows,
+/// except a macOS, Windows or GPU one, which their offers list.
 pub fn snapshot_views(
     snapshots: &[Snapshot],
     templates: &[Template],
     org_id: Option<&str>,
 ) -> Vec<SnapshotView> {
-    snapshots
-        .iter()
-        .filter(|s| s.status == "ready")
+    ready_snapshots(snapshots, org_id)
+        .into_iter()
+        .filter(|s| Os::of_template(&s.template.id) == Os::Linux)
+        .filter(|s| s.default_spec.as_ref().is_none_or(|d| d.gpu.is_none()))
         .filter(|s| template_is_linux(templates, &s.template.id))
-        .filter(|s| match (&s.org_id, org_id) {
-            (Some(own), Some(sel)) => own == sel,
-            _ => true,
-        })
-        .map(|s| SnapshotView {
-            id: s.id.clone(),
-            name: s.name.clone(),
-        })
+        .map(SnapshotView::from)
         .collect()
 }
 
@@ -875,7 +974,7 @@ pub fn sync_targets(d: &Data, ade: Ade) -> Vec<String> {
         .iter()
         .filter(|m| view::view_state(&m.state) == ViewState::Running)
         .filter(|m| d.connected.contains(&m.id))
-        .filter(|m| template_is_linux(&d.templates, &m.template.id))
+        .filter(|m| template_shows(&d.templates, &m.template.id))
         .filter(|m| action_ades(m).contains(&ade))
         .map(|m| m.id.clone())
         .collect()
@@ -1018,6 +1117,10 @@ impl AppState {
             .map(|(_, step)| *step);
         self.sandboxes = sandbox_views(d, org_id.as_deref(), now);
         self.snapshots = snapshot_views(&d.snapshots, &d.templates, org_id.as_deref());
+        let ready = ready_snapshots(&d.snapshots, org_id.as_deref());
+        self.mac = view::mac_offer(&d.templates, &ready, tier == "free");
+        self.gpu = view::gpu_offer(&d.templates, &ready, tier == "free");
+        self.windows = windows_offer(d, org_id.as_deref(), tier == "free");
         self.tier = tier;
         self.org_id = org_id;
     }
@@ -1305,6 +1408,21 @@ pub struct CreateArgs {
     pub auto_suspend_after_seconds: Option<i64>,
     /// The ADE to set up; None: a plain sandbox, with no ADE.
     pub ade: Option<Ade>,
+    /// Some: a macOS sandbox.
+    pub mac: Option<CreateMac>,
+    /// A Windows sandbox, also one from a snapshot.
+    pub windows: bool,
+    /// Some: a GPU sandbox, with this type and count (`GpuChoice::gpu`).
+    pub gpu: Option<String>,
+}
+
+/// What the user picks only for a macOS sandbox.
+#[derive(Clone, Deserialize)]
+pub struct CreateMac {
+    pub billing: MacBilling,
+    /// Environment variables, whose values can be secrets: they go into the create alone.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// What an account change puts in place of the current account.
@@ -1523,12 +1641,40 @@ struct SessionRun {
 
 /// Whether an error of an ADE's action is about that ADE: its app, its setup, its CLI, or an
 /// agent of it at work. Not one about the account, the plan, the sandbox's power (a wake that
-/// timed out) or the API and the connection, which an action of any ADE can get.
+/// timed out, a stopped Mac) or the API and the connection, which an action of any ADE can get.
 fn about_ade(e: &ErrorView) -> bool {
     matches!(
         e.kind,
-        ErrorKind::Other | ErrorKind::Setup | ErrorKind::AdeBusy
+        ErrorKind::Other | ErrorKind::Setup | ErrorKind::AdeBusy | ErrorKind::OwnT3
     )
+}
+
+/// Only T3 Code is set up on Windows sandboxes so far, and on Macs also the ADEs that run in a
+/// terminal. Paradev's host and Rex's server need systemd for the user, which most GPU sandboxes
+/// lack.
+fn runs_on(os: Os, gpu: bool, ade: Ade) -> Res<()> {
+    let runs = match os {
+        Os::Linux => !gpu || !matches!(ade, Ade::Paradev | Ade::Rex),
+        Os::Mac => matches!(ade, Ade::T3 | Ade::Herdr | Ade::Amp),
+        Os::Windows => ade == Ade::T3,
+    };
+    if runs {
+        Ok(())
+    } else {
+        Err(SandboxError::NotOn(os, ade).into())
+    }
+}
+
+/// A create's result with a Mac or GPU sandbox that waits in line (`InLine`) as made: it is in
+/// the list.
+fn made_or_waiting(
+    r: Result<String, SandboxError>,
+    id: Option<&str>,
+) -> Result<String, SandboxError> {
+    match (r, id) {
+        (Err(SandboxError::InLine), Some(id)) => Ok(id.to_string()),
+        (r, _) => r,
+    }
 }
 
 /// Why a link ADE's link did not open (`Core::open_link_in_app`): the opener's error with the
@@ -2472,9 +2618,68 @@ impl Core {
     /// SSH hosts in the background.
     pub async fn refresh_and_sync(self: &Arc<Self>, full: bool) {
         let gone = self.refresh_and_find_gone(full).await;
+        self.find_own_t3(|m| full && m.is_mac());
         if full {
             let core = self.clone();
             tokio::spawn(async move { core.renew_ssh_hosts(gone).await });
+        }
+    }
+
+    /// Looks in the background for the user's own T3 on the listed sandboxes that run without
+    /// one of InstaADE's. Each look is an exec, which can keep a sandbox awake, so a sandbox gets
+    /// one when it is first seen and each time it started since, and when `again` says so: a
+    /// Mac, which never sleeps by itself, on every full refresh. Only in the app
+    /// (`set_settings`).
+    fn find_own_t3(self: &Arc<Self>, again: impl Fn(&Machine) -> bool) {
+        if self.settings.get().is_none() {
+            return;
+        }
+        let due = self.signed_in_with(|i| {
+            let d = &i.data;
+            visible_machines(&d.machines, &d.templates, i.state.org_id.as_deref())
+                .into_iter()
+                .filter(|m| m.state == "running" && crate::orbs::role(&m.metadata).is_none())
+                .filter(|m| !view::marked_ades(&m.metadata).contains(&Ade::T3))
+                .filter(|m| again(m) || d.own_t3.get(&m.id).is_none_or(|l| l.0 != m.revision))
+                .map(|m| (m.id.clone(), m.revision))
+                .collect::<Vec<_>>()
+        });
+        let Ok((client, account, due)) = due else {
+            return;
+        };
+        if due.is_empty() {
+            return;
+        }
+        let noted = self.update_in(account, |i| {
+            for (id, revision) in &due {
+                i.data.own_t3.entry(id.clone()).or_default().0 = *revision;
+            }
+        });
+        if noted.is_none() {
+            return;
+        }
+        for (id, revision) in due {
+            let (core, client) = (self.clone(), client.clone());
+            tokio::spawn(async move {
+                let mut own = connect::own_t3(&client, &id).await;
+                if own != Some(true) {
+                    tokio::time::sleep(OWN_T3_RETRY).await;
+                    // An exec would wake a sandbox that went to sleep meanwhile.
+                    if !client
+                        .machine(&id)
+                        .await
+                        .is_ok_and(|m| m.state == "running")
+                    {
+                        return;
+                    }
+                    own = connect::own_t3(&client, &id).await;
+                }
+                let Some(own) = own else { return };
+                core.update_in(account, |i| {
+                    i.data.own_t3.insert(id, (revision, Some(own)));
+                    i.rebuild();
+                });
+            });
         }
     }
 
@@ -2866,6 +3071,30 @@ impl Core {
             .ok_or_else(unknown_ade)
     }
 
+    /// What sandbox `id` runs, as last listed.
+    fn os(&self, id: &str) -> Os {
+        let i = self.lock();
+        let m = i.data.machines.iter().find(|m| m.id == id);
+        m.map_or(Os::Linux, Machine::os)
+    }
+
+    /// Refuses an ADE that sandbox `id` cannot run, also one it is marked with.
+    fn can_have(&self, id: &str, ade: Ade) -> Res<()> {
+        runs_on(self.os(id), self.gpu(id).is_some(), ade)
+    }
+
+    /// The GPU part of sandbox `id`, as last listed.
+    fn gpu(&self, id: &str) -> Option<view::GpuView> {
+        let i = self.lock();
+        let s = i.state.sandboxes.iter().find(|s| s.id == id);
+        s.and_then(|s| s.gpu.clone())
+    }
+
+    /// Whether the server lets a Mac wait in line for a free one.
+    fn mac_queue(&self) -> bool {
+        self.lock().data.me.as_ref().is_some_and(|m| m.mac_queue)
+    }
+
     /// Creates a sandbox, and with an ADE sets it up and opens it, as Install does
     /// (`finish_connect`). With an ADE its error, when it is about the ADE (such as T3's proxy
     /// pairing), goes when the user switches the ADE (`ade_switched`).
@@ -2884,6 +3113,16 @@ impl Core {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
         };
+        let os = match &a.mac {
+            Some(_) => Os::Mac,
+            None if a.windows => Os::Windows,
+            None => Os::Linux,
+        };
+        if let Some(ade) = a.ade
+            && let Err(e) = runs_on(os, a.gpu.is_some(), ade)
+        {
+            return self.settle_in(account, Err(e));
+        }
         let version = match a.ade {
             Some(ade) => match self.desktop_version(ade).await {
                 Ok(v) => Some(v),
@@ -2905,13 +3144,23 @@ impl Core {
         };
         let req = NewSandbox {
             name: a.name,
-            source: a.snapshot_id.map_or(Source::Standard, Source::Snapshot),
+            source: match a.snapshot_id {
+                Some(id) => Source::Snapshot(id),
+                None if os == Os::Windows => Source::Windows,
+                None => Source::Standard,
+            },
             spec: MachineSpec {
                 vcpus: a.vcpus,
                 mem_mib: a.mem_mib,
+                gpu: None,
             },
             auto_suspend_after_seconds: a.auto_suspend_after_seconds,
             org_id,
+            mac: a.mac.map(|m| NewMac {
+                start: StartRequest::mac(Some(m.billing), self.mac_queue()),
+                env: m.env,
+            }),
+            gpu: a.gpu,
         };
         self.begin_progress("create", "creating", None, a.ade, account);
         // The new sandbox's id, once the create is accepted: the user may delete it while the
@@ -2927,11 +3176,18 @@ impl Core {
         let (Some(ade), Some(version)) = (a.ade, version) else {
             let r = connect::create(&client, &req, &progress).await;
             let id = made.get().map(String::as_str);
+            let r = made_or_waiting(r, id);
             let out = self.finish_create(r, id, account).await;
             return self.unless_deleted(account, id, out);
         };
         let r = connect::create_and_connect(&client, ade, &req, &version, &progress).await;
         let id = made.get().map(String::as_str);
+        if let (Err(SandboxError::InLine), Some(id)) = (&r, id) {
+            // It is in the list, in line for a Mac or GPU. The user connects the ADE once it runs.
+            return self
+                .finish_create(Ok(id.to_string()), Some(id), account)
+                .await;
+        }
         let out = self
             .finish_connect(ade, id, r, &version, account, in_app)
             .await;
@@ -2965,6 +3221,9 @@ impl Core {
             Ok(a) => a,
             Err(e) => return self.settle_in(account, Err(e)),
         };
+        if let Err(e) = self.can_have(id, ade) {
+            return self.settle_in(account, Err(e));
+        }
         let version = match self.desktop_version(ade).await {
             Ok(v) => v,
             Err(e) => return self.settle_in(account, Err(e)),
@@ -2976,6 +3235,11 @@ impl Core {
             Ok(v) => v,
             Err(e) => return self.settle_in(account, Err(e)),
         };
+        // The user saw that their own T3 runs there, and asks for a second one.
+        let second = self.lock().state.progress.as_ref().is_some_and(|p| {
+            p.machine_id.as_deref() == Some(id)
+                && p.error.as_ref().is_some_and(|e| e.kind == ErrorKind::OwnT3)
+        });
         self.begin_progress(
             "connect",
             "connecting",
@@ -2983,8 +3247,23 @@ impl Core {
             Some(ade),
             account,
         );
-        let r =
-            connect::connect_existing(&client, ade, id, &version, self.progress_cb(account)).await;
+        let progress = self.progress_cb(account);
+        let own = if ade == Ade::T3 && !second {
+            connect::refuse_own_t3(&client, id, &progress).await
+        } else {
+            Ok(())
+        };
+        if matches!(own, Err(crate::sandbox::SandboxError::OwnT3)) {
+            // The list says so too. Without a revision, its next refresh looks again.
+            self.update_in(account, |i| {
+                i.data.own_t3.insert(id.to_string(), (None, Some(true)));
+                i.rebuild();
+            });
+        }
+        let r = match own {
+            Ok(()) => connect::connect_existing(&client, ade, id, &version, progress).await,
+            Err(e) => Err(e),
+        };
         self.finish_connect(ade, Some(id), r, &version, account, in_app)
             .await
     }
@@ -3129,7 +3408,9 @@ impl Core {
             (ready, ade, ade.and_then(|a| i.sync_version(a)))
         });
         let (client, account, ade, version) = match snapshot {
-            Ok((client, account, (true, Some(ade), version))) => (client, account, ade, version),
+            Ok((client, account, (true, Some(ade), version))) if self.can_have(id, ade).is_ok() => {
+                (client, account, ade, version)
+            }
             // `open_in_ade` notes its error and turns it into Ok when the sandbox was deleted.
             _ => return self.connect_sandbox_now(id, asked).await,
         };
@@ -4235,6 +4516,9 @@ impl Core {
             }
             None => return self.settle_in(account, Err(unknown_ade())),
         };
+        if let Err(e) = self.can_have(id, ade) {
+            return self.settle_in(account, Err(e));
+        }
         if !has {
             return self.settle_in(
                 account,
@@ -5220,7 +5504,11 @@ impl Core {
         self.act(account, std::future::ready(r)).await
     }
 
+    /// Pauses the sandbox. A GPU sandbox that cannot pause stops.
     pub async fn pause(self: &Arc<Self>, id: &str) -> Res<()> {
+        if self.gpu(id).is_some_and(|g| g.stops) {
+            return self.stop_mac(id, false).await;
+        }
         let (client, account) = self.signed_in()?;
         self.act(account, async {
             lifecycle::pause(&client, id).await.map_err(ErrorView::from)
@@ -5229,7 +5517,8 @@ impl Core {
     }
 
     /// Wakes the sandbox. A connected one also gets its ADE brought in step with the desktop:
-    /// the one that keeps in step (T3), whatever other ADEs it has.
+    /// the one that keeps in step (T3), whatever other ADEs it has. With no GPU free, a GPU
+    /// sandbox waits in line, which is no error.
     pub async fn resume(self: &Arc<Self>, id: &str) -> Res<()> {
         // Only a sandbox connected from this computer, to an ADE this build knows, gets its
         // ADE synced after a resume.
@@ -5243,34 +5532,97 @@ impl Core {
         let r = async {
             match &sync {
                 Some((ade, v)) => {
-                    let o = lifecycle::resume(&client, *ade, id, v)
-                        .await
-                        .map_err(ErrorView::from)?;
+                    let o = lifecycle::resume(&client, *ade, id, v).await?;
                     if let Some(o) = o {
                         self.record_sync(id, v, Some(&o), account);
                     }
                     Ok(())
                 }
-                None => sandbox::ensure_running(&client, id)
-                    .await
-                    .map(|_| ())
-                    .map_err(ErrorView::from),
+                None => sandbox::ensure_running(&client, id).await.map(|_| ()),
+            }
+        };
+        let r = async {
+            match r.await {
+                Err(SandboxError::InLine) => Ok(()),
+                r => r.map_err(ErrorView::from),
             }
         };
         self.act(account, r).await
     }
 
-    /// Deletes the sandbox. A flow of it whose error comes meanwhile, such as an ADE's setup
-    /// whose connection the delete cuts, waits for the delete to end, and shows its error only
-    /// when the sandbox is still there (`deleted_here`).
-    pub async fn delete(self: &Arc<Self>, id: &str) -> Res<()> {
+    /// Starts a stopped Mac, paid as `billing` says (None: as before), then brings its ADE in
+    /// step, as `resume` does. With no Mac free it waits in line, which is no error.
+    pub async fn start_mac(self: &Arc<Self>, id: &str, billing: Option<MacBilling>) -> Res<()> {
         let (client, account) = self.signed_in()?;
+        let started = self
+            .act(account, async {
+                lifecycle::start_mac(&client, id, billing, self.mac_queue())
+                    .await
+                    .map_err(ErrorView::from)
+            })
+            .await?;
+        if started && self.account() == account {
+            return self.resume(id).await;
+        }
+        Ok(())
+    }
+
+    /// Stops a Mac; inside its 24-hour minimum at the end of it, unless `now`.
+    pub async fn stop_mac(self: &Arc<Self>, id: &str, now: bool) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        self.act(account, async {
+            lifecycle::stop_mac(&client, id, now)
+                .await
+                .map_err(ErrorView::from)
+        })
+        .await
+    }
+
+    /// Cancels a Mac's stop or delete that waits for the end of its 24-hour minimum.
+    pub async fn cancel_scheduled(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        self.act(account, async {
+            lifecycle::cancel_scheduled(&client, id)
+                .await
+                .map_err(ErrorView::from)
+        })
+        .await
+    }
+
+    /// Takes a Mac or GPU sandbox out of the line for a free one.
+    pub async fn leave_queue(self: &Arc<Self>, id: &str) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        self.act(account, async {
+            lifecycle::leave_queue(&client, id)
+                .await
+                .map_err(ErrorView::from)
+        })
+        .await
+    }
+
+    /// Deletes the sandbox now (`delete_when`).
+    pub async fn delete(self: &Arc<Self>, id: &str) -> Res<()> {
+        self.delete_when(id, When::Now).await
+    }
+
+    /// Deletes the sandbox. A delete scheduled for the end of a Mac's minimum leaves it in the
+    /// list, with all the app knows of it. A flow of it whose error comes meanwhile, such as an
+    /// ADE's setup whose connection the delete cuts, waits for the delete to end, and shows its
+    /// error only when the sandbox is still there (`deleted_here`).
+    pub async fn delete_when(self: &Arc<Self>, id: &str, when: When) -> Res<()> {
+        let (client, account) = self.signed_in()?;
+        // Only a Mac has a minimum to skip: any other sandbox keeps the plain delete.
+        let when = if self.os(id) == Os::Mac {
+            when
+        } else {
+            When::MinimumEnd
+        };
         self.update_in(account, |i| {
             *i.data.deleting.entry(id.to_string()).or_default() += 1;
         });
         let r = self
             .act(account, async {
-                lifecycle::delete(&client, id)
+                lifecycle::delete(&client, id, when)
                     .await
                     .map_err(ErrorView::from)
             })
@@ -5282,13 +5634,13 @@ impl Core {
                     i.data.deleting.remove(id);
                 }
             }
-            if r.is_ok() {
+            if r == Ok(true) {
                 i.data.deleted.insert(id.to_string());
             }
         });
         // The flows that wait for it look again.
         self.deletes_ended.send_modify(|n| *n = n.wrapping_add(1));
-        if r.is_ok() {
+        if r == Ok(true) {
             self.update_in(account, |i| {
                 i.data.ade_versions.remove(id);
                 i.data.update_pending.remove(id);
@@ -5321,7 +5673,7 @@ impl Core {
                 )),
             }
         }
-        r
+        r.map(|_| ())
     }
 
     pub async fn resize(self: &Arc<Self>, id: &str, vcpus: u32, mem_mib: u32) -> Res<()> {
@@ -5366,6 +5718,7 @@ impl Core {
                 .map(|s| crate::api::MachineSpec {
                     vcpus: s.vcpus,
                     mem_mib: s.mem_mib,
+                    gpu: None,
                 })
                 .collect::<Vec<_>>();
             (i.state.org_id.clone(), i.state.orbs.allowed, sizes)
@@ -5644,14 +5997,16 @@ impl Core {
     }
 
     /// Whether `agent` is signed in on the sandbox. One status exec, and only when the
-    /// sandbox is running: a sleeping sandbox answers false without being woken.
+    /// sandbox is running: a sleeping sandbox is not woken. An error when there is no answer.
     pub async fn agent_status(&self, id: &str, agent: Agent) -> Res<bool> {
         let client = self.client()?;
         let machine = client.machine(id).await.map_err(ErrorView::from)?;
         if machine.state != "running" {
-            return Ok(false);
+            return Err(ErrorView::other("The sandbox is not running"));
         }
-        Ok(agents::signed_in(&client, id, agent).await)
+        agents::signed_in(&client, id, agent, machine.os())
+            .await
+            .map_err(|e| ErrorView::from_anyhow(&e))
     }
 
     // ---- GitHub ----
@@ -5665,9 +6020,11 @@ impl Core {
 
     /// Checks GitHub on sandbox `id` once, when it runs: when its details open. One exec
     /// (`github::status`), never on a timer. A sandbox that does not run, a sign-in that runs
-    /// or a check that fails leaves what the app knows as it is.
+    /// or a check that fails leaves what the app knows as it is. The details also show whether
+    /// the user's own T3 runs there, so it looks for that again (`find_own_t3`).
     pub async fn github_status(self: &Arc<Self>, id: &str) -> Res<()> {
         let (client, account) = self.signed_in()?;
+        self.find_own_t3(|m| m.id == id);
         self.check_github(&client, id, account, false).await;
         Ok(())
     }
@@ -6353,6 +6710,7 @@ mod tests {
         MachineSpec {
             vcpus: v,
             mem_mib: m,
+            gpu: None,
         }
     }
 
@@ -6371,6 +6729,7 @@ mod tests {
             fixed_auto_suspend_seconds: None,
             idle_choices_seconds: vec![300, 900, 1800],
             always_on_allowed: false,
+            mac_queue: false,
         }
     }
 
@@ -6393,7 +6752,53 @@ mod tests {
             hidden: false,
             creatable: true,
             latest: true,
+            ..Default::default()
         }
+    }
+
+    /// The Windows template as the API sends it.
+    fn windows_template() -> Template {
+        serde_json::from_value(serde_json::json!({
+            "id": "windows", "os": "windows", "pool": "win-velia", "creatable": true, "latest": true,
+            "defaultSpec": {"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 64},
+            "sizes": [{"vcpus": 8, "memMiB": 16384}, {"vcpus": 16, "memMiB": 32768}],
+            "licenseVCPUHourUSD": 0.04,
+        }))
+        .unwrap()
+    }
+
+    /// A GPU template as the API sends it.
+    fn gpu_template() -> Template {
+        serde_json::from_value(serde_json::json!({
+            "id": "gpu", "os": "linux", "gpu": true, "creatable": true, "latest": true,
+            "defaultSpec": {"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 20},
+            "gpuTypes": [{
+                "type": "t4", "model": "Tesla T4", "memGiB": 16, "hourUSD": 0.49, "default": true,
+                "sizes": [{"vcpus": 7, "memMiB": 24576, "persistentDiskGiB": 200}],
+                "maxPerMachine": 2, "counts": [1, 2], "queued": 0,
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// Two T4.
+    fn gpu_spec() -> MachineSpec {
+        serde_json::from_value(serde_json::json!({
+            "vcpus": 14, "memMiB": 49152, "gpus": 2, "gpuType": "t4"
+        }))
+        .unwrap()
+    }
+
+    /// The macOS template as the API sends it.
+    fn mac_template() -> Template {
+        serde_json::from_value(serde_json::json!({
+            "id": "macos", "os": "macos", "pool": "mac", "creatable": true, "latest": true,
+            "defaultSpec": {"vcpus": 12, "memMiB": 24576, "persistentDiskGiB": 256},
+            "sizes": [{"vcpus": 6, "memMiB": 12288, "persistentDiskGiB": 128}],
+            "minimumLease": {"hours": 24, "hourUSD": 0.5, "minimumUSD": 12, "minuteUSD": 0.04},
+            "halfLease": {"hours": 24, "hourUSD": 0.25, "minimumUSD": 6, "minuteUSD": 0.02, "half": true},
+        }))
+        .unwrap()
     }
 
     fn machine(id: &str, org: &str, tpl: &str, state: &str, connected: bool) -> Machine {
@@ -6418,6 +6823,7 @@ mod tests {
             org_id: org.into(),
             free: false,
             operation_id: None,
+            mac: Default::default(),
         }
     }
 
@@ -6431,13 +6837,13 @@ mod tests {
             templates: vec![
                 template("agent-browser", None, None),
                 template("mac", Some("macos"), None),
-                template("gpu", None, Some("gpu")),
+                template("pooled", None, Some("pool")),
             ],
             machines: vec![
                 machine("a", "org-me", "agent-browser", "running", true),
                 machine("b", "org-team", "agent-browser", "running", true),
                 machine("c", "org-me", "mac", "running", false),
-                machine("d", "org-me", "gpu", "suspended", false),
+                machine("d", "org-me", "pooled", "suspended", false),
                 machine("e", "org-me", "agent-browser", "suspended", true),
                 machine("f", "org-me", "agent-browser", "running", false),
                 machine("g", "org-me", "custom-unknown", "running", false),
@@ -6451,6 +6857,7 @@ mod tests {
             ade_versions: HashMap::from([("a".to_string(), "0.1.10".to_string())]),
             update_pending: HashSet::from(["e".to_string()]),
             desktop_behind: HashSet::from(["g".to_string()]),
+            own_t3: HashMap::new(),
             connected: HashSet::from(["a".to_string(), "b".to_string(), "e".to_string()]),
             connected_user: Some(7),
             open_probes: HashMap::new(),
@@ -6477,6 +6884,8 @@ mod tests {
             template: TemplateRef { id: tpl.into() },
             status: status.into(),
             org_id: org.map(str::to_string),
+            default_spec: None,
+            size_locked: false,
         }
     }
 
@@ -6494,6 +6903,40 @@ mod tests {
         d.machines[4]
             .metadata
             .insert("instabox-ades".into(), "t3,cmux".into());
+        // A Mac inside its 24-hour minimum, and what a new one costs.
+        d.templates.push(mac_template());
+        let mut mac = machine("m", "org-me", "macos", "running", false);
+        mac.spec = spec(12, 24576);
+        mac.auto_suspend_after_seconds = None;
+        mac.mac.lease = Some(crate::api::MacLease {
+            charge_until: Some(now() + chrono::Duration::hours(5)),
+            hour_usd: Some(0.5),
+            minute_usd: None,
+        });
+        d.machines.push(mac);
+        d.snapshots.push(snap("s5", "ready", "macos", None));
+        d.templates.push(windows_template());
+        let mut win = machine("w", "org-me", "windows", "running", false);
+        win.spec = spec(8, 16384);
+        d.machines.push(win);
+        d.snapshots.push(Snapshot {
+            default_spec: Some(spec(8, 16384)),
+            size_locked: true,
+            ..snap("s6", "ready", "windows", None)
+        });
+        // A GPU sandbox in line for its GPUs.
+        d.templates.push(gpu_template());
+        let mut gpu = machine("x", "org-me", "gpu", "stopped", false);
+        gpu.spec = gpu_spec();
+        gpu.mac.queue = Some(crate::api::MacQueue {
+            id: "gq_1".into(),
+            state: "queued".into(),
+            position: Some(2),
+        });
+        d.machines.push(gpu);
+        let mut from_gpu = snap("s7", "ready", "gpu", None);
+        from_gpu.default_spec = Some(gpu_spec());
+        d.snapshots.push(from_gpu);
         let mut s = AppState::default();
         s.apply(&d, now());
         s.signed_in = true;
@@ -6616,6 +7059,9 @@ mod tests {
             "sizes",
             "sleepChoices",
             "snapshots",
+            "mac",
+            "windows",
+            "gpu",
             "mcp",
             "progress",
             "oldApp",
@@ -7537,6 +7983,72 @@ mod tests {
         });
         core.delete("m1").await.unwrap();
         assert_eq!(core.state().progress, None);
+    }
+
+    #[tokio::test]
+    async fn a_gpu_sandbox_that_cannot_pause_stops_and_one_in_line_resumed() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let base = Url::parse(&server.uri()).unwrap();
+        let m = |state: &str, queue: serde_json::Value| {
+            serde_json::json!({
+                "id": "m1", "name": "n", "state": state, "orgId": "org-me",
+                "metadata": {"instabox-ades": "paradev,amp"},
+                "template": {"id": "gpu-metal"}, "queue": queue,
+                "spec": {"vcpus": 12, "memMiB": 24576, "gpus": 1, "gpuType": "rtx4090"}
+            })
+        };
+        let none = serde_json::Value::Null;
+        let running = m("running", none.clone());
+        let listed = serde_json::json!({"machines": [running], "nextCursor": null});
+        let op = |machine| {
+            serde_json::json!({
+                "id": "op1", "machineId": "m1", "type": "stop", "state": "succeeded",
+                "machine": machine
+            })
+        };
+        let queued = m("stopped", serde_json::json!({"id": "gq_1"}));
+        for (verb, at, status, body, times) in [
+            ("GET", "/v1/machines", 200, listed, 1..),
+            (
+                "GET",
+                "/v1/machines/m1",
+                200,
+                m("stopped", none.clone()),
+                1..,
+            ),
+            (
+                "POST",
+                "/v1/machines/m1/stop",
+                202,
+                op(m("stopped", none)),
+                1..,
+            ),
+            ("POST", "/v1/machines/m1/start", 202, op(queued), 1..),
+        ] {
+            Mock::given(method(verb))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(times)
+                .mount(&server)
+                .await;
+        }
+        let core = launching_core(&base, &Arc::default());
+        sign_in_as(&core, &base, 1);
+        core.update(|i| {
+            i.data.machines = vec![serde_json::from_value(running).unwrap()];
+            i.rebuild();
+        });
+        core.pause("m1").await.unwrap();
+        core.resume("m1").await.unwrap();
+        assert_eq!(core.state().error, None);
+        // Marked with Paradev elsewhere, it still does not open there, and does not wake for it.
+        let asked = server.received_requests().await.unwrap().len();
+        let e = core.open_in_ade("m1", Some(Ade::Paradev)).await;
+        let text = "Paradev is not available on GPU sandboxes yet";
+        assert_eq!(e.unwrap_err().message, text);
+        assert_eq!(server.received_requests().await.unwrap().len(), asked);
     }
 
     #[test]
@@ -9281,6 +9793,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ade_that_does_not_run_on_a_system_makes_none() {
+        let (server, base) = cmux_server(serde_json::json!({})).await;
+        let (core, _) = core_full(
+            base.clone(),
+            Arc::new(MemoryKeyStore::default()),
+            Arc::new(MemorySshStore::default()),
+            PathBuf::from("/nonexistent"),
+        );
+        sign_in_as(&core, &base, 7);
+        let mac = CreateMac {
+            billing: MacBilling::PerMinute,
+            env: BTreeMap::new(),
+        };
+        let gpu = Some("t4".to_string());
+        for (mac, gpu, ade, on) in [
+            (Some(mac), None, Ade::Cmux, "Macs"),
+            (None, None, Ade::Cmux, "Windows"),
+            (None, gpu.clone(), Ade::Paradev, "GPU sandboxes"),
+            (None, gpu, Ade::Rex, "GPU sandboxes"),
+        ] {
+            let e = core
+                .create_sandbox(CreateArgs {
+                    name: "new-1".into(),
+                    snapshot_id: None,
+                    vcpus: 6,
+                    mem_mib: 12288,
+                    auto_suspend_after_seconds: None,
+                    ade: Some(ade),
+                    windows: mac.is_none() && gpu.is_none(),
+                    gpu,
+                    mac,
+                })
+                .await
+                .unwrap_err();
+            let name = ade.name();
+            assert_eq!(e.message, format!("{name} is not available on {on} yet"));
+        }
+        let r = requests(&server).await;
+        assert!(!r.contains(&"POST /v1/machines".to_string()), "{r:?}");
+        assert!(runs_on(Os::Linux, true, Ade::Cmux).is_ok());
+        assert!(runs_on(Os::Linux, false, Ade::Paradev).is_ok());
+        // Nor does one open on a Mac that is marked with it.
+        let mut mac = machine("m1", "org-me", "macos", "running", false);
+        mac.metadata
+            .insert("instabox-ades".into(), "cmux,rex".into());
+        core.update(|i| i.data.machines = vec![mac]);
+        let e = core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap_err();
+        assert_eq!(e.message, "cmux is not available on Macs yet");
+        let e = core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap_err();
+        assert_eq!(e.message, "Rex is not available on Macs yet");
+        for ade in [Ade::T3, Ade::Herdr, Ade::Amp] {
+            assert!(core.can_have("m1", ade).is_ok(), "{ade:?}");
+        }
+        assert_eq!(requests(&server).await, r);
+    }
+
+    #[tokio::test]
     async fn a_plain_create_sets_no_ade_up_and_opens_nothing() {
         let (server, base) = cmux_server(serde_json::json!({})).await;
         let (core, opened) = core_full(
@@ -9297,6 +9866,9 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: None,
+            mac: None,
+            windows: false,
+            gpu: None,
         })
         .await
         .unwrap();
@@ -9376,6 +9948,212 @@ mod tests {
         assert!(execs.iter().any(|e| e.contains("v=0.1.11")), "T3 setup ran");
     }
 
+    /// The list finds the user's own T3 by itself: with one exec each time the sandbox starts, and
+    /// on every full refresh of a Mac. A sandbox that sleeps, or that InstaADE set T3 up on, and
+    /// one of Amp orbs get none.
+    #[tokio::test]
+    async fn the_list_finds_the_users_own_t3_without_polling_for_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": "own\n", "stderr": "", "exitCode": 0}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let base: Url = server.uri().parse().unwrap();
+        let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+        core.set_settings(Arc::new(crate::settings::MemorySettings::default()));
+        sign_in_as(&core, &base, 7);
+        let list = |m: &Machine| {
+            core.update(|i| {
+                i.data.machines = vec![m.clone()];
+                i.rebuild();
+            });
+        };
+        let looks = async |again: bool| {
+            core.find_own_t3(|_| again);
+            tokio::time::sleep(OWN_T3_RETRY * 10).await;
+            server.received_requests().await.unwrap().len()
+        };
+        let mut m = machine("m1", "org-me", "agent-browser", "running", false);
+        m.metadata.clear();
+        m.revision = Some(1);
+        for (key, value) in [
+            ("instabox-ades", "t3"),
+            (crate::orbs::ROLE_KEY, crate::orbs::ROLE_ORB),
+        ] {
+            let mut other = m.clone();
+            other.metadata.insert(key.into(), value.into());
+            list(&other);
+            assert_eq!(looks(true).await, 0, "{key}");
+        }
+        let mut asleep = m.clone();
+        asleep.state = "suspended".into();
+        list(&asleep);
+        assert_eq!(looks(true).await, 0, "asleep");
+
+        list(&m);
+        assert_eq!(looks(false).await, 1);
+        assert_eq!(core.state().sandboxes[0].own_t3, Some(true));
+        assert_eq!(looks(false).await, 1, "no second look");
+        assert_eq!(looks(true).await, 2, "a Mac, or its details opened");
+        asleep.revision = Some(2);
+        list(&asleep);
+        assert_eq!(
+            core.state().sandboxes[0].own_t3,
+            Some(true),
+            "also while it sleeps"
+        );
+        m.revision = Some(3);
+        list(&m);
+        assert_eq!(looks(false).await, 3, "it started again");
+    }
+
+    /// What looks again at a sandbox that had its look: its details, and a Mac's full refresh.
+    #[tokio::test]
+    async fn details_and_a_macs_full_refresh_look_for_the_users_own_t3_again() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (template, full) in [(crate::api::MAC_TEMPLATE, 2), ("agent-browser", 1)] {
+            let server = MockServer::start().await;
+            let m = serde_json::json!({
+                "id": "m1", "name": "dev", "state": "running", "revision": 1, "orgId": "org-me",
+                "template": {"id": template}, "spec": {"vcpus": 2, "memMiB": 4096}
+            });
+            Mock::given(method("GET"))
+                .and(path("/v1/machines"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"machines": [m], "nextCursor": null})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains("connectTunnel"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": "own\n", "stderr": "", "exitCode": 0}),
+                ))
+                .mount(&server)
+                .await;
+            let base: Url = server.uri().parse().unwrap();
+            let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+            core.set_settings(Arc::new(crate::settings::MemorySettings::default()));
+            sign_in_as(&core, &base, 7);
+            let looks = async || {
+                tokio::time::sleep(OWN_T3_RETRY * 10).await;
+                let reqs = server.received_requests().await.unwrap();
+                reqs.iter()
+                    .filter(|r| String::from_utf8_lossy(&r.body).contains("connectTunnel"))
+                    .count()
+            };
+            core.refresh_and_sync(false).await;
+            core.refresh_and_sync(false).await;
+            assert_eq!(looks().await, 1, "{template}");
+            core.refresh_and_sync(true).await;
+            assert_eq!(looks().await, full, "{template}");
+            let _ = core.github_status("m1").await;
+            assert_eq!(looks().await, full + 1, "{template}");
+        }
+    }
+
+    /// T3 and its tunnel need a moment once a sandbox starts: a look that finds none looks once
+    /// more, and not when the sandbox went to sleep meanwhile.
+    #[tokio::test]
+    async fn a_look_for_the_users_own_t3_that_finds_none_looks_once_more() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (state, found) in [("running", Some(true)), ("suspended", None)] {
+            let server = MockServer::start().await;
+            for (stdout, times) in [("", Some(1)), ("own\n", None)] {
+                let m = Mock::given(method("POST"))
+                    .and(path("/v1/machines/m1/exec"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"stdout": stdout, "stderr": "", "exitCode": 0}),
+                    ));
+                match times {
+                    Some(n) => m.up_to_n_times(n).mount(&server).await,
+                    None => m.mount(&server).await,
+                }
+            }
+            Mock::given(method("GET"))
+                .and(path("/v1/machines/m1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "m1", "name": "dev", "state": state,
+                    "template": {"id": "agent-browser"}, "spec": {"vcpus": 2, "memMiB": 4096}
+                })))
+                .mount(&server)
+                .await;
+            let base: Url = server.uri().parse().unwrap();
+            let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+            core.set_settings(Arc::new(crate::settings::MemorySettings::default()));
+            sign_in_as(&core, &base, 7);
+            let mut m = machine("m1", "org-me", "agent-browser", "running", false);
+            m.metadata.clear();
+            core.update(|i| {
+                i.data.machines = vec![m];
+                i.rebuild();
+            });
+            core.find_own_t3(|_| false);
+            tokio::time::sleep(OWN_T3_RETRY * 10).await;
+            assert_eq!(core.state().sandboxes[0].own_t3, found, "{state}");
+        }
+    }
+
+    /// The user's own T3 runs on the sandbox: Connect says so and sets nothing up, and only a
+    /// second Connect adds another. A sandbox InstaADE set T3 up on is never looked at.
+    #[tokio::test]
+    async fn connect_finds_the_users_own_t3_before_it_adds_another() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        for marked in [false, true] {
+            let mark = if marked {
+                serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})
+            } else {
+                serde_json::json!({})
+            };
+            let (server, base) = cmux_server(mark).await;
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains("connectTunnel"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": "own\n", "stderr": "", "exitCode": 0}),
+                ))
+                .with_priority(1)
+                .expect(u64::from(!marked))
+                .mount(&server)
+                .await;
+            let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+            sign_in_as(&core, &base, 7);
+            core.update(|i| i.state.set_desktop(Ade::T3, Some("0.1.11".into())));
+            core.refresh(false).await;
+            let setups = async || {
+                let reqs = server.received_requests().await.unwrap();
+                reqs.iter()
+                    .filter(|r| String::from_utf8_lossy(&r.body).contains("v=0.1.11"))
+                    .count()
+            };
+            if !marked {
+                let e = core.connect_sandbox("m1", Some(Ade::T3)).await.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::OwnT3);
+                assert_eq!(core.state().progress.unwrap().error, Some(e));
+                assert_eq!(setups().await, 0, "nothing set up");
+                assert_eq!(
+                    core.state().sandboxes[0].own_t3,
+                    Some(true),
+                    "the list shows it"
+                );
+            }
+            let _ = core.connect_sandbox("m1", Some(Ade::T3)).await;
+            assert_eq!(setups().await, 1);
+        }
+    }
+
     #[tokio::test]
     async fn open_in_t3_of_a_connected_sandbox_pairs_again_on_every_open() {
         use wiremock::matchers::{body_string_contains, method, path};
@@ -9439,7 +10217,7 @@ mod tests {
         assert!(
             !execs
                 .iter()
-                .any(|e| e.contains(r#""cmd":"set -eu\nprobe="#)),
+                .any(|e| e.contains(r##""cmd":"# T3 refresh\n"##)),
             "no refresh of a current setup"
         );
         assert!(
@@ -9470,7 +10248,7 @@ mod tests {
         // The refresh first: its comments name `t3 pair` too.
         for (priority, cmd, stdout, code, stderr) in [
             (1, "t3 --version", found, 0, ""),
-            (1, r#""cmd":"set -eu\nprobe="#, "", code, stderr),
+            (1, r##""cmd":"# T3 refresh\n"##, "", code, stderr),
             (2, "t3 pair", "Token: abc123\n", 0, ""),
         ] {
             Mock::given(method("POST"))
@@ -9604,7 +10382,7 @@ mod tests {
             cmux_server(serde_json::json!({"instabox-bridge": "t3", "instabox-ades": "t3"})).await;
         for (cmd, stdout, code, stderr) in [
             ("t3 --version", "t3 v0.1.13\n", 0, ""),
-            (r#""cmd":"set -eu\nprobe="#, "", code, stderr),
+            (r##""cmd":"# T3 refresh\n"##, "", code, stderr),
         ] {
             Mock::given(method("POST"))
                 .and(path("/v1/machines/m1/exec"))
@@ -9651,7 +10429,7 @@ mod tests {
     #[tokio::test]
     async fn pair_again_through_the_t3_proxy_brings_an_old_setup_up_to_date_first() {
         let refresh = |r: &wiremock::Request| {
-            String::from_utf8_lossy(&r.body).contains(r#""cmd":"set -eu\nprobe="#)
+            String::from_utf8_lossy(&r.body).contains(r##""cmd":"# T3 refresh\n"##)
         };
         let publish = |r: &wiremock::Request| r.url.path().ends_with("/ports");
         // T3 busy: the established busy error, and the proxy is not asked to pair.
@@ -9870,6 +10648,9 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::T3),
+                mac: None,
+                windows: false,
+                gpu: None,
             })
             .await
             .unwrap_err();
@@ -10912,6 +11693,8 @@ mod tests {
             ErrorView::from(SandboxError::Cooldown { minutes: 5 }),
             ErrorView::from(SandboxError::Timeout),
             ErrorView::from(SandboxError::FreeLimit),
+            ErrorView::from(SandboxError::MacStopped),
+            ErrorView::from(SandboxError::InLine),
         ] {
             let r = p.core.settle_in(account, Err::<(), _>(kept.clone()));
             p.core.note_ade_error(account, &r);
@@ -12551,6 +13334,9 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: Some(Ade::Herdr),
+            mac: None,
+            windows: false,
+            gpu: None,
         })
         .await
         .unwrap();
@@ -13012,6 +13798,9 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: Some(Ade::Amp),
+            mac: None,
+            windows: false,
+            gpu: None,
         })
         .await
         .unwrap();
@@ -13482,6 +14271,9 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Herdr),
+                mac: None,
+                windows: false,
+                gpu: None,
             })
             .await
             .unwrap_err();
@@ -14244,8 +15036,8 @@ mod tests {
             .await;
         let (core, store, keys, ssh, signed_out) = core_with_session(&server.uri(), tokens());
         let before = core.account();
-        // The command turns the failed exec into "not signed in" and settles nothing.
-        assert_eq!(core.agent_status("m1", Agent::Codex).await, Ok(false));
+        // The command only returns the failed exec and settles nothing.
+        assert!(core.agent_status("m1", Agent::Codex).await.is_err());
         assert_account_ended(&core, before, (&store, &keys, &ssh), &signed_out).await;
     }
 
@@ -14571,6 +15363,9 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Orca),
+                mac: None,
+                windows: false,
+                gpu: None,
             })
             .await
             .unwrap();
@@ -15022,6 +15817,9 @@ mod tests {
                     mem_mib: 4096,
                     auto_suspend_after_seconds: Some(1800),
                     ade: Some(Ade::Orca),
+                    mac: None,
+                    windows: false,
+                    gpu: None,
                 })
                 .await
                 .unwrap_err();
@@ -15632,6 +16430,9 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Paseo),
+                mac: None,
+                windows: false,
+                gpu: None,
             })
             .await
             .unwrap();
@@ -15892,6 +16693,9 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Paseo),
+                mac: None,
+                windows: false,
+                gpu: None,
             })
             .await
         })
@@ -17209,6 +18013,9 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Orca),
+                mac: None,
+                windows: false,
+                gpu: None,
             })
             .await
             .unwrap();

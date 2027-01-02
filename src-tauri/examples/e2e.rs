@@ -20,6 +20,7 @@ use instabox_bridge_lib::app::api_base;
 use instabox_bridge_lib::auth::{MemoryStore, Session};
 use instabox_bridge_lib::sandbox::connect::{self, NewSandbox, Source, Step};
 use instabox_bridge_lib::sandbox::lifecycle;
+use instabox_bridge_lib::sandbox::lifecycle::When;
 use instabox_bridge_lib::sandbox::sync::Decision;
 use instabox_bridge_lib::sandbox::view::view;
 use instabox_bridge_lib::ssh::{self, MemorySshStore};
@@ -30,10 +31,12 @@ const DEFAULT_NAME: &str = "bridge-e2e-1";
 const START: MachineSpec = MachineSpec {
     vcpus: 2,
     mem_mib: 4096,
+    gpu: None,
 };
 const RESIZED: MachineSpec = MachineSpec {
     vcpus: 4,
     mem_mib: 8192,
+    gpu: None,
 };
 const START_SLEEP: i64 = 600;
 const NEW_SLEEP: i64 = 900;
@@ -199,7 +202,13 @@ async fn remove_leftovers(client: &Client, org: &str, when: &str) -> Result<Vec<
                 continue;
             }
             println!("cleanup {when}: deleting {} ({})", m.name, m.state);
-            if let Err(e) = lifecycle::delete(client, &m.id).await {
+            // A Mac in its 24-hour minimum would stay listed until that ends.
+            let at = if m.is_mac() {
+                When::Now
+            } else {
+                When::MinimumEnd
+            };
+            if let Err(e) = lifecycle::delete(client, &m.id, at).await {
                 println!("cleanup {when}: delete {} failed: {e}", m.name);
             }
         }
@@ -254,6 +263,8 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
         spec: START,
         auto_suspend_after_seconds: Some(START_SLEEP),
         org_id: None,
+        mac: None,
+        gpu: None,
     };
     let t = Instant::now();
     let label = format!("create_and_connect Standard {sandbox}");
@@ -416,7 +427,11 @@ async fn run(client: Client, c: Arc<Checks>, sandbox: String) -> Result<(), Stri
     // 8. Delete.
     let t = Instant::now();
     let name = "lifecycle::delete";
-    c.must(name, t, lifecycle::delete(&client, &id).await)?;
+    c.must(
+        name,
+        t,
+        lifecycle::delete(&client, &id, When::MinimumEnd).await,
+    )?;
     let took = t.elapsed();
     let list = c.must(name, t, client.machines().await)?;
     let still = list.iter().find(|m| m.id == id);

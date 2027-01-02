@@ -1,6 +1,6 @@
 import { invoke as nativeInvoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AdeId, AppState, ErrorView, GitHubRepo } from "./types";
+import type { AdeId, AppState, ErrorView, GitHubRepo, MacBilling } from "./types";
 
 /** `bun run dev` in a browser: sample data from preview.ts, never the native app. */
 export const isBrowserPreview = import.meta.env.DEV && !isTauri();
@@ -31,6 +31,11 @@ export const createSandbox = (a: {
   autoSuspendAfterSeconds?: number;
   /** The ADE to set up; none: a plain sandbox. */
   ade?: AdeId;
+  /** A macOS sandbox: how it is paid, and its environment variables. None for any other. */
+  mac?: { billing: MacBilling; env: Record<string, string> };
+  windows?: boolean;
+  /** A GPU sandbox: a `gpu` of the offer's choices. */
+  gpu?: string;
 }) => invoke<void>("create_sandbox", a);
 /** Sets the ADE up on the sandbox, then opens it. What the user does next in the ADE, if anything, goes in state.nextSteps. */
 export const connectSandbox = (id: string, ade: AdeId) => invoke<void>("connect_sandbox", { id, ade });
@@ -56,6 +61,16 @@ export const pairAgain = (id: string) => invoke<void>("pair_again", { id, ade: "
 export const copyT3PairingLink = (id: string) => invoke<void>("copy_t3_pairing_link", { id });
 export const pause = (id: string) => invoke<void>("pause", { id });
 export const resume = (id: string) => invoke<void>("resume", { id });
+/** Starts a stopped Mac. billing: how this start is paid, when the Mac must be told (needsBilling). */
+export const startMac = (id: string, billing?: MacBilling) => invoke<void>("start_mac", { id, billing });
+/** Stops a Mac: now, or at the end of its 24-hour minimum. */
+export const stopMac = (id: string, now: boolean) => invoke<void>("stop_mac", { id, now });
+/** Deletes a Mac at the end of its 24-hour minimum. */
+export const deleteMacAtMinimum = (id: string) => invoke<void>("delete_mac_at_minimum", { id });
+/** Cancels the stop or delete that waits for the end of a Mac's 24-hour minimum. */
+export const cancelMacSchedule = (id: string) => invoke<void>("cancel_mac_schedule", { id });
+/** Takes a Mac or GPU sandbox out of the line for a free one. */
+export const leaveQueue = (id: string) => invoke<void>("leave_queue", { id });
 export const deleteSandbox = (id: string) => invoke<void>("delete", { id });
 export const resize = (id: string, vcpus: number, memMiB: number) => invoke<void>("resize", { id, vcpus, memMiB });
 export const setAutoSleep = (id: string, seconds: number) => invoke<void>("set_auto_sleep", { id, seconds });
@@ -102,6 +117,8 @@ export const copyT3SwitchUrl = (id: string) => invoke<void>("copy_t3_switch_url"
 /** Closes the T3 switch guide. done: finished or turned off, so it does not show again for the sandbox. */
 export const closeT3Switch = (id: string, done: boolean) => invoke<void>("close_t3_switch", { id, done });
 export const openUrl = (url: string) => invoke<void>("open_url", { url });
+/** Brings T3 Code to the front: a T3 the user runs themselves is in its list already. */
+export const openT3Code = () => openUrl("t3code://");
 /** Reads the update manifest now. Never downloads. The result shows in state.update. */
 export const checkForUpdates = () => invoke<void>("check_for_updates");
 /** Downloads, installs and restarts the app. A failure shows in state.update. */

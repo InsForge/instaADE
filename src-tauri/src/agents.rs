@@ -35,12 +35,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::api::{Client, ExecRequest, ExecResult};
+use crate::api::{Client, ExecRequest, ExecResult, Os};
 use crate::gate::{Gate, guarded};
 use crate::sandbox::ensure_running;
 use crate::ssh::{self, SshTokenStore};
 
 const EXEC_TIMEOUT_SECS: u32 = 30;
+/// The start of a login on a Mac or on Windows may install the agent first.
+pub(crate) const INSTALL_TIMEOUT_SECS: u32 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,12 +67,52 @@ impl Agent {
         }
     }
 
+    /// `status` on a Mac. Claude Code keeps its login in the Keychain there, which only the
+    /// user's desktop session can read: an exec and SSH are outside of it.
+    fn mac_status(self) -> String {
+        format!(
+            "{MAC_SESSION} bash -lc 'PATH=\"$HOME/.local/bin:$PATH\"; {}'",
+            self.status()
+        )
+    }
+
+    fn status_on(self, os: Os) -> String {
+        if os == Os::Mac {
+            self.mac_status()
+        } else {
+            self.status().to_string()
+        }
+    }
+
+    /// The agent's command, and what installs it on a Mac or on Windows, whose images have
+    /// neither agent.
+    fn install_on(self, os: Os) -> (&'static str, String) {
+        match (self, os) {
+            (Agent::Claude, Os::Windows) => ("claude", winget("Anthropic.ClaudeCode")),
+            (Agent::Codex, Os::Windows) => ("codex", winget("OpenAI.Codex")),
+            (Agent::Claude, _) => (
+                "claude",
+                "curl -fsSL https://claude.ai/install.sh | bash >&2".into(),
+            ),
+            (Agent::Codex, _) => ("codex", "npm install -g @openai/codex >&2".into()),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Agent::Claude => "Claude Code",
             Agent::Codex => "Codex",
         }
     }
+}
+
+/// Installs a package on Windows with its own package manager, and makes it found at once.
+pub(crate) fn winget(id: &str) -> String {
+    format!(
+        "winget install -e --id {id} --source winget --silent --disable-interactivity \
+         --accept-source-agreements --accept-package-agreements >&2\n\
+         PATH=\"$PATH:$HOME/AppData/Local/Microsoft/WinGet/Links:/c/Program Files/GitHub CLI\""
+    )
 }
 
 /// Waits and limits of the flow. Short under test so flow tests stay fast.
@@ -180,6 +222,55 @@ fn start_command(agent: Agent) -> String {
     )
 }
 
+/// Runs what follows as the same user in the desktop session of a Mac.
+pub(crate) const MAC_SESSION: &str =
+    r#"sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -H"#;
+
+/// Windows ends what an exec started and left behind, unless it got away into a session of its
+/// own. So an exec there waits for the first output of the login it starts.
+pub(crate) const LOGIN_RUNS: &str =
+    r#"[ -z "${MSYSTEM:-}" ] || for _ in $(seq 100); do [ -s "$d/log" ] && break; sleep 0.1; done"#;
+
+/// `start_command` on a Mac. It installs the agent when it is missing. macOS has no `setsid`,
+/// and its `script` needs a terminal, so perl, which macOS brings, puts the login in a session
+/// of its own and writes its id to `$d/pid`. It runs in the desktop session, where the Keychain
+/// is. Codex prints its sign-in URL and ignores `$BROWSER`: the URL is then in `$d/log`.
+/// Windows's Git Bash is as macOS here, but has no desktop session to reach: agents keep their
+/// sign-in in files there.
+fn start_command_on(os: Os, agent: Agent) -> String {
+    let (cli, install) = agent.install_on(os);
+    let session = if os == Os::Mac { MAC_SESSION } else { "" };
+    format!(
+        r##"export PATH="$HOME/.local/bin:$PATH"
+if ! command -v {cli} >/dev/null 2>&1; then
+  {install}
+  hash -r
+  command -v {cli} >/dev/null 2>&1 || {{ echo "{label} could not be installed" >&2; exit {NOT_INSTALLED}; }}
+fi
+d=$(mktemp -d {DIR_PREFIX}{random}) || exit 1
+printf '#!/bin/sh
+echo "$1" > %s/url
+' "$d" > "$d/browser"
+cat > "$d/run" <<'__RUN_EOF__'
+#!/bin/bash -l
+d=$(dirname "$0")
+export PATH="$HOME/.local/bin:$PATH" BROWSER="$d/browser"
+exec perl -MPOSIX -e 'POSIX::setsid(); open F, ">", shift; print F "$$
+"; close F; exec @ARGV' "$d/pid" {login} </dev/null >"$d/log" 2>&1
+__RUN_EOF__
+chmod +x "$d/browser" "$d/run"
+{session} sh -c 'nohup "$1/run" >/dev/null 2>&1 </dev/null &' _ "$d" || exit 1
+{LOGIN_RUNS}
+echo "$d""##,
+        label = agent.label(),
+        random = "X".repeat(DIR_RANDOM),
+        login = agent.login(),
+    )
+}
+
+/// Exit code of `start_command_on` when the agent is missing and does not install.
+const NOT_INSTALLED: i32 = 4;
+
 /// Best effort: stops the process group the login runs in (its id is in `$d/pid`), so a login
 /// the user runs on the sandbox stays, then drops the temp dir. Both happen only when the dir
 /// is a real dir of this user, not a link: the path has the right shape (`LoginDir`), but what
@@ -196,19 +287,22 @@ fn stop_command(dir: &LoginDir) -> String {
 }
 
 async fn exec(client: &Client, id: &str, cmd: String) -> Result<ExecResult> {
+    exec_within(client, id, cmd, EXEC_TIMEOUT_SECS).await
+}
+
+async fn exec_within(client: &Client, id: &str, cmd: String, secs: u32) -> Result<ExecResult> {
     let req = ExecRequest {
         cmd,
-        timeout_seconds: Some(EXEC_TIMEOUT_SECS),
+        timeout_seconds: Some(secs),
         ..Default::default()
     };
     Ok(client.exec(id, &req).await?)
 }
 
-/// True when the agent's own status command exits 0. Runs one exec; do not call on a timer.
-pub async fn signed_in(client: &Client, id: &str, agent: Agent) -> bool {
-    exec(client, id, agent.status().to_string())
-        .await
-        .is_ok_and(|r| r.exit_code == 0)
+/// True when the agent's own status command exits 0. An error when it did not run. One exec; do not call on a timer.
+pub async fn signed_in(client: &Client, id: &str, agent: Agent, os: Os) -> Result<bool> {
+    let r = exec(client, id, agent.status_on(os)).await?;
+    Ok(r.exit_code == 0)
 }
 
 /// Marks Claude Code's first-run setup as done for the sandbox's user, so the first `claude`
@@ -237,7 +331,55 @@ pub async fn signed_in(client: &Client, id: &str, agent: Agent) -> bool {
 /// It writes a new file next to the end and renames it over, with the old file's mode. python3
 /// runs it, else node, and both give the same values, but for the order of keys that look like
 /// integers, which node, like Claude Code, puts first.
-const ONBOARDING_COMMAND: &str = r#"if command -v python3 >/dev/null 2>&1; then
+///
+/// Windows has neither, but Git Bash brings perl. It takes the same lock and compares before
+/// the rename too, but tries once. Git Bash may lack perl's JSON modules, so a grammar in a
+/// regex checks the file and finds its own flag, not one in a nested object or a text. A flag
+/// that is missing goes in front of the file's keys, and the rest keeps every byte.
+const ONBOARDING_COMMAND: &str = r#"if [ -n "${MSYSTEM:-}" ]; then
+perl -e '
+my ($file, $held, $tries) = ($ARGV[0], 0, 0);
+my $lock = "$file.lock";
+for (1 .. 40) {
+  my $to = readlink $file // last;
+  $file = $to =~ m{^(?:/|\w:)} ? $to : $file =~ s{[^/]*$}{$to}r;
+}
+my $temp = "$file.$$";
+END { if ($held) { unlink $temp; rmdir $lock } }
+until ($held = mkdir $lock) {
+  rmdir $lock if time - ((stat $lock)[9] // time) > 10;
+  die "$lock is held: left as it is\n" if ++$tries > 20;
+  select undef, undef, undef, 0.1;
+}
+sub text {
+  return "{}" unless -e $file;
+  open my $in, "<", $file or die "$file: $!\n";
+  local $/;
+  return <$in> // "";
+}
+my $json = qr/(?(DEFINE)
+  (?<s>[ \t\r\n]*+)
+  (?<str>"(?:(?:[^"\\\x00-\x1f]++|\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4})){1,999}+)*+")
+  (?<num>-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?+(?:[eE][-+]?[0-9]++)?+)
+  (?<list>\[(?&s)(?:(?&val)(?&s)(?:,(?&s)(?&val)(?&s))*+)?+\])
+  (?<val>(?&str)|(?&num)|true|false|null|(?&list)|(?&obj))
+  (?<pair>(?&s)(?&str)(?&s):(?&s)(?&val)(?&s))
+  (?<obj>\{(?:(?&pair)(?:,(?&pair))*+|(?&s))\})
+)/x;
+my $old = text();
+utf8::decode(my $copy = $old) && $old =~ /\A(?&s)(?&obj)(?&s)\z$json/
+  or die "$file is not a JSON object: left as it is\n";
+my $new = $old;
+$new =~ s/\A((?&s)\{(?:(?&pair),)*(?&s)"hasCompletedOnboarding"(?&s):(?&s))(?&val)$json/$1true/
+  or $new =~ s/\{(\s*\})?/"{ \"hasCompletedOnboarding\": true" . ($1 || ",")/e;
+exit if $new eq $old;
+open my $out, ">", $temp or die "$temp: $!\n";
+print $out $new;
+close $out or die "$temp: $!\n";
+text() eq $old or die "$file changed: left as it is\n";
+rename $temp, $file or die "$file: $!\n";
+' ~/.claude.json
+elif command -v python3 >/dev/null 2>&1; then
 python3 - <<'__ONBOARDING_EOF__'
 import contextlib, errno, json, math, os, re, stat, sys, time
 from decimal import Decimal
@@ -594,8 +736,21 @@ async fn sign_in_with(
     spawner: &dyn ForwardSpawner,
     timing: Timing,
 ) -> Result<()> {
-    ensure_running(client, id).await?;
-    let out = exec(client, id, start_command(agent)).await?;
+    let os = ensure_running(client, id).await?.os();
+    let out = if os != Os::Linux {
+        exec_within(
+            client,
+            id,
+            start_command_on(os, agent),
+            INSTALL_TIMEOUT_SECS,
+        )
+        .await?
+    } else {
+        exec(client, id, start_command(agent)).await?
+    };
+    if os != Os::Linux && out.exit_code == NOT_INSTALLED {
+        bail!("{} could not be installed on the sandbox", agent.label());
+    }
     let last = out.stdout.lines().last().unwrap_or_default();
     if out.exit_code != 0 || last.is_empty() {
         bail!("The {} login did not start on the sandbox", agent.label());
@@ -610,7 +765,7 @@ async fn sign_in_with(
         );
     };
     let result = finish(
-        client, store, id, agent, &open_url, gate, spawner, timing, &dir,
+        client, store, id, agent, os, &open_url, gate, spawner, timing, &dir,
     )
     .await;
     // Best effort: stop a login nobody finished, and drop the temp dir.
@@ -634,6 +789,7 @@ async fn finish(
     store: &dyn SshTokenStore,
     id: &str,
     agent: Agent,
+    os: Os,
     open_url: &impl Fn(&str) -> Result<()>,
     gate: &dyn Gate,
     spawner: &dyn ForwardSpawner,
@@ -642,11 +798,19 @@ async fn finish(
 ) -> Result<()> {
     let started = Instant::now();
     let url = loop {
-        let cmd = format!("cat '{}/url' 2>/dev/null", dir.as_str());
+        let d = dir.as_str();
+        // Off Linux also what the login printed (`start_command_on`). Claude Code prints
+        // another URL too, for a code typed by hand, so only one with a local callback counts.
+        let cmd = if os != Os::Linux {
+            format!("cat '{d}/url' '{d}/log' 2>/dev/null")
+        } else {
+            format!("cat '{d}/url' 2>/dev/null")
+        };
         let out = exec(client, id, cmd).await?;
         if let Some(url) = out
             .stdout
             .split_whitespace()
+            .filter(|w| os == Os::Linux || callback_port(w).is_some())
             .find(|w| w.starts_with("https://"))
         {
             break url.to_owned();
@@ -669,11 +833,7 @@ async fn finish(
     let waiting = Instant::now();
     loop {
         tokio::time::sleep(timing.status_poll).await;
-        if exec(client, id, agent.status().to_string())
-            .await?
-            .exit_code
-            == 0
-        {
+        if exec(client, id, agent.status_on(os)).await?.exit_code == 0 {
             return Ok(());
         }
         // ssh exits at once when the port is busy or the login is refused.
@@ -731,6 +891,62 @@ mod tests {
         assert!(cmd.contains("'echo $$ >\"$INSTAADE_LOGIN_DIR/pid\"; exec claude auth login'"));
         assert!(cmd.trim_end().ends_with("echo \"$d\""));
         assert!(start_command(Agent::Codex).contains("; exec codex login'"));
+    }
+
+    #[test]
+    fn a_mac_logs_in_and_reads_its_status_in_the_desktop_session() {
+        for (agent, install) in [
+            (Agent::Claude, "https://claude.ai/install.sh"),
+            (Agent::Codex, "npm install -g @openai/codex"),
+        ] {
+            let cmd = start_command_on(Os::Mac, agent);
+            let cli = agent.login().split(' ').next().unwrap();
+            // Installed only when missing, and the login starts only once it is there.
+            let check = cmd.find(&format!("if ! command -v {cli}")).unwrap();
+            assert!(check < cmd.find(install).unwrap());
+            assert!(cmd.find(install).unwrap() < cmd.find("mktemp").unwrap());
+            assert!(cmd.contains(&format!("\"$d/pid\" {} </dev/null", agent.login())));
+            assert!(cmd.contains("launchctl asuser"));
+            // macOS has neither of these, or not as Linux has them.
+            assert!(!cmd.contains("setsid -f") && !cmd.contains("script -q"));
+            assert!(cmd.ends_with("\necho \"$d\""));
+            let status = agent.status_on(Os::Mac);
+            assert!(status.contains("launchctl asuser") && status.contains(agent.status()));
+            assert_eq!(agent.status_on(Os::Linux), agent.status());
+        }
+    }
+
+    #[test]
+    fn windows_installs_the_agent_and_logs_in_outside_of_any_mac_session() {
+        for (agent, id) in [
+            (Agent::Claude, "Anthropic.ClaudeCode"),
+            (Agent::Codex, "OpenAI.Codex"),
+        ] {
+            let cmd = start_command_on(Os::Windows, agent);
+            assert!(cmd.contains(&format!("winget install -e --id {id} ")));
+            assert!(cmd.contains(&format!("\"$d/pid\" {} </dev/null", agent.login())));
+            assert!(cmd.ends_with(&format!("\n{LOGIN_RUNS}\necho \"$d\"")));
+            assert!(!cmd.contains("launchctl") && !cmd.contains("npm"));
+            assert_eq!(agent.status_on(Os::Windows), agent.status());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_mac_commands_are_valid_sh() {
+        for cmd in [
+            start_command_on(Os::Mac, Agent::Claude),
+            start_command_on(Os::Mac, Agent::Codex),
+            start_command_on(Os::Windows, Agent::Claude),
+            Agent::Claude.mac_status(),
+            Agent::Codex.mac_status(),
+        ] {
+            let st = std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", &cmd])
+                .status()
+                .unwrap();
+            assert!(st.success(), "{cmd}");
+        }
     }
 
     /// A dir of the login's own shape, as a sandbox prints it.
@@ -1613,6 +1829,103 @@ fs.openSync = (file, flags, ...rest) => {{
         std::fs::write(bin.join(tool), wrapper).unwrap();
         std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
         Some(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_marks_the_first_run_done_once_whatever_the_flag_was() {
+        let done = serde_json::json!({"hasCompletedOnboarding": true});
+        let kept = serde_json::json!({"a": {"b": 1}, "hasCompletedOnboarding": true});
+        let elsewhere = r#"{"p": {"hasCompletedOnboarding": true}, "t": "\"hasCompletedOnboarding\": true", "n": [1e-7, {}]}"#;
+        let mut nested: serde_json::Value = serde_json::from_str(elsewhere).unwrap();
+        nested["hasCompletedOnboarding"] = true.into();
+        for (before, after) in [
+            (None, &done),
+            (Some("{}"), &done),
+            (Some(r#"{"a": {"b": 1}}"#), &kept),
+            (
+                Some(r#"{"a": {"b": 1}, "hasCompletedOnboarding":false}"#),
+                &kept,
+            ),
+            (
+                Some(r#"{"hasCompletedOnboarding": true, "a": {"b": 1}}"#),
+                &kept,
+            ),
+            (Some(elsewhere), &nested),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            if let Some(before) = before {
+                std::fs::write(&file, before).unwrap();
+            }
+            let out = mark_on_windows(home.path());
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(&read_json(&file), after);
+            assert!(temp_files(home.path()).is_empty());
+            let once = std::fs::read(&file).unwrap();
+            assert!(mark_on_windows(home.path()).status.success());
+            assert_eq!(std::fs::read(&file).unwrap(), once);
+            // A link stays, and the file it leads to changes.
+            let real = home.path().join("dir/real.json");
+            std::fs::create_dir(real.parent().unwrap()).unwrap();
+            std::fs::write(&real, before.unwrap_or("{}")).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink("dir/link.json", &file).unwrap();
+            std::os::unix::fs::symlink(&real, home.path().join("dir/link.json")).unwrap();
+            assert!(mark_on_windows(home.path()).status.success());
+            assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+            assert_eq!(&read_json(&real), after);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_leaves_a_file_that_is_no_json_object() {
+        for before in [
+            "",
+            "[]",
+            r#"{"a": 1"#,
+            r#"{"a": 1,}"#,
+            r#"{"a": 01}"#,
+            r#"{"a" 1}"#,
+            r#"{"hasCompletedOnboarding": false, "a": }"#,
+            r#"{"a": 1} x"#,
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(".claude.json");
+            std::fs::write(&file, before).unwrap();
+            assert!(!mark_on_windows(home.path()).status.success(), "{before}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+            assert!(temp_files(home.path()).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    fn mark_on_windows(home: &std::path::Path) -> std::process::Output {
+        std::process::Command::new("sh")
+            .args(["-c", ONBOARDING_COMMAND])
+            .env("HOME", home)
+            .env("MSYSTEM", "UCRT64")
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_leaves_the_file_to_who_holds_its_lock_unless_it_is_stale() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".claude.json");
+        let lock = home.path().join(".claude.json.lock");
+        std::fs::write(&file, r#"{"a": 1}"#).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(!mark_on_windows(home.path()).status.success());
+        assert_eq!(read_json(&file), serde_json::json!({"a": 1}));
+        assert!(lock.exists());
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        let dir = std::fs::File::open(&lock).unwrap();
+        dir.set_modified(old).unwrap();
+        assert!(mark_on_windows(home.path()).status.success());
+        assert!(!lock.exists());
     }
 
     /// The names in `dir` that start with `.claude.json.`: temp files left behind.
@@ -2499,7 +2812,7 @@ fs.openSync = (file, flags, ...rest) => {{
             .mount(&server)
             .await;
         let c = client(&server);
-        assert!(!signed_in(&c, "m1", Agent::Claude).await);
-        assert!(signed_in(&c, "m1", Agent::Claude).await);
+        assert!(!signed_in(&c, "m1", Agent::Claude, Os::Linux).await.unwrap());
+        assert!(signed_in(&c, "m1", Agent::Claude, Os::Linux).await.unwrap());
     }
 }

@@ -332,8 +332,50 @@ impl Client {
         self.call(r).await
     }
 
-    pub async fn delete(&self, id: &str, key: &str) -> Result<Operation> {
+    /// Starts a stopped sandbox. A Mac and a GPU sandbox say more in `req`.
+    pub async fn start(&self, id: &str, req: &StartRequest, key: &str) -> Result<Operation> {
+        let mut r = Req::new(Method::POST, &["v1", "machines", id, "start"]).json(req);
+        r.idempotency_key = Some(key);
+        self.call(r).await
+    }
+
+    /// Stops a Mac. Inside its 24-hour minimum the server schedules the stop for the end of
+    /// it, unless `now`.
+    pub async fn stop_mac(&self, id: &str, now: bool, key: &str) -> Result<Operation> {
+        let body = if now {
+            serde_json::json!({ "now": true })
+        } else {
+            serde_json::json!({})
+        };
+        let mut r = Req::new(Method::POST, &["v1", "machines", id, "stop"]).json(&body);
+        r.idempotency_key = Some(key);
+        self.call(r).await
+    }
+
+    /// Takes entry `id` out of the line for a Mac or a GPU. An entry that is already gone counts
+    /// as left.
+    pub async fn leave_queue(&self, id: &str, key: &str) -> Result<()> {
+        let line = if id.starts_with("gq_") {
+            "gpu-queue"
+        } else {
+            "mac-queue"
+        };
+        let mut r = Req::new(Method::DELETE, &["v1", line, id]);
+        r.idempotency_key = Some(key);
+        match self.send(r).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.status == 404 => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Deletes the sandbox. `now` deletes a Mac inside its 24-hour minimum at once; else the
+    /// server schedules that delete for the end of the minimum.
+    pub async fn delete(&self, id: &str, now: bool, key: &str) -> Result<Operation> {
         let mut r = Req::new(Method::DELETE, &["v1", "machines", id]);
+        if now {
+            r.query.push(("now", "true".to_string()));
+        }
         r.idempotency_key = Some(key);
         r.confirm_delete = Some(id);
         self.call(r).await
@@ -763,7 +805,7 @@ mod tests {
             .mount(&server)
             .await;
         let (c, _) = client(&server);
-        assert_eq!(c.delete("m1", "k9").await.unwrap().id, "op1");
+        assert_eq!(c.delete("m1", false, "k9").await.unwrap().id, "op1");
     }
 
     #[tokio::test]

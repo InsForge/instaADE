@@ -2,6 +2,32 @@
 //! this computer. Each ADE has its own module; `Ade` hands out its parts and `ALL` lists them.
 //! The flows that use them (connect, sync, reinstall) are in `sandbox`.
 
+/// The start of a terminal ADE's setup, for `concat!`. Its `on_path <file> <name>` lets an SSH
+/// command find the file as `<name>`. On a Mac that is a launcher, which runs it in the desktop
+/// session: only there can the agents in it read their logins in the Keychain. Its
+/// `found <file> <name>` says whether the command is there, without running it: a launcher whose
+/// file is gone is not, as a link that leads nowhere.
+macro_rules! terminal_setup {
+    () => {
+        r##"set -eu
+export PATH=/usr/local/bin:/usr/bin:/bin
+found() { at="$(command -v "$2")" && { [ -x "$1" ] || ! grep -qF "run=\"$1\"" "$at"; }; }
+on_path() {
+  to="/usr/local/bin/$2"
+  if [ "$(uname)" != Darwin ]; then sudo -n ln -sfn "$1" "$to"; return; fi
+  sudo -n mkdir -p /usr/local/bin
+  sudo -n rm -f "$to"
+  { printf '#!/bin/sh\nrun="%s"\n' "$1"; cat <<'EOF'; } | sudo -n tee "$to" >/dev/null
+export PATH="$HOME/.local/bin:$PATH"
+[ "$(launchctl managername)" = Aqua ] || exec sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -H "$run" "$@"
+exec "$run" "$@"
+EOF
+  sudo -n chmod 0755 "$to"
+}
+"##
+    };
+}
+
 pub mod amp;
 pub mod cmux;
 pub mod herdr;
@@ -1247,6 +1273,108 @@ mod tests {
             Ade::Orca.missing(),
             "Orca is not installed. Install it first."
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_ade_runs_in_the_desktop_session_of_a_mac_and_is_a_link_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (bin, to) = (d.path().join("bin"), d.path().join("to"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let exe = |name: &str, body: &str| {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(bin.join(name), mode).unwrap();
+        };
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let sh = |script: &str| {
+            let mut c = std::process::Command::new("/bin/sh");
+            let out = c.args(["-c", script]).env("PATH", &path).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{err}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let start = terminal_setup!()
+            .replace("export PATH=/usr/local/bin:/usr/bin:/bin\n", "")
+            .replace("/usr/local/bin", &to.display().to_string());
+        let setup = format!("{start}on_path '{}/demo' demo", bin.display());
+        let demo = to.join("demo");
+        exe("demo", "echo \"ran $*\"");
+        exe("sudo", "shift\nexec \"$@\"");
+
+        exe("uname", "echo Linux");
+        sh(&setup);
+        assert_eq!(std::fs::read_link(&demo).unwrap(), bin.join("demo"));
+
+        // The launcher takes the place of a link, and leaves the file it led to alone.
+        exe("uname", "echo Darwin");
+        sh(&setup);
+        assert!(std::fs::read_link(&demo).is_err());
+        let run = format!("'{}' a 'b c'", demo.display());
+        exe("sudo", "echo \"sudo $*\"");
+        exe("launchctl", "echo Aqua");
+        assert_eq!(sh(&run), "ran a b c\n");
+        exe("launchctl", "echo Background");
+        let out = sh(&run);
+        assert!(out.starts_with("sudo -n launchctl asuser "), "{out}");
+        assert!(out.ends_with(&format!(" -H {}/demo a b c\n", bin.display())));
+        assert!(terminal_setup!().contains(crate::agents::MAC_SESSION));
+    }
+
+    /// The launcher stays when what it runs is gone, where a link would lead nowhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_mac_launcher_without_its_ade_gets_the_ade_again() {
+        use std::os::unix::fs::PermissionsExt;
+        for (ade, file, version) in [
+            (Ade::Herdr, ".local/bin/herdr", "herdr 0.9.5"),
+            (Ade::Amp, ".amp/bin/amp", "0.0.1"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let (bin, to, home) = (d.path().join("bin"), d.path().join("to"), d.path());
+            std::fs::create_dir_all(&bin).unwrap();
+            let exe = |name: &str, body: &str| {
+                std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(bin.join(name), mode).unwrap();
+            };
+            exe("uname", "echo Darwin");
+            exe("launchctl", "echo Aqua");
+            exe("sudo", "shift\nexec \"$@\"");
+            // The download: an install script that counts its runs and writes the ADE.
+            exe(
+                "curl",
+                &format!(
+                    "while [ \"$1\" != -o ]; do shift; done\ncat >\"$2\" <<'EOF'\n\
+                     echo run >>\"$HOME/runs\"\nf=\"$HOME/{file}\"\nmkdir -p \"$(dirname \"$f\")\"\n\
+                     printf '#!/bin/sh\\necho {version}\\n' >\"$f\"\nchmod +x \"$f\"\nEOF"
+                ),
+            );
+            let script = ade
+                .setup_script("x")
+                .replace("export PATH=/usr/local/bin:/usr/bin:/bin\n", "")
+                .replace("/usr/local/bin", &to.display().to_string());
+            let setup = || {
+                let path = format!("{}:{}:/usr/bin:/bin", to.display(), bin.display());
+                let mut c = std::process::Command::new("bash");
+                c.args(["-c", &script]).env("PATH", path).env("HOME", home);
+                let out = c.output().unwrap();
+                let runs = std::fs::read_to_string(home.join("runs")).unwrap();
+                (String::from_utf8(out.stdout).unwrap(), runs.lines().count())
+            };
+            let printed = format!("{version}\n");
+            assert_eq!(setup(), (printed.clone(), 1), "{ade:?}");
+            assert_eq!(setup(), (printed.clone(), 1), "{ade:?}: nothing to do");
+            std::fs::remove_file(home.join(file)).unwrap();
+            assert_eq!(setup(), (printed, 2), "{ade:?}: gone");
+            // One the user put there is no launcher, and stays.
+            std::fs::remove_file(home.join(file)).unwrap();
+            let own = format!("#!/bin/sh\necho {version}-own\n");
+            std::fs::write(to.join(ade.id()), own).unwrap();
+            assert_eq!(setup(), (format!("{version}-own\n"), 2), "{ade:?}: own");
+        }
     }
 
     #[test]
