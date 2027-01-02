@@ -7,7 +7,7 @@ import { PRICING_URL } from "./AmpOrbs";
 import { openExternal, thisComputer } from "./common";
 import type { Run } from "./common";
 import { AppleMark, WindowsMark } from "./icons";
-import { runsOffLinux, usd } from "./mac";
+import { runsOn, usd } from "./mac";
 import NewMacFields, { EMPTY_MAC, resolveMac } from "./NewMacFields";
 import Progress from "./Progress";
 import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
@@ -37,7 +37,7 @@ type System = keyof typeof SYSTEMS;
 /** What the create sets up, by mode and system. */
 function setupText(state: AppState, mode: Mode, system: System): string | null {
   if (mode === "instabox") return null;
-  if (system !== "linux" && !runsOffLinux(mode)) {
+  if (system !== "linux" && !runsOn(system, mode)) {
     return `${adeName(state, mode)} does not work with ${system === "mac" ? "Macs" : "Windows"} yet. You can use this one over SSH, or pick T3 Code in the switcher first.`;
   }
   if (mode === "t3") {
@@ -110,7 +110,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     !failedWithSandbox &&
     (offer ? resolveMac(offer, macForm).ready : size !== undefined && (!fromSnapshot || !!snapshot));
 
-  const ade = mode !== "instabox" && (system === "linux" || runsOffLinux(mode)) ? mode : undefined;
+  const ade = mode !== "instabox" && runsOn(system, mode) ? mode : undefined;
 
   const submit = (e: FormEvent) => {
     e.preventDefault();

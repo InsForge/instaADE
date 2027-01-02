@@ -292,7 +292,7 @@ Herdr is a terminal workspace manager for coding agents. It runs on the sandbox,
 
 **Install Herdr** wakes the sandbox and runs one command on it:
 
-- When an SSH command cannot find `herdr`, the command runs Herdr's install script, `https://herdr.dev/install.sh`. It puts the latest Herdr in `~/.local/bin/herdr` and checks its SHA-256. An SSH command's PATH has no `~/.local/bin`, so InstaADE links Herdr as `/usr/local/bin/herdr`. A Herdr the sandbox already has stays as it is.
+- When an SSH command cannot find `herdr`, the command runs Herdr's install script, `https://herdr.dev/install.sh`. It puts the latest Herdr in `~/.local/bin/herdr` and checks its SHA-256. An SSH command's PATH has no `~/.local/bin`, so InstaADE links Herdr as `/usr/local/bin/herdr`. On a [Mac](macs.md), that is a small launcher instead, which runs Herdr in the Mac's desktop session, so the agents in it can read their sign-ins in the Keychain. A Herdr the sandbox already has stays as it is.
 - Then it prints `herdr --version`. When the command fails or prints no version, the sandbox does not get `herdr` in its mark.
 
 Then Herdr opens, as with **Open in Herdr**. **Reconnect** runs the same command again, which installs nothing while Herdr is there, and opens Herdr.
@@ -351,7 +351,7 @@ Amp is a coding agent whose CLI runs in a terminal. Like Herdr, it runs on the s
 
 **Install Amp** wakes the sandbox and runs one command on it:
 
-- When an SSH command cannot find `amp`, the command runs Amp's install script, `https://ampcode.com/install.sh`. It puts the latest Amp in `~/.amp/bin/amp`, checks its SHA-256 and links it as `~/.local/bin/amp`. Amp is one binary and needs no Node.js. InstaADE runs the script with `~/.local/bin` on its PATH, so the script changes no shell profile. An SSH command's PATH has neither folder, so InstaADE links Amp as `/usr/local/bin/amp`. An Amp the sandbox already has stays as it is.
+- When an SSH command cannot find `amp`, the command runs Amp's install script, `https://ampcode.com/install.sh`. It puts the latest Amp in `~/.amp/bin/amp`, checks its SHA-256 and links it as `~/.local/bin/amp`. Amp is one binary and needs no Node.js. InstaADE runs the script with `~/.local/bin` on its PATH, so the script changes no shell profile. An SSH command's PATH has neither folder, so InstaADE links Amp as `/usr/local/bin/amp`, or puts a launcher there on a Mac, as for Herdr. An Amp the sandbox already has stays as it is.
 - The download stops after 60 seconds and the install script after 5 minutes. When the download fails, the error ends with "Could not download Amp's install script." When the script fails or runs out of time, the error shows its last 3 lines and one line that says which.
 - Then it prints `amp --version`. When the command fails or prints no version, the sandbox does not get `amp` in its mark.
 

@@ -1,10 +1,11 @@
 import type { AdeId, AppState, MacOffer, MacView, SandboxView } from "./types";
 
-/** The ADEs a Mac or a Windows sandbox can have so far (Rust: `app::runs_on`). */
-export const runsOffLinux = (ade: AdeId) => ade === "t3";
+/** The ADEs a sandbox of the system can have so far (Rust: `app::runs_on`). */
+export const runsOn = (system: "linux" | "windows" | "mac", ade: AdeId) =>
+  system === "linux" || ade === "t3" || (system === "mac" && (ade === "herdr" || ade === "amp"));
 
-/** True when the sandbox can have the ADE: a Linux sandbox any, the others only some. */
-export const canHave = (s: SandboxView, ade: AdeId) => (!s.mac && !s.windows) || runsOffLinux(ade);
+/** True when the sandbox can have the ADE. */
+export const canHave = (s: SandboxView, ade: AdeId) => runsOn(s.mac ? "mac" : s.windows ? "windows" : "linux", ade);
 
 /** The sizes the sandbox can change to. */
 export const sizesFor = (state: AppState, s: SandboxView) => (s.windows ? (state.windows?.sizes ?? []) : state.sizes);
