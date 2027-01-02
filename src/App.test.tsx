@@ -1052,6 +1052,18 @@ test("details show what the last check found until the new one is in, and Checki
   fails = false;
   await userEvent.click(again[0]);
   expect(await agents().findAllByText("Signed in")).toHaveLength(1);
+
+  // A check from before a stop fails late: the one since then still runs.
+  cleanup();
+  localStorage.clear();
+  const fail: (() => void)[] = [];
+  const { state } = show({}, [{}], { agent_status: () => new Promise((_, no) => { fail.push(() => no({ kind: "timeout", message: "No answer" })); }) });
+  await userEvent.click(await screen.findByText("dev-1"));
+  act(() => emit({ ...state, sandboxes: [{ ...state.sandboxes[0], state: "paused" }] }));
+  act(() => emit(state));
+  await waitFor(() => expect(fail.length).toBe(4));
+  await act(async () => { fail[0](); fail[1](); });
+  expect(agents().getAllByText("Checking…").length).toBe(2);
 });
 
 test("the user's own T3 shows as last found until a look says otherwise", async () => {

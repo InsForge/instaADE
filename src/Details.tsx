@@ -20,7 +20,7 @@ import {
 import type { Agent } from "./api";
 import { adeName, hasAde, localAde, onThisComputer, OWN_T3, pairs, terminalApp } from "./ades";
 import type { Mode } from "./ades";
-import { AGENTS, agentKey, copyText, dotState, isAsleep, isFree, NoAnswer, notReady, openExternal, sandboxLabel, StateDot, thisComputer } from "./common";
+import { AGENTS, agentKey, copyText, dotState, isAsleep, isFree, NoAnswer, notReady, openExternal, sandboxLabel, StateDot, thisComputer, useCheck } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
 import { Check, Copy, Plus, Terminal } from "./icons";
 import claudeLogo from "./assets/agents/claude-code.svg";
@@ -85,26 +85,13 @@ interface AgentRowProps {
 }
 
 function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentRowProps) {
-  const [failed, setFailed] = useState(false);
-  const check = () => {
-    setFailed(false);
-    // One check per open or sign-in. It runs a command on the sandbox, so it never polls.
-    return agentStatus(id, agent).then(
-      (v) => onStatus(id, agent, v),
-      // A check that fails says nothing new.
-      () => setFailed(true),
-    );
-  };
-  useEffect(() => {
-    if (running) void check();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, running, agent]);
+  const { answer, check } = useCheck(id, running, () => agentStatus(id, agent), (v) => onStatus(id, agent, v));
   const last = signedIn ?? (recall(id, agent) !== null || null);
   return (
     <div className="group-row">
       <span className="agent-label"><img src={agentLogos[agent]} alt="" aria-hidden="true" />{label}</span>
       {last === null && running ? (
-        <NoAnswer failed={failed} again={check} />
+        <NoAnswer failed={answer === "failed"} again={check} />
       ) : last ? (
         <span className="ok">
           <Check />
