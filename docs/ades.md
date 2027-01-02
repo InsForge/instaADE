@@ -66,6 +66,8 @@ InstaADE installs T3 at the same version as your T3 Code desktop app, then pairs
 
 Every **Open in T3 Code** pairs again. It wakes the sandbox, updates T3 to the app's version when it is behind and idle, and pairs them with a new code. The sandbox keeps the same address, so T3 Code updates the environment it saved, or adds it again when it lost it. On a sandbox that has T3 but was never paired from this computer, Open first runs the same setup as **Install T3 Code**.
 
+Before InstaADE first adds T3 to a sandbox, it looks for a T3 you run there yourself (in `~/.t3`) that T3 Connect reaches. When there is one, **Install T3 Code** adds nothing and says so: open that one in T3 Code. InstaADE cannot pair with it, since it runs without the preload. **Add anyway** sets up a second T3, which has none of your threads.
+
 InstaADE never moves T3 on a sandbox back to an older version. When the sandbox runs a newer T3 than the app, InstaADE only pairs.
 
 The setup writes `~/.local/share/t3-instabox/setup` with the id of the setup the running server was started with. A sync (Open, resume, a new T3 Code version) whose sandbox T3 is behind the app runs the whole setup at the app's version. One whose sandbox T3 is at or ahead of the app's version, but has an older id, keeps that version and brings only the probe, the preload and the unit up to date. Either way T3 restarts only while it is idle. When it is busy, nothing T3 uses changes and the next sync tries again.
@@ -78,7 +80,7 @@ T3 Code keeps a sandbox you delete in InstaADE, keeps trying to reach it, and sh
 
 On a [macOS sandbox](macs.md), the setup does the same with what macOS has:
 
-- T3's macOS build goes to `/opt/t3/<version>`, with `/usr/local/bin/t3` linked to it.
+- T3's macOS build goes to `/opt/t3/<version>`, with `/usr/local/bin/t3` linked to it. The agent runs that one, also when you installed a `t3` of your own.
 - A LaunchAgent, `~/Library/LaunchAgents/sh.instabox.t3.plist`, runs T3 in the desktop session, so agents can use the Keychain, and starts it again when the Mac starts. It throws T3's output away, since it holds pairing codes.
 - macOS has no `/etc/machine-id`, which T3's folder is named after. Each start writes the Mac's hardware id there, so a Mac made from a snapshot gets a T3 of its own.
 - T3 works in `~/workspace`.

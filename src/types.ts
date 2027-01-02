@@ -17,6 +17,7 @@ export type ErrorKind =
   | "freeLimit"
   | "cooldown"
   | "t3Busy"
+  | "ownT3"
   | "setup"
   | "signedOut"
   | "timeout"

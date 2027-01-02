@@ -455,6 +455,20 @@ test("details have every action inline, with no … menu in the header", async (
 
 // ---- the line under a row ----
 
+test("a sandbox with the user's own T3 says so, and adds another only when asked", async () => {
+  const message = "T3 already runs on this sandbox through T3 Connect.";
+  show({ progress: { kind: "connect", step: "connecting", machineId: "a", ade: "t3", error: { kind: "ownT3", message } } }, [
+    { id: "a", name: "p-own", connected: false, ades: [] },
+    { id: "b", name: "p-open" },
+  ]);
+  await screen.findByText("p-own");
+  const row = within(rowOf("p-own"));
+  expect(row.getByText(message)).toBeTruthy();
+  expect(row.queryByRole("button", { name: "Retry" })).toBeNull();
+  await userEvent.click(row.getByRole("button", { name: "Add anyway" }));
+  expect(invoke).toHaveBeenCalledWith("connect_sandbox", { id: "a", ade: "t3" });
+});
+
 test("each row shows at most one line, by priority", async () => {
   show({ progress: { kind: "connect", step: "installing", machineId: "a", ade: "t3", error: null } }, [
     { id: "a", name: "p-progress", updatePending: true },

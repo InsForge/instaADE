@@ -28,7 +28,7 @@ export function errorCopy(error: ErrorView): string {
 
 export function errorTone(error: ErrorView): "info" | "warn" | "danger" {
   if (error.kind === "cooldown") return "info";
-  if (error.kind === "freeLimit" || error.kind === "t3Busy") return "warn";
+  if (error.kind === "freeLimit" || error.kind === "t3Busy" || error.kind === "ownT3") return "warn";
   return "danger";
 }
 
