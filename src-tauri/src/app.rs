@@ -5905,14 +5905,16 @@ impl Core {
     }
 
     /// Whether `agent` is signed in on the sandbox. One status exec, and only when the
-    /// sandbox is running: a sleeping sandbox answers false without being woken.
+    /// sandbox is running: a sleeping sandbox answers false without being woken. An error when the check failed.
     pub async fn agent_status(&self, id: &str, agent: Agent) -> Res<bool> {
         let client = self.client()?;
         let machine = client.machine(id).await.map_err(ErrorView::from)?;
         if machine.state != "running" {
             return Ok(false);
         }
-        Ok(agents::signed_in(&client, id, agent, machine.is_mac()).await)
+        agents::signed_in(&client, id, agent, machine.is_mac())
+            .await
+            .map_err(|e| ErrorView::from_anyhow(&e))
     }
 
     // ---- GitHub ----
@@ -14790,8 +14792,8 @@ mod tests {
             .await;
         let (core, store, keys, ssh, signed_out) = core_with_session(&server.uri(), tokens());
         let before = core.account();
-        // The command turns the failed exec into "not signed in" and settles nothing.
-        assert_eq!(core.agent_status("m1", Agent::Codex).await, Ok(false));
+        // The command only returns the failed exec and settles nothing.
+        assert!(core.agent_status("m1", Agent::Codex).await.is_err());
         assert_account_ended(&core, before, (&store, &keys, &ssh), &signed_out).await;
     }
 

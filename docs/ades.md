@@ -66,11 +66,11 @@ InstaADE installs T3 at the same version as your T3 Code desktop app, then pairs
 
 Every **Open in T3 Code** pairs again. It wakes the sandbox, updates T3 to the app's version when it is behind and idle, and pairs them with a new code. The sandbox keeps the same address, so T3 Code updates the environment it saved, or adds it again when it lost it. On a sandbox that has T3 but was never paired from this computer, Open first runs the same setup as **Install T3 Code**.
 
-InstaADE also finds a T3 you run on a sandbox yourself (in `~/.t3`) that T3 Connect reaches, and shows the sandbox as connected through T3 Connect. Open that one in T3 Code. InstaADE cannot pair with it, since it runs without the preload. It looks with one command when it first lists the running sandbox, each time the sandbox starts and when you open its details, and on a Mac, which never sleeps by itself, also every 5 minutes. A look that finds none is repeated once, 30 seconds later. These looks never wake a sandbox.
+InstaADE also finds a T3 you run on a sandbox yourself (in `~/.t3`) that T3 Connect reaches, and shows the sandbox as connected through T3 Connect. **Open** in its details brings T3 Code to the front. InstaADE cannot pair with it, since it runs without the preload. It looks with one command when it first lists the running sandbox, each time the sandbox starts and when you open its details, and on a Mac, which never sleeps by itself, also every 5 minutes. A look that finds none is repeated once, 30 seconds later. These looks never wake a sandbox.
 
 A check on a sandbox takes a second or more. So InstaADE keeps on your computer what it last found there (your own T3, and the sign-ins of Claude Code, Codex and GitHub, with GitHub's login), and shows that until the new check is in.
 
-**Install T3 Code** on a sandbox that has no T3 from InstaADE looks first too, and wakes the sandbox for it. When your T3 runs there, it adds nothing and says so. **Add anyway** sets up a second T3, which has none of your threads. A new sandbox gets no such look: one you create with T3 Code from a snapshot that holds your own T3 gets a second one.
+On a sandbox that has no T3 from InstaADE, **Install T3 Code** looks first too, and wakes the sandbox for it. Once InstaADE found your T3, only the sandbox's menu offers this, as **Add a second T3 Code**. When your T3 runs there, it adds nothing and says so. **Add anyway** sets up a second T3, which has none of your threads. A new sandbox gets no such look: one you create with T3 Code from a snapshot that holds your own T3 gets a second one.
 
 InstaADE never moves T3 on a sandbox back to an older version. When the sandbox runs a newer T3 than the app, InstaADE only pairs.
 

@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react";
-import { recall, remember } from "./remembered";
+import { recall } from "./remembered";
 import { githubCancel, githubDone, githubLater, githubOpenPage, githubSignIn, githubStatus, toErrorView } from "./api";
 import { stepShows } from "./ades";
 import type { Mode } from "./ades";
@@ -217,11 +217,10 @@ export function GitHubSection({ state, sandbox: s, run }: { state: AppState; san
   const [checked, setChecked] = useState(false);
   useEffect(() => {
     // It runs a command on the sandbox, so it never polls.
-    if (running) githubStatus(s.id).catch(() => {}).finally(() => setChecked(true));
+    if (!running) return;
+    setChecked(false);
+    githubStatus(s.id).catch(() => {}).finally(() => setChecked(true));
   }, [s.id, running]);
-  useEffect(() => {
-    if (g) remember(s.id, "github", g.status === "signedIn" ? (g.login ?? "") : null);
-  }, [s.id, g]);
   const last = g ? null : recall(s.id, "github");
   const missing = g?.status === "missing";
   const signedIn = g?.status === "signedIn" || last !== null;

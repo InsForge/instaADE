@@ -63,7 +63,7 @@ export const AGENTS: { id: Agent; label: string }[] = [
 /** Agent sign-in results the details view fetched, by agentKey. The list only reads them. */
 export type AgentCache = Record<string, boolean>;
 export const agentKey = (id: string, agent: Agent) => `${id}:${agent}`;
-export type OnAgentStatus = (id: string, agent: Agent, signedIn: boolean | null) => void;
+export type OnAgentStatus = (id: string, agent: Agent, signedIn: boolean) => void;
 
 export function openExternal(url: string) {
   void openUrl(url).catch(() => {});
