@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { adeSwitched, connectSandbox, createSandbox, deleteSandbox, getState, hidePopover, onState, openInAde, openRepo, orbsRefresh, setScreen, toErrorView } from "./api";
+import { adeSwitched, connectSandbox, createSandbox, deleteMacAtMinimum, deleteSandbox, getState, hidePopover, onState, openInAde, openRepo, orbsRefresh, setScreen, startMac, stopMac, toErrorView } from "./api";
 import AdePicker from "./AdePicker";
 import AmpOrbs, { OrbSandboxDetails, orbsProvider } from "./AmpOrbs";
 import type { Mode } from "./ades";
@@ -8,13 +8,17 @@ import type { AgentCache, OnAgentStatus } from "./common";
 import Details from "./Details";
 import ErrorNotice from "./ErrorNotice";
 import AppBackground from "./hero/AppBackground";
-import { Back } from "./icons";
+import { AppleMark, Back, WindowsMark } from "./icons";
+import { minimumEnd } from "./mac";
+import MacDialog from "./MacDialog";
+import type { MacAsk } from "./MacDialog";
 import MainHeader from "./MainHeader";
 import { useMode, useTip } from "./mode";
 import NewSandbox from "./NewSandbox";
 import { stepKey } from "./NextSteps";
 import type { CreateArgs } from "./NewSandbox";
 import OldAppNotice from "./OldAppNotice";
+import { remember, withRemembered } from "./remembered";
 import RepoPicker from "./RepoPicker";
 import SandboxList from "./SandboxList";
 import type { PendingCreate } from "./SandboxList";
@@ -53,6 +57,8 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   // it. What the user does next in an ADE is not one: it stays in state.nextSteps.
   const [notice, setNotice] = useState<string | null>(null);
   const [menu, setMenu] = useState<Menu>(null);
+  // What the app asks before it stops, deletes or starts a Mac.
+  const [asked, setAsked] = useState<{ ask: MacAsk; id: string } | null>(null);
   const [agents, setAgents] = useState<AgentCache>({});
   const [pending, setPending] = useState<PendingCreate | null>(null);
   const [switcher, setSwitcher] = useState(false);
@@ -63,8 +69,8 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   useEffect(() => {
     let off: (() => void) | undefined;
     let gone = false;
-    onState(setState).then((u) => (gone ? u() : (off = u)));
-    getState().then((s) => setState((cur) => cur ?? s), () => {});
+    onState((s) => setState(withRemembered(s))).then((u) => (gone ? u() : (off = u)));
+    getState().then(withRemembered).then((s) => setState((cur) => cur ?? s), () => {});
     return () => {
       gone = true;
       off?.();
@@ -74,7 +80,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   // Escape hides the popover, as a click elsewhere does, also while a new next step holds it
   // open. An open menu or dialog takes Escape first; on the sign-in screen, none shows.
   const signInShows = !state?.signedIn || (failure ?? state.error)?.kind === "signedOut";
-  const escapeTaken = !signInShows && (!!menu || switcher || !!state?.t3Switch);
+  const escapeTaken = !signInShows && (!!menu || switcher || !!asked || !!state?.t3Switch);
   useEffect(() => {
     if (escapeTaken) return;
     const key = (e: KeyboardEvent) => {
@@ -172,18 +178,12 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
 
   const onAgentStatus: OnAgentStatus = useCallback((id, agent, signedIn) => {
     const k = agentKey(id, agent);
-    setAgents((c) => {
-      if (signedIn === null) {
-        if (!(k in c)) return c;
-        const next = { ...c };
-        delete next[k];
-        return next;
-      }
-      return c[k] === signedIn ? c : { ...c, [k]: signedIn };
-    });
+    remember(id, agent, signedIn ? "" : null);
+    setAgents((c) => (c[k] === signedIn ? c : { ...c, [k]: signedIn }));
   }, []);
 
   const closeMenu = useCallback(() => setMenu(null), []);
+  const closeAsked = useCallback(() => setAsked(null), []);
   // Opening the switcher shows what the tip says, so the tip is done. Stable, since the open
   // menu sets its listeners up again on each new one.
   const dismissTip = tip.dismiss;
@@ -199,12 +199,17 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const has = (id: string) => !!state?.sandboxes.some((s) => s.id === id);
   const detailsGone = !!state && (view.name === "details" || view.name === "repos") && !has(view.id);
   const menuGone = !!state && !!menu && !has(menu.id);
+  const askedGone = !!state && !!asked && !has(asked.id);
   useEffect(() => {
     if (detailsGone) setView({ name: "list" });
   }, [detailsGone]);
   useEffect(() => {
     if (menuGone) setMenu(null);
   }, [menuGone]);
+
+  useEffect(() => {
+    if (askedGone) setAsked(null);
+  }, [askedGone]);
 
   // Until the back end has read the saved sign-in, such as at the restart after an update, the
   // popover stays empty: signedIn is not known yet, so the sign-in would flash.
@@ -231,6 +236,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     setNotice(null);
     setMenu(null);
     setSwitcher(false);
+    setAsked(null);
     setView(v);
   };
   const back = () => go(current.name === "repos" && current.from === "details" ? { name: "details", id: current.id } : { name: "list" });
@@ -252,6 +258,17 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     void run(() => openInAde(id, ade));
   };
   const remove = (s: SandboxView) => {
+    // Inside a Mac's 24-hour minimum the user picks when.
+    if (minimumEnd(s)) setAsked({ ask: "delete", id: s.id });
+    else removeNow(s);
+  };
+  /** Starts or stops a Mac. It asks first inside its 24-hour minimum, and when a start must name how it is paid. */
+  const macPower = async (s: SandboxView) => {
+    const running = s.state === "running";
+    if (running ? minimumEnd(s) : s.mac?.needsBilling) setAsked({ ask: running ? "stop" : "start", id: s.id });
+    else await run(() => (running ? stopMac(s.id, true) : startMac(s.id)));
+  };
+  const removeNow = (s: SandboxView) => {
     void run(() => deleteSandbox(s.id)).then((ok) => {
       if (ok && s.connected) setNotice(t3Leftover(s.name));
     });
@@ -314,6 +331,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         <button className="icon-btn hd" aria-label="Back to sandboxes" onClick={back}>
           <Back />
         </button>
+        {sandbox?.mac ? <AppleMark size={13} /> : sandbox?.windows && <WindowsMark size={13} />}
         <span className="top-title">{title}</span>
       </header>
     );
@@ -360,6 +378,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         onConnect={connect}
         onChooseRepo={chooseRepo}
         onDelete={remove}
+        onMacPower={macPower}
       />
     );
   } else {
@@ -382,9 +401,11 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         onChooseRepo={chooseRepo}
         onMenu={toggleMenu}
         onAgentStatus={onAgentStatus}
+        onMacPower={macPower}
       />
     );
   }
+  const askedOf = asked && !needSetup ? state.sandboxes.find((s) => s.id === asked.id) : undefined;
 
   const menuSandbox = menu && !needSetup && (current.name === "list" || current.name === "details") ? state.sandboxes.find((s) => s.id === menu.id) : undefined;
   const ambient = !needSetup && !showHero;
@@ -413,8 +434,21 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
           onConnect={connect}
           onCopied={() => setNotice(SSH_COPIED)}
           onDelete={remove}
+          onMacPower={macPower}
           onOrbs={() => go({ name: "orbs" })}
           onClose={closeMenu}
+        />
+      )}
+      {asked && askedOf && (
+        <MacDialog
+          key={`mac-${asked.ask}-${asked.id}`}
+          ask={asked.ask}
+          sandbox={askedOf}
+          offer={state.mac}
+          onStop={(now) => void run(() => stopMac(askedOf.id, now))}
+          onDelete={(now) => (now ? removeNow(askedOf) : void run(() => deleteMacAtMinimum(askedOf.id)))}
+          onStart={(billing) => void run(() => startMac(askedOf.id, billing))}
+          onClose={closeAsked}
         />
       )}
       {/* Not keyed by the bare id: Details, a sibling, is, and React duplicates siblings with one key. */}

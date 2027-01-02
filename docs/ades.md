@@ -66,6 +66,12 @@ InstaADE installs T3 at the same version as your T3 Code desktop app, then pairs
 
 Every **Open in T3 Code** pairs again. It wakes the sandbox, updates T3 to the app's version when it is behind and idle, and pairs them with a new code. The sandbox keeps the same address, so T3 Code updates the environment it saved, or adds it again when it lost it. On a sandbox that has T3 but was never paired from this computer, Open first runs the same setup as **Install T3 Code**.
 
+InstaADE also finds a T3 you run on a sandbox yourself (in `~/.t3`) that T3 Connect reaches, and shows the sandbox as connected through T3 Connect. **Open** in its details brings T3 Code to the front. InstaADE cannot pair with it, since it runs without the preload. It looks with one command when it first lists the running sandbox, each time the sandbox starts and when you open its details, and on a Mac, which never sleeps by itself, also every 5 minutes. A look that finds none is repeated once, 30 seconds later. These looks never wake a sandbox.
+
+A check on a sandbox takes a second or more. So InstaADE keeps on your computer what it last found there (your own T3, and the sign-ins of Claude Code, Codex and GitHub, with GitHub's login), and shows that until the new check is in. A check that fails changes nothing; with no earlier answer, the row offers **Check again**.
+
+On a sandbox that has no T3 from InstaADE, **Install T3 Code** looks first too, and wakes the sandbox for it. Once InstaADE found your T3, only the sandbox's menu offers this, as **Add a second T3 Code**. When your T3 runs there, it adds nothing and says so. **Add anyway** sets up a second T3, which has none of your threads. A new sandbox gets no such look: one you create with T3 Code from a snapshot that holds your own T3 gets a second one.
+
 InstaADE never moves T3 on a sandbox back to an older version. When the sandbox runs a newer T3 than the app, InstaADE only pairs.
 
 The setup writes `~/.local/share/t3-instabox/setup` with the id of the setup the running server was started with. A sync (Open, resume, a new T3 Code version) whose sandbox T3 is behind the app runs the whole setup at the app's version. One whose sandbox T3 is at or ahead of the app's version, but has an older id, keeps that version and brings only the probe, the preload and the unit up to date. Either way T3 restarts only while it is idle. When it is busy, nothing T3 uses changes and the next sync tries again.
@@ -73,6 +79,27 @@ The setup writes `~/.local/share/t3-instabox/setup` with the id of the setup the
 An older setup refuses a DPoP pairing. T3 Code pairs with DPoP only when both the desktop app and the T3 on the sandbox are 0.1.11-nightly.20261118.4903 or later. Only then does a pairing wait for the setup. When the setup is older, **Open**, **Pair again** and **Install** first bring it up to date. When T3 is busy or that fails, they do not pair, and show "T3 is busy on this sandbox. Try again when the agent is idle." or the error. When either side is older, the pairing uses a bearer token, which the older setup takes, and they pair as they always did. **Open** still syncs first, but a busy or failed refresh does not stop its pairing. **Pair again**, and **Install** on a sandbox with a newer T3, run no refresh. **Install** on a sandbox whose T3 is not newer runs the whole setup as always, and stops when it fails.
 
 T3 Code keeps a sandbox you delete in InstaADE, keeps trying to reach it, and shows that it "did not answer". T3 Code has no way for another app to remove it. So after you delete a sandbox that T3 Code on this computer paired with, InstaADE shows "T3 Code still lists <name>. In T3 Code, open Settings → Environments and remove it."
+
+### On a Mac
+
+On a [macOS sandbox](macs.md), the setup does the same with what macOS has:
+
+- T3's macOS build goes to `/opt/t3/<version>`, with `/usr/local/bin/t3` linked to it. The agent runs that one, also when you installed a `t3` of your own.
+- A LaunchAgent, `~/Library/LaunchAgents/sh.instabox.t3.plist`, runs T3 in the desktop session, so agents can use the Keychain, and starts it again when the Mac starts. It throws T3's output away, since it holds pairing codes.
+- macOS has no `/etc/machine-id`, which T3's folder is named after. Each start writes the Mac's hardware id there, so a Mac made from a snapshot gets a T3 of its own.
+- T3 works in `~/workspace`.
+
+The app sends one script for every system, and the sandbox runs its own part. Each part has a setup id of its own, and keeps the same rule: a busy T3 is left as it is.
+
+### On Windows
+
+On a [Windows sandbox](windows.md), whose shell is Git Bash:
+
+- T3's Windows build goes to `C:\t3`, and `~/bin/t3` is a small script that runs it.
+- A scheduled task, `t3-instabox`, runs T3 in the desktop session, which Windows signs in to at each boot. It throws T3's output away, since it holds pairing codes.
+- Each start writes the sandbox's id to Git Bash's `/etc/machine-id`, which T3's folder is named after, so a sandbox made from a snapshot gets a T3 of its own.
+- The idle check is `src-tauri/assets/t3-probe-windows`, as Windows has no python3. InstaADE runs it before it updates T3. Auto sleep does not ask it.
+- T3 works in `~/workspace`.
 
 ### Local proxy
 
@@ -265,7 +292,7 @@ Herdr is a terminal workspace manager for coding agents. It runs on the sandbox,
 
 **Install Herdr** wakes the sandbox and runs one command on it:
 
-- When an SSH command cannot find `herdr`, the command runs Herdr's install script, `https://herdr.dev/install.sh`. It puts the latest Herdr in `~/.local/bin/herdr` and checks its SHA-256. An SSH command's PATH has no `~/.local/bin`, so InstaADE links Herdr as `/usr/local/bin/herdr`. A Herdr the sandbox already has stays as it is.
+- When an SSH command cannot find `herdr`, the command runs Herdr's install script, `https://herdr.dev/install.sh`. It puts the latest Herdr in `~/.local/bin/herdr` and checks its SHA-256. An SSH command's PATH has no `~/.local/bin`, so InstaADE links Herdr as `/usr/local/bin/herdr`. On a [Mac](macs.md), that is a small launcher instead, which runs Herdr in the Mac's desktop session, so the agents in it can read their sign-ins in the Keychain. A Herdr the sandbox already has stays as it is.
 - Then it prints `herdr --version`. When the command fails or prints no version, the sandbox does not get `herdr` in its mark.
 
 Then Herdr opens, as with **Open in Herdr**. **Reconnect** runs the same command again, which installs nothing while Herdr is there, and opens Herdr.
@@ -324,7 +351,7 @@ Amp is a coding agent whose CLI runs in a terminal. Like Herdr, it runs on the s
 
 **Install Amp** wakes the sandbox and runs one command on it:
 
-- When an SSH command cannot find `amp`, the command runs Amp's install script, `https://ampcode.com/install.sh`. It puts the latest Amp in `~/.amp/bin/amp`, checks its SHA-256 and links it as `~/.local/bin/amp`. Amp is one binary and needs no Node.js. InstaADE runs the script with `~/.local/bin` on its PATH, so the script changes no shell profile. An SSH command's PATH has neither folder, so InstaADE links Amp as `/usr/local/bin/amp`. An Amp the sandbox already has stays as it is.
+- When an SSH command cannot find `amp`, the command runs Amp's install script, `https://ampcode.com/install.sh`. It puts the latest Amp in `~/.amp/bin/amp`, checks its SHA-256 and links it as `~/.local/bin/amp`. Amp is one binary and needs no Node.js. InstaADE runs the script with `~/.local/bin` on its PATH, so the script changes no shell profile. An SSH command's PATH has neither folder, so InstaADE links Amp as `/usr/local/bin/amp`, or puts a launcher there on a Mac, as for Herdr. An Amp the sandbox already has stays as it is.
 - The download stops after 60 seconds and the install script after 5 minutes. When the download fails, the error ends with "Could not download Amp's install script." When the script fails or runs out of time, the error shows its last 3 lines and one line that says which.
 - Then it prints `amp --version`. When the command fails or prints no version, the sandbox does not get `amp` in its mark.
 

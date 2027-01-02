@@ -1,0 +1,28 @@
+#!/bin/sh
+":" //; NODE_OPTIONS="--require=\"$(cygpath -m "$0")\"" exec "$HOME/bin/t3" --version
+// t3-probe for a Windows sandbox, which has no python3: the same question of the same database,
+// and the same JSON line. The line above runs this file again as JavaScript in T3's own runtime.
+"use strict";
+const fs = require("node:fs");
+const say = (out) => {
+  console.log(JSON.stringify(out));
+  process.exit(0);
+};
+const id = fs.readFileSync("C:/ProgramData/instabox/machine-id", "utf8").trim().replace(/^m_/, "");
+const userdata = `${process.env.USERPROFILE}/.t3-instabox/${id}/userdata`;
+try {
+  process.kill(JSON.parse(fs.readFileSync(`${userdata}/server-runtime.json`, "utf8")).pid, 0);
+} catch (e) {
+  if (e.code === "ENOENT" || e.code === "ESRCH") say({ busy: false, reason: "no t3 server" });
+  throw e;
+}
+const { DatabaseSync } = require("node:sqlite");
+const { n } = new DatabaseSync(`${userdata}/statev2.sqlite`, { readOnly: true, timeout: 2000 })
+  .prepare(
+    "SELECT count(*) AS n FROM orchestration_v2_projection_runs r" +
+      " LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id" +
+      " WHERE t.deleted_at IS NULL AND r.status NOT IN" +
+      " ('completed', 'waiting', 'interrupted', 'failed', 'cancelled', 'rolled_back')",
+  )
+  .get();
+say({ busy: n > 0, reason: `${n} active runs` });

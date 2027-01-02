@@ -10,7 +10,7 @@ use chrono::Utc;
 use tokio::time::Instant;
 
 use crate::ade::Ade;
-use crate::api::{self, Action, Client, Machine, Operation};
+use crate::api::{self, Action, Client, Machine, Operation, Os};
 
 /// Why a create, wake or connect did not finish. `Display` is written for people.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,8 +30,16 @@ pub enum SandboxError {
     /// The sandbox runs a newer version of the ADE than the desktop; the app never moves it
     /// back.
     NewerThanDesktop(Ade),
+    /// The user's own T3 runs on the sandbox, and T3 Code reaches it through T3 Connect.
+    OwnT3,
     /// The ADE installs nothing on the sandbox, so there is nothing to set up again.
     NoReinstall(Ade),
+    /// A Mac starts only when the user starts it: each start leases a Mac, which costs money.
+    MacStopped,
+    /// No Mac is free, so the sandbox waits in line for one and starts by itself.
+    MacWaiting,
+    /// The ADE is not set up on macOS or Windows sandboxes yet.
+    NotOn(Os, Ade),
     Api(api::Error),
 }
 
@@ -60,12 +68,25 @@ impl fmt::Display for SandboxError {
                 ade.short_name(),
                 ade.name()
             ),
+            SandboxError::OwnT3 => write!(
+                f,
+                "T3 already runs on this sandbox through T3 Connect. Open it in T3 Code. InstaADE can only add a second, empty T3."
+            ),
             SandboxError::NoReinstall(ade) => {
                 write!(
                     f,
                     "{} installs nothing on the sandbox to reinstall",
                     ade.name()
                 )
+            }
+            SandboxError::MacStopped => write!(f, "This Mac is stopped. Start it first."),
+            SandboxError::MacWaiting => write!(
+                f,
+                "No Mac is free right now. This one is in line and starts by itself."
+            ),
+            SandboxError::NotOn(os, ade) => {
+                let os = if *os == Os::Mac { "Macs" } else { "Windows" };
+                write!(f, "{} is not available on {os} yet", ade.name())
             }
             SandboxError::Api(e) if e.is_network() => f.write_str(crate::errors::NO_CONNECTION),
             SandboxError::Api(e) => write!(f, "{}", e.message),
@@ -90,6 +111,8 @@ const RETRY_PAUSE: Duration = if cfg!(test) {
 const MUTATE_ATTEMPTS: usize = 3;
 pub const CREATE_WAIT: Duration = Duration::from_secs(600);
 pub const WAKE_WAIT: Duration = Duration::from_secs(300);
+/// A Mac's disk is copied to the Mac it gets, which can take several minutes.
+pub const MAC_WAIT: Duration = Duration::from_secs(1800);
 
 pub(crate) fn new_key() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -178,9 +201,18 @@ fn cooldown_or_api(e: api::Error, machine: Option<&Machine>) -> SandboxError {
     }
 }
 
-/// Polls the machine every 2 s until it is running.
-async fn wait_state_running(client: &Client, id: &str) -> Result<Machine, SandboxError> {
-    let deadline = Instant::now() + WAKE_WAIT;
+/// How long the sandbox may take to run.
+fn start_wait(m: &Machine) -> Duration {
+    if m.is_mac() { MAC_WAIT } else { WAKE_WAIT }
+}
+
+/// Polls the machine every 2 s until it is running, for `overall` at most.
+async fn wait_state_running(
+    client: &Client,
+    id: &str,
+    overall: Duration,
+) -> Result<Machine, SandboxError> {
+    let deadline = Instant::now() + overall;
     loop {
         let m = client.machine(id).await?;
         match m.state.as_str() {
@@ -201,14 +233,19 @@ async fn wait_state_running(client: &Client, id: &str) -> Result<Machine, Sandbo
 }
 
 /// Returns the machine once it is running. Wakes a suspended machine, starts a
-/// stopped one, and waits out one that is already on its way up.
+/// stopped one, and waits out one that is already on its way up. It never starts a stopped
+/// Mac, as that leases one: only the user's own Start does (`lifecycle::start_mac`).
 pub async fn ensure_running(client: &Client, id: &str) -> Result<Machine, SandboxError> {
     let machine = client.machine(id).await?;
     let action = match machine.state.as_str() {
         "running" => return Ok(machine),
+        "stopped" | "stopping" if machine.waits_for_mac() => return Err(SandboxError::MacWaiting),
+        "stopped" | "stopping" if machine.is_mac() => return Err(SandboxError::MacStopped),
         "suspended" | "suspending" => Action::Resume,
         "stopped" | "stopping" => Action::Start,
-        "creating" | "starting" | "resuming" => return wait_state_running(client, id).await,
+        "creating" | "starting" | "resuming" => {
+            return wait_state_running(client, id, start_wait(&machine)).await;
+        }
         other => {
             return Err(local_err(
                 "machine_not_running",
@@ -260,6 +297,19 @@ mod tests {
             SandboxError::NewerThanDesktop(Ade::T3).to_string(),
             "This sandbox runs a newer T3 than this computer. Update T3 Code here first."
         );
+    }
+
+    #[test]
+    fn a_mac_gets_longer_to_start() {
+        let m = |template: &str| -> Machine {
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "name": "n", "state": "starting", "orgId": "o", "metadata": {},
+                "template": {"id": template}, "spec": {"vcpus": 2, "memMiB": 4096}
+            }))
+            .unwrap()
+        };
+        assert_eq!(start_wait(&m("agent-browser")), WAKE_WAIT);
+        assert_eq!(start_wait(&m(api::MAC_TEMPLATE)), MAC_WAIT);
     }
 
     #[test]

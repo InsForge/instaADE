@@ -1,12 +1,13 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
-import { adeName, hasAde, pairs } from "./ades";
+import { cancelMacSchedule, leaveMacQueue, openSsh, openT3Code, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
+import { adeName, hasAde, onThisComputer, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
-import { BUSY, copyText, isAsleep, isFree, openExternal } from "./common";
+import { copyText, isAsleep, isFree, notReady, openExternal } from "./common";
 import type { Run } from "./common";
 import { Check, ChevronDown, ChevronRight } from "./icons";
+import { canHave, desktopUrl, minimumEnd, sizesFor } from "./mac";
 import type { AdeId, AppState, SandboxView } from "./types";
 
 interface Props {
@@ -22,6 +23,8 @@ interface Props {
   onConnect: (id: string, ade: AdeId) => void;
   onCopied: () => void;
   onDelete: (s: SandboxView) => void;
+  /** Starts or stops a Mac, and asks first when that decides what it costs. */
+  onMacPower: (s: SandboxView) => Promise<unknown>;
   /** Opens the Amp orbs page. */
   onOrbs: () => void;
   onClose: () => void;
@@ -40,7 +43,7 @@ function Item({ children, onClick, disabled, danger }: { children: ReactNode; on
 
 const Sep = () => <div className="menu-sep" role="separator" />;
 
-export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onDelete, onOrbs, onClose }: Props) {
+export default function SandboxMenu({ s, state, run, mode, anchor, container, onOpen, onConnect, onCopied, onDelete, onMacPower, onOrbs, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const hint = useId();
   const [sub, setSub] = useState<"size" | "sleep" | null>(null);
@@ -126,15 +129,24 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
     else if (e.key === "Tab") onClose();
   };
 
-  const busy = BUSY.includes(s.state);
+  const busy = notReady(s);
   const free = isFree(s, state.tier);
   // Plain Instabox has no ADE actions. T3 pairs from this computer: Pair again and Reinstall
   // need that pairing; cmux has neither.
   // Amp runs the sandboxes of Amp orbs: no ADE, power, size, auto sleep or delete here.
-  const ade = mode === "instabox" || s.role ? null : mode;
+  // Nor has the user's own T3 on a computer without T3 Code.
+  const ade = mode === "instabox" || s.role || !canHave(s, mode) || (mode === "t3" && s.ownT3 && !onThisComputer(state, "t3")) ? null : mode;
   const thread = s.role === "ampOrb" ? threadUrl(s.name) : null;
   const has = !!ade && hasAde(s, ade);
+  const ownT3 = ade === "t3" && s.ownT3;
   const paired = !!ade && pairs(ade) && has && s.connected;
+  const mac = s.mac;
+  // A Mac stops and starts, and has one size and no auto sleep.
+  const linux = !s.role && !mac;
+  const macPower = () => {
+    close(true);
+    void onMacPower(s);
+  };
   const copySsh = () => {
     close(true);
     // The command is asked for only now: each new one may mint a 30-day token.
@@ -166,6 +178,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       style={pos ? { top: pos.top, right: pos.right } : { top: 0, right: EDGE, visibility: "hidden" }}
       onKeyDown={onKeyDown}
     >
+      {ownT3 && <Item onClick={() => act(openT3Code)}>Open T3 Code</Item>}
       {ade && (
         <Item
           disabled={busy}
@@ -174,7 +187,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
             (has ? onOpen : onConnect)(s.id, ade);
           }}
         >
-          {has ? "Open in" : "Install"} {adeName(state, ade)}
+          {ownT3 ? "Add a second" : has ? "Open in" : "Install"} {adeName(state, ade)}
         </Item>
       )}
       {paired && <Item onClick={() => act(() => pairAgain(s.id))}>Pair again</Item>}
@@ -201,15 +214,28 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       {/* Before the power items, which a sandbox of Amp orbs does not have: the line before
           Copy SSH command then parts its items alone. */}
       {ade && !s.role && <Sep />}
-      {!s.role && s.state === "running" && <Item onClick={() => act(() => pause(s.id))}>Pause</Item>}
-      {!s.role && isAsleep(s) && <Item onClick={() => act(() => resume(s.id))}>Resume</Item>}
-      {!s.role && subItem("size", "Resize", s.size)}
+      {mac && s.state === "running" && <Item onClick={macPower}>Stop</Item>}
+      {mac && isAsleep(s) && <Item onClick={macPower}>Start</Item>}
+      {mac?.queue && <Item onClick={() => act(() => leaveMacQueue(s.id))}>Leave queue</Item>}
+      {mac?.canCancel && <Item onClick={() => act(() => cancelMacSchedule(s.id))}>{mac.deletesAt ? "Cancel delete" : "Cancel stop"}</Item>}
+      {(mac || s.windows) && s.state === "running" && (
+        <Item
+          onClick={() => {
+            close(true);
+            openExternal(desktopUrl(s.id));
+          }}
+        >
+          Open desktop
+        </Item>
+      )}
+      {!linux ? null : s.state === "running" ? <Item onClick={() => act(() => pause(s.id))}>Pause</Item> : isAsleep(s) && <Item onClick={() => act(() => resume(s.id))}>Resume</Item>}
+      {linux && subItem("size", "Resize", s.size)}
       {sub === "size" && (
         <div role="group" aria-label="Sizes" className="menu-sub">
           <p id={hint} className="menu-hint">
             Restarts the sandbox
           </p>
-          {state.sizes.map((z) => {
+          {sizesFor(state, s).map((z) => {
             const on = z.label === s.size;
             return (
               <button
@@ -227,7 +253,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           })}
         </div>
       )}
-      {!s.role && subItem("sleep", "Auto sleep", s.autoSleep.label)}
+      {linux && subItem("sleep", "Auto sleep", s.autoSleep.label)}
       {sub === "sleep" && (
         <div role="group" aria-label="Auto sleep choices" className="menu-sub">
           {state.sleepChoices.map((c) => {
@@ -253,7 +279,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       {!s.role && <Sep />}
       {paired && !s.desktopBehind && <Item onClick={() => act(() => reinstallT3(s.id))}>Reinstall T3</Item>}
       {!s.role && (
-        <Item danger onClick={() => (confirmDelete ? remove() : setConfirmDelete(true))}>
+        <Item danger onClick={() => (confirmDelete || minimumEnd(s) ? remove() : setConfirmDelete(true))}>
           {confirmDelete ? "Confirm delete" : "Delete sandbox"}
         </Item>
       )}

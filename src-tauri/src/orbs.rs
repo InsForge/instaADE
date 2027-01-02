@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::ade::Ade;
 use crate::api::{self, Client, CreateMachineRequest, ExecRequest, Machine, MachineSpec};
 use crate::sandbox::connect::setup_failure;
+use crate::sandbox::lifecycle::When;
 use crate::sandbox::{
     CREATE_WAIT, SandboxError, ensure_running, new_key, retry_transient, wait_op,
 };
@@ -524,6 +525,7 @@ async fn create_provider(
         )])),
         auto_suspend_after_seconds: Some(0),
         org_id: Some(org.to_string()),
+        ..Default::default()
     };
     let key = new_key();
     let op = retry_transient(|| client.create(&body, &key)).await?;
@@ -746,7 +748,7 @@ async fn purge(
         .iter()
         .filter(|m| m.org_id == org && m.name == builder && m.metadata.contains_key(IMPORT_KEY))
     {
-        if let Err(e) = crate::sandbox::lifecycle::delete(client, &m.id).await {
+        if let Err(e) = crate::sandbox::lifecycle::delete(client, &m.id, When::MinimumEnd).await {
             left.push(format!("{} ({e})", m.name));
         }
     }
@@ -822,7 +824,9 @@ pub async fn remove(client: &Client, org: &str, provider: &Machine) -> Result<()
         .collect();
     purge(client, org, &machines, &builder_name(&provider.id)).await?;
     revoke_all(client, org, &keys).await?;
-    crate::sandbox::lifecycle::delete(client, &provider.id).await
+    crate::sandbox::lifecycle::delete(client, &provider.id, When::MinimumEnd)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]

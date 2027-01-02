@@ -1,8 +1,9 @@
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
+import { recall } from "./remembered";
 import { githubCancel, githubDone, githubLater, githubOpenPage, githubSignIn, githubStatus, toErrorView } from "./api";
 import { stepShows } from "./ades";
 import type { Mode } from "./ades";
-import { copyText } from "./common";
+import { copyText, NoAnswer, useCheck } from "./common";
 import type { Run } from "./common";
 import { Check, Copy, GitHubMark, Spinner } from "./icons";
 import type { AppState, GithubView, SandboxView } from "./types";
@@ -213,14 +214,12 @@ export function GitHubSection({ state, sandbox: s, run }: { state: AppState; san
   const labelId = useId();
   const g = githubOf(state, s.id);
   const running = s.state === "running";
-  useEffect(() => {
-    // It runs a command on the sandbox, so it never polls.
-    if (running) githubStatus(s.id).catch(() => {});
-  }, [s.id, running]);
+  const { answer, check } = useCheck(s.id, running, () => githubStatus(s.id));
+  const last = g ? null : recall(s.id, "github");
   const missing = g?.status === "missing";
-  const signedIn = g?.status === "signedIn";
+  const signedIn = g?.status === "signedIn" || last !== null;
   const busy = g?.status === "starting" || g?.status === "stopping" || g?.status === "signing";
-  const line = missing ? "GitHub CLI is not installed" : signedIn && g.login ? g.login : "For git clone and push";
+  const line = missing ? "GitHub CLI is not installed" : signedIn && (g?.login || last) ? g?.login || last : "For git clone and push";
   return (
     <section className="section" aria-labelledby={labelId}>
       <h2 id={labelId} className="section-label">
@@ -240,7 +239,9 @@ export function GitHubSection({ state, sandbox: s, run }: { state: AppState; san
               <Check />
               Signed in
             </span>
-          ) : missing ? null : (
+          ) : missing ? null : !g && running && answer !== "in" ? (
+            <NoAnswer failed={answer === "failed"} again={check} />
+          ) : (
             <button className="btn primary" disabled={!running || busy} onClick={() => void run(() => githubSignIn(s.id))}>
               Sign in
             </button>

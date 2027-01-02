@@ -2220,3 +2220,131 @@ ul.group {
   align-items: flex-start;
   gap: 6px;
 }
+
+/* Macs: their mark, the two-line choices, the variables and the questions about billing */
+.os-mark {
+  flex-shrink: 0;
+  color: var(--soft);
+}
+.seg .os-mark {
+  margin-right: 5px;
+  vertical-align: -1px;
+}
+.seg.two,
+.seg.halves {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.seg.two button {
+  height: 44px;
+  line-height: 16px;
+}
+.seg.two small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.accept {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--soft);
+  cursor: pointer;
+}
+.accept input {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  margin: 1px 0 0;
+  accent-color: #ffffff;
+}
+.disclosure {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  margin-left: -2px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+}
+.disclosure:hover {
+  color: var(--text);
+}
+.env-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 28px;
+  gap: 4px;
+  align-items: center;
+}
+.env-row .input {
+  min-width: 0;
+  font-size: 12px;
+}
+.env-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.info.upgrade {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.info.upgrade .strong {
+  color: var(--text);
+}
+.info.upgrade .btn {
+  margin-top: 6px;
+}
+.options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.option {
+  display: flex;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--control);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.option:hover {
+  background: var(--hover);
+}
+.option:has(:checked) {
+  background: var(--hover);
+  border-color: rgba(255, 255, 255, 0.5);
+}
+.option input {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  accent-color: #ffffff;
+}
+.option .small {
+  display: block;
+}
+.option-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 500;
+}
+.btn.danger {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+}
+.btn.danger:hover:not(:disabled) {
+  background: #dc2626;
+}

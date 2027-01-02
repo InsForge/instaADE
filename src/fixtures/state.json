@@ -54,6 +54,7 @@
       "size": "4 vCPU / 8 GB",
       "connected": true,
       "ades": ["t3"],
+      "ownT3": false,
       "t3Version": "0.1.10",
       "free": true,
       "autoSleep": {
@@ -64,7 +65,9 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "mac": null,
+      "windows": false
     },
     {
       "id": "e",
@@ -73,6 +76,7 @@
       "size": "4 vCPU / 8 GB",
       "connected": true,
       "ades": ["t3", "cmux"],
+      "ownT3": false,
       "t3Version": null,
       "free": false,
       "autoSleep": {
@@ -83,7 +87,9 @@
       "cooldownMinutes": null,
       "updatePending": true,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "mac": null,
+      "windows": false
     },
     {
       "id": "f",
@@ -92,6 +98,7 @@
       "size": "4 vCPU / 8 GB",
       "connected": false,
       "ades": [],
+      "ownT3": null,
       "t3Version": null,
       "free": false,
       "autoSleep": {
@@ -102,7 +109,9 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "mac": null,
+      "windows": false
     },
     {
       "id": "g",
@@ -111,6 +120,7 @@
       "size": "4 vCPU / 8 GB",
       "connected": false,
       "ades": [],
+      "ownT3": null,
       "t3Version": null,
       "free": false,
       "autoSleep": {
@@ -121,7 +131,65 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": true,
-      "role": null
+      "role": null,
+      "mac": null,
+      "windows": false
+    },
+    {
+      "id": "m",
+      "name": "name-m",
+      "state": "running",
+      "size": "12 vCPU / 24 GB",
+      "connected": false,
+      "ades": [],
+      "ownT3": null,
+      "t3Version": null,
+      "free": false,
+      "autoSleep": {
+        "seconds": null,
+        "label": "After 30 min (default)"
+      },
+      "runLeftMinutes": null,
+      "cooldownMinutes": null,
+      "updatePending": false,
+      "desktopBehind": false,
+      "role": null,
+      "mac": {
+        "sizeName": "Mac Large",
+        "billing": "minimum",
+        "hourUsd": 0.5,
+        "minuteUsd": null,
+        "minimumEndsAt": "2026-11-19T17:00:00Z",
+        "stopsAt": null,
+        "deletesAt": null,
+        "canCancel": false,
+        "queue": null,
+        "queueExpired": false,
+        "needsBilling": false
+      },
+      "windows": false
+    },
+    {
+      "id": "w",
+      "name": "name-w",
+      "state": "running",
+      "size": "8 vCPU / 16 GB",
+      "connected": false,
+      "ades": [],
+      "ownT3": null,
+      "t3Version": null,
+      "free": false,
+      "autoSleep": {
+        "seconds": 900,
+        "label": "After 15 min"
+      },
+      "runLeftMinutes": null,
+      "cooldownMinutes": null,
+      "updatePending": false,
+      "desktopBehind": false,
+      "role": null,
+      "mac": null,
+      "windows": true
     }
   ],
   "sizes": [
@@ -148,6 +216,70 @@
       "name": "snap-s1"
     }
   ],
+  "mac": {
+    "allowed": false,
+    "sizes": [
+      {
+        "name": "Mac",
+        "vcpus": 6,
+        "memMiB": 12288,
+        "diskGiB": 128,
+        "minuteUsd": 0.02,
+        "hourUsd": 0.25,
+        "minimumUsd": 6.0,
+        "minimumHours": 24
+      },
+      {
+        "name": "Mac Large",
+        "vcpus": 12,
+        "memMiB": 24576,
+        "diskGiB": 256,
+        "minuteUsd": 0.04,
+        "hourUsd": 0.5,
+        "minimumUsd": 12.0,
+        "minimumHours": 24
+      }
+    ],
+    "snapshots": [
+      {
+        "id": "s5",
+        "name": "snap-s5",
+        "largeOnly": false
+      }
+    ]
+  },
+  "windows": {
+    "allowed": false,
+    "sizes": [
+      {
+        "vcpus": 4,
+        "memMiB": 8192,
+        "label": "4 vCPU / 8 GB"
+      },
+      {
+        "vcpus": 8,
+        "memMiB": 16384,
+        "label": "8 vCPU / 16 GB"
+      },
+      {
+        "vcpus": 16,
+        "memMiB": 32768,
+        "label": "16 vCPU / 32 GB"
+      }
+    ],
+    "snapshots": [
+      {
+        "id": "s6",
+        "name": "snap-s6",
+        "onlySize": {
+          "vcpus": 8,
+          "memMiB": 16384,
+          "label": "8 vCPU / 16 GB"
+        }
+      }
+    ],
+    "licenseVcpuHourUsd": 0.04
+  },
   "mcp": {
     "claudeCode": true,
     "codex": false
