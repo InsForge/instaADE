@@ -31,6 +31,8 @@ pub struct TrayRow {
 pub enum TrayAction {
     Pause,
     Resume,
+    /// Resumes a GPU sandbox that stops in place of pausing.
+    Start,
     /// A Mac stops and starts; it cannot pause. Some GPU sandboxes cannot either.
     StopMac,
     StartMac,
@@ -97,9 +99,11 @@ pub fn tray_rows(state: &AppState) -> Vec<TrayRow> {
             action: match s.state {
                 state if s.mac.is_some() => s.mac.as_ref().and_then(|m| mac_action(state, m)),
                 _ if s.gpu.as_ref().is_some_and(|g| g.queue.is_some()) => None,
-                ViewState::Running if s.gpu.as_ref().is_some_and(|g| g.stops) => {
-                    Some(TrayAction::StopMac)
-                }
+                state if s.gpu.as_ref().is_some_and(|g| g.stops) => match state {
+                    ViewState::Running => Some(TrayAction::StopMac),
+                    ViewState::Paused | ViewState::Stopped => Some(TrayAction::Start),
+                    _ => None,
+                },
                 ViewState::Running => Some(TrayAction::Pause),
                 ViewState::Paused | ViewState::Stopped => Some(TrayAction::Resume),
                 _ => None,
@@ -399,6 +403,9 @@ fn build_menu(app: &AppHandle, rows: &[TrayRow]) -> tauri::Result<Menu<tauri::Wr
             Some(TrayAction::Resume) => {
                 sub.append(&item(app, format!("resume:{}", r.id), "Resume")?)?
             }
+            Some(TrayAction::Start) => {
+                sub.append(&item(app, format!("resume:{}", r.id), "Start")?)?
+            }
             Some(TrayAction::StopMac) => {
                 sub.append(&item(app, format!("stopMac:{}", r.id), "Stop")?)?
             }
@@ -423,11 +430,11 @@ fn build_menu(app: &AppHandle, rows: &[TrayRow]) -> tauri::Result<Menu<tauri::Wr
 }
 
 /// Runs a sandbox action picked in the tray menu: `pause`, `resume`, `stopMac`, `startMac` or
-/// `open`. A failure shows in the app's error line, as when the popover runs it. An Open that leaves the sandbox with a
-/// next step in the ADE it opened (Orca: the host to connect; Paseo: the host to add) calls
-/// `show`, which shows the popover with it, without the focus. A step of another ADE on the
-/// sandbox is not this Open's, and nor is one the switcher's pick hides. Like any Open, it
-/// holds the popover (`Core::open_in_ade`).
+/// `open`. A failure shows in the app's error line, as when the popover runs it. An Open that
+/// leaves the sandbox with a next step in the ADE it opened (Orca: the host to connect; Paseo:
+/// the host to add) calls `show`, which shows the popover with it, without the focus. A step of
+/// another ADE on the sandbox is not this Open's, and nor is one the switcher's pick hides.
+/// Like any Open, it holds the popover (`Core::open_in_ade`).
 pub async fn run_action(core: &Arc<Core>, verb: &str, sandbox: &str, show: impl FnOnce()) {
     // The ADE the Open picks: it names none, so the sandbox's own.
     let ade = core.ade_for(sandbox, None).ok();
@@ -671,7 +678,7 @@ mod tests {
         );
         assert_eq!(
             action(ViewState::Stopped, true, None),
-            Some(TrayAction::Resume)
+            Some(TrayAction::Start)
         );
         let queue = Some(crate::sandbox::view::QueueView { position: None });
         assert_eq!(action(ViewState::Stopped, true, queue), None);

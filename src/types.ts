@@ -72,7 +72,6 @@ export interface SandboxView {
   gpu: GpuView | null;
 }
 
-/** perMinute: no minimum. minimum: cheaper by the hour, paid for at least 24 hours. */
 /** A sandbox's GPU and its place in line (Rust: `sandbox::view::GpuView`). */
 export interface GpuView {
   /** Such as "T4", or "2 × T4". */
@@ -85,6 +84,7 @@ export interface GpuView {
   queueExpired: boolean;
 }
 
+/** perMinute: no minimum. minimum: cheaper by the hour, paid for at least 24 hours. */
 export type MacBilling = "perMinute" | "minimum";
 
 /** A macOS sandbox's lease, schedule and place in line (Rust: `sandbox::view::MacView`). */
