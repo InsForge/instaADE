@@ -54,6 +54,7 @@
       "size": "4 vCPU / 8 GB",
       "connected": true,
       "ades": ["t3"],
+      "ownT3": false,
       "t3Version": "0.1.10",
       "free": true,
       "autoSleep": {
@@ -75,6 +76,7 @@
       "size": "4 vCPU / 8 GB",
       "connected": true,
       "ades": ["t3", "cmux"],
+      "ownT3": false,
       "t3Version": null,
       "free": false,
       "autoSleep": {
@@ -96,6 +98,7 @@
       "size": "4 vCPU / 8 GB",
       "connected": false,
       "ades": [],
+      "ownT3": false,
       "t3Version": null,
       "free": false,
       "autoSleep": {
@@ -117,6 +120,7 @@
       "size": "4 vCPU / 8 GB",
       "connected": false,
       "ades": [],
+      "ownT3": false,
       "t3Version": null,
       "free": false,
       "autoSleep": {
@@ -138,6 +142,7 @@
       "size": "12 vCPU / 24 GB",
       "connected": false,
       "ades": [],
+      "ownT3": false,
       "t3Version": null,
       "free": false,
       "autoSleep": {
@@ -171,6 +176,7 @@
       "size": "8 vCPU / 16 GB",
       "connected": false,
       "ades": [],
+      "ownT3": false,
       "t3Version": null,
       "free": false,
       "autoSleep": {

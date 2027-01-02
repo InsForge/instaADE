@@ -63,6 +63,13 @@ const REFRESH_RETRY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(2)
 };
+/// A look for the user's own T3 that finds none looks once more this long after, since T3 and its
+/// tunnel need a moment once a sandbox starts.
+const OWN_T3_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(30)
+};
 /// The longest a quit waits to clear a copied secret.
 const QUIT_WAIT: Duration = Duration::from_secs(1);
 /// Why Amp orbs refuse a workspace on the Free plan.
@@ -604,8 +611,12 @@ pub struct Data {
     /// Sandboxes whose ADE is newer than the desktop's: the app on this computer is behind.
     pub desktop_behind: HashSet<String>,
     /// Sandboxes the signed-in user paired a pairing ADE (T3) with from this computer. Only
-    /// these get commands without a user action. A link ADE (cmux) never adds one.
+    /// these get commands without a user action, besides the look for the user's own T3
+    /// (`Core::find_own_t3`). A link ADE (cmux) never adds one.
     pub connected: HashSet<String>,
+    /// The sandboxes the app looked for the user's own T3 on: the sandbox's revision then, and
+    /// whether it was there.
+    pub own_t3: HashMap<String, (Option<i64>, bool)>,
     /// The user `connected` was loaded for. `None` until the account is known.
     pub connected_user: Option<i64>,
     /// The hash of the probe an Open installed or found on each sandbox, per ADE
@@ -869,6 +880,8 @@ pub fn sandbox_views(d: &Data, org_id: Option<&str>, now: DateTime<Utc>) -> Vec<
             v.update_pending = d.update_pending.contains(&m.id);
             v.desktop_behind = d.desktop_behind.contains(&m.id);
             v.connected = d.connected.contains(&m.id);
+            v.own_t3 =
+                !v.ades.contains(&Ade::T3) && d.own_t3.get(&m.id).is_some_and(|(_, own)| *own);
             v
         })
         .collect()
@@ -2590,9 +2603,58 @@ impl Core {
     /// SSH hosts in the background.
     pub async fn refresh_and_sync(self: &Arc<Self>, full: bool) {
         let gone = self.refresh_and_find_gone(full).await;
+        self.find_own_t3(|m| full && m.is_mac());
         if full {
             let core = self.clone();
             tokio::spawn(async move { core.renew_ssh_hosts(gone).await });
+        }
+    }
+
+    /// Looks in the background for the user's own T3 on the listed sandboxes that run without
+    /// one of InstaADE's. Each look is an exec, which can keep a sandbox awake, so a sandbox gets
+    /// one when it is first seen and each time it started since, and when `again` says so: a
+    /// Mac, which never sleeps by itself, on every full refresh. Only in the app
+    /// (`set_settings`).
+    fn find_own_t3(self: &Arc<Self>, again: impl Fn(&Machine) -> bool) {
+        if self.settings.get().is_none() {
+            return;
+        }
+        let due = self.signed_in_with(|i| {
+            let d = &i.data;
+            visible_machines(&d.machines, &d.templates, i.state.org_id.as_deref())
+                .into_iter()
+                .filter(|m| m.state == "running" && crate::orbs::role(&m.metadata).is_none())
+                .filter(|m| !view::marked_ades(&m.metadata).contains(&Ade::T3))
+                .filter(|m| again(m) || d.own_t3.get(&m.id).is_none_or(|l| l.0 != m.revision))
+                .map(|m| (m.id.clone(), m.revision))
+                .collect::<Vec<_>>()
+        });
+        let Ok((client, account, due)) = due else {
+            return;
+        };
+        for (id, revision) in due {
+            self.lock().data.own_t3.entry(id.clone()).or_default().0 = revision;
+            let (core, client) = (self.clone(), client.clone());
+            tokio::spawn(async move {
+                let mut own = connect::own_t3(&client, &id).await;
+                if own != Some(true) {
+                    tokio::time::sleep(OWN_T3_RETRY).await;
+                    // An exec would wake a sandbox that went to sleep meanwhile.
+                    if !client
+                        .machine(&id)
+                        .await
+                        .is_ok_and(|m| m.state == "running")
+                    {
+                        return;
+                    }
+                    own = connect::own_t3(&client, &id).await;
+                }
+                let Some(own) = own else { return };
+                core.update_in(account, |i| {
+                    i.data.own_t3.insert(id, (revision, own));
+                    i.rebuild();
+                });
+            });
         }
     }
 
@@ -3157,6 +3219,13 @@ impl Core {
         } else {
             Ok(())
         };
+        if matches!(own, Err(crate::sandbox::SandboxError::OwnT3)) {
+            // The list says so too. Without a revision, its next refresh looks again.
+            self.update_in(account, |i| {
+                i.data.own_t3.insert(id.to_string(), (None, true));
+                i.rebuild();
+            });
+        }
         let r = match own {
             Ok(()) => connect::connect_existing(&client, ade, id, &version, progress).await,
             Err(e) => Err(e),
@@ -5908,9 +5977,11 @@ impl Core {
 
     /// Checks GitHub on sandbox `id` once, when it runs: when its details open. One exec
     /// (`github::status`), never on a timer. A sandbox that does not run, a sign-in that runs
-    /// or a check that fails leaves what the app knows as it is.
+    /// or a check that fails leaves what the app knows as it is. The details also show whether
+    /// the user's own T3 runs there, so it looks for that again (`find_own_t3`).
     pub async fn github_status(self: &Arc<Self>, id: &str) -> Res<()> {
         let (client, account) = self.signed_in()?;
+        self.find_own_t3(|m| m.id == id);
         self.check_github(&client, id, account, false).await;
         Ok(())
     }
@@ -6720,6 +6791,7 @@ mod tests {
             ade_versions: HashMap::from([("a".to_string(), "0.1.10".to_string())]),
             update_pending: HashSet::from(["e".to_string()]),
             desktop_behind: HashSet::from(["g".to_string()]),
+            own_t3: HashMap::new(),
             connected: HashSet::from(["a".to_string(), "b".to_string(), "e".to_string()]),
             connected_user: Some(7),
             open_probes: HashMap::new(),
@@ -9716,6 +9788,159 @@ mod tests {
         assert!(execs.iter().any(|e| e.contains("v=0.1.11")), "T3 setup ran");
     }
 
+    /// The list finds the user's own T3 by itself: with one exec each time the sandbox starts, and
+    /// on every full refresh of a Mac. A sandbox that sleeps, or that InstaADE set T3 up on, and
+    /// one of Amp orbs get none.
+    #[tokio::test]
+    async fn the_list_finds_the_users_own_t3_without_polling_for_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/machines/m1/exec"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": "own\n", "stderr": "", "exitCode": 0}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let base: Url = server.uri().parse().unwrap();
+        let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+        core.set_settings(Arc::new(crate::settings::MemorySettings::default()));
+        sign_in_as(&core, &base, 7);
+        let list = |m: &Machine| {
+            core.update(|i| {
+                i.data.machines = vec![m.clone()];
+                i.rebuild();
+            });
+        };
+        let looks = async |again: bool| {
+            core.find_own_t3(|_| again);
+            tokio::time::sleep(OWN_T3_RETRY * 10).await;
+            server.received_requests().await.unwrap().len()
+        };
+        let mut m = machine("m1", "org-me", "agent-browser", "running", false);
+        m.metadata.clear();
+        m.revision = Some(1);
+        for (key, value) in [
+            ("instabox-ades", "t3"),
+            (crate::orbs::ROLE_KEY, crate::orbs::ROLE_ORB),
+        ] {
+            let mut other = m.clone();
+            other.metadata.insert(key.into(), value.into());
+            list(&other);
+            assert_eq!(looks(true).await, 0, "{key}");
+        }
+        let mut asleep = m.clone();
+        asleep.state = "suspended".into();
+        list(&asleep);
+        assert_eq!(looks(true).await, 0, "asleep");
+
+        list(&m);
+        assert_eq!(looks(false).await, 1);
+        assert!(core.state().sandboxes[0].own_t3);
+        assert_eq!(looks(false).await, 1, "no second look");
+        assert_eq!(looks(true).await, 2, "a Mac, or its details opened");
+        asleep.revision = Some(2);
+        list(&asleep);
+        assert!(core.state().sandboxes[0].own_t3, "also while it sleeps");
+        m.revision = Some(3);
+        list(&m);
+        assert_eq!(looks(false).await, 3, "it started again");
+    }
+
+    /// What looks again at a sandbox that had its look: its details, and a Mac's full refresh.
+    #[tokio::test]
+    async fn details_and_a_macs_full_refresh_look_for_the_users_own_t3_again() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (template, full) in [(crate::api::MAC_TEMPLATE, 2), ("agent-browser", 1)] {
+            let server = MockServer::start().await;
+            let m = serde_json::json!({
+                "id": "m1", "name": "dev", "state": "running", "revision": 1, "orgId": "org-me",
+                "template": {"id": template}, "spec": {"vcpus": 2, "memMiB": 4096}
+            });
+            Mock::given(method("GET"))
+                .and(path("/v1/machines"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"machines": [m], "nextCursor": null})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/machines/m1/exec"))
+                .and(body_string_contains("connectTunnel"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"stdout": "own\n", "stderr": "", "exitCode": 0}),
+                ))
+                .mount(&server)
+                .await;
+            let base: Url = server.uri().parse().unwrap();
+            let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+            core.set_settings(Arc::new(crate::settings::MemorySettings::default()));
+            sign_in_as(&core, &base, 7);
+            let looks = async || {
+                tokio::time::sleep(OWN_T3_RETRY * 10).await;
+                let reqs = server.received_requests().await.unwrap();
+                reqs.iter()
+                    .filter(|r| String::from_utf8_lossy(&r.body).contains("connectTunnel"))
+                    .count()
+            };
+            core.refresh_and_sync(false).await;
+            core.refresh_and_sync(false).await;
+            assert_eq!(looks().await, 1, "{template}");
+            core.refresh_and_sync(true).await;
+            assert_eq!(looks().await, full, "{template}");
+            let _ = core.github_status("m1").await;
+            assert_eq!(looks().await, full + 1, "{template}");
+        }
+    }
+
+    /// T3 and its tunnel need a moment once a sandbox starts: a look that finds none looks once
+    /// more, and not when the sandbox went to sleep meanwhile.
+    #[tokio::test]
+    async fn a_look_for_the_users_own_t3_that_finds_none_looks_once_more() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (state, found) in [("running", true), ("suspended", false)] {
+            let server = MockServer::start().await;
+            for (stdout, times) in [("", Some(1)), ("own\n", None)] {
+                let m = Mock::given(method("POST"))
+                    .and(path("/v1/machines/m1/exec"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"stdout": stdout, "stderr": "", "exitCode": 0}),
+                    ));
+                match times {
+                    Some(n) => m.up_to_n_times(n).mount(&server).await,
+                    None => m.mount(&server).await,
+                }
+            }
+            Mock::given(method("GET"))
+                .and(path("/v1/machines/m1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "m1", "name": "dev", "state": state,
+                    "template": {"id": "agent-browser"}, "spec": {"vcpus": 2, "memMiB": 4096}
+                })))
+                .mount(&server)
+                .await;
+            let base: Url = server.uri().parse().unwrap();
+            let core = core_on(base.clone(), Arc::new(MemoryConnectedStore::default()));
+            core.set_settings(Arc::new(crate::settings::MemorySettings::default()));
+            sign_in_as(&core, &base, 7);
+            let mut m = machine("m1", "org-me", "agent-browser", "running", false);
+            m.metadata.clear();
+            core.update(|i| {
+                i.data.machines = vec![m];
+                i.rebuild();
+            });
+            core.find_own_t3(|_| false);
+            tokio::time::sleep(OWN_T3_RETRY * 10).await;
+            assert_eq!(core.state().sandboxes[0].own_t3, found, "{state}");
+        }
+    }
+
     /// The user's own T3 runs on the sandbox: Connect says so and sets nothing up, and only a
     /// second Connect adds another. A sandbox InstaADE set T3 up on is never looked at.
     #[tokio::test]
@@ -9754,6 +9979,7 @@ mod tests {
                 assert_eq!(e.kind, ErrorKind::OwnT3);
                 assert_eq!(core.state().progress.unwrap().error, Some(e));
                 assert_eq!(setups().await, 0, "nothing set up");
+                assert!(core.state().sandboxes[0].own_t3, "the list shows it");
             }
             let _ = core.connect_sandbox("m1", Some(Ade::T3)).await;
             assert_eq!(setups().await, 1);
