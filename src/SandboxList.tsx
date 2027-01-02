@@ -49,7 +49,7 @@ export function rowLine(s: SandboxView, state: AppState, agents: AgentCache, mod
   // Updates belong to the installed ADE, independently of the selected mode.
   if (s.updatePending && !s.desktopBehind) return { kind: "update" };
   if (s.desktopBehind) return { kind: "desktopBehind" };
-  // The user's own T3 opens in T3 Code; the menu and the details still add InstaADE's.
+  // The user's own T3 opens in T3 Code; the menu still adds InstaADE's.
   if (mode === "t3" && s.ownT3) return null;
   if (mode !== "instabox") return canHave(s, mode) ? { kind: hasAde(s, mode) ? "open" : "install", ade: mode } : null;
   if (s.state === "running") {
@@ -187,7 +187,7 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
           <button
             className="btn sm"
             // No status check from the list: it would run a command on the sandbox.
-            onClick={() => run(() => agentSignIn(s.id, line.agent)).then((ok) => ok && onAgentStatus(s.id, line.agent, null))}
+            onClick={() => run(() => agentSignIn(s.id, line.agent)).then((ok) => ok && onAgentStatus(s.id, line.agent, true))}
           >
             Sign in
           </button>

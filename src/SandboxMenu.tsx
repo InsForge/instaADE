@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { cancelMacSchedule, leaveQueue, openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
-import { adeName, hasAde, pairs } from "./ades";
+import { cancelMacSchedule, leaveQueue, openSsh, openT3Code, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, sshCommand } from "./api";
+import { adeName, hasAde, onThisComputer, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
 import { copyText, isAsleep, isFree, notReady, openExternal } from "./common";
@@ -137,6 +137,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
   const ade = mode === "instabox" || s.role || !canHave(s, mode) ? null : mode;
   const thread = s.role === "ampOrb" ? threadUrl(s.name) : null;
   const has = !!ade && hasAde(s, ade);
+  const ownT3 = ade === "t3" && s.ownT3;
   const paired = !!ade && pairs(ade) && has && s.connected;
   const mac = s.mac;
   // A Mac stops and starts, and has one size and no auto sleep.
@@ -176,6 +177,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       style={pos ? { top: pos.top, right: pos.right } : { top: 0, right: EDGE, visibility: "hidden" }}
       onKeyDown={onKeyDown}
     >
+      {ownT3 && onThisComputer(state, "t3") && <Item onClick={() => act(openT3Code)}>Open T3 Code</Item>}
       {ade && (
         <Item
           disabled={busy}
@@ -184,7 +186,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
             (has ? onOpen : onConnect)(s.id, ade);
           }}
         >
-          {has ? "Open in" : "Install"} {adeName(state, ade)}
+          {ownT3 ? "Add a second" : has ? "Open in" : "Install"} {adeName(state, ade)}
         </Item>
       )}
       {paired && <Item onClick={() => act(() => pairAgain(s.id))}>Pair again</Item>}

@@ -18,7 +18,7 @@ import NewSandbox from "./NewSandbox";
 import { stepKey } from "./NextSteps";
 import type { CreateArgs } from "./NewSandbox";
 import OldAppNotice from "./OldAppNotice";
-import { remember, withOwnT3 } from "./remembered";
+import { remember, withRemembered } from "./remembered";
 import RepoPicker from "./RepoPicker";
 import SandboxList from "./SandboxList";
 import type { PendingCreate } from "./SandboxList";
@@ -69,8 +69,8 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   useEffect(() => {
     let off: (() => void) | undefined;
     let gone = false;
-    onState((s) => setState(withOwnT3(s))).then((u) => (gone ? u() : (off = u)));
-    getState().then(withOwnT3).then((s) => setState((cur) => cur ?? s), () => {});
+    onState((s) => setState(withRemembered(s))).then((u) => (gone ? u() : (off = u)));
+    getState().then(withRemembered).then((s) => setState((cur) => cur ?? s), () => {});
     return () => {
       gone = true;
       off?.();
@@ -179,15 +179,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
   const onAgentStatus: OnAgentStatus = useCallback((id, agent, signedIn) => {
     const k = agentKey(id, agent);
     remember(id, agent, signedIn ? "" : null);
-    setAgents((c) => {
-      if (signedIn === null) {
-        if (!(k in c)) return c;
-        const next = { ...c };
-        delete next[k];
-        return next;
-      }
-      return c[k] === signedIn ? c : { ...c, [k]: signedIn };
-    });
+    setAgents((c) => (c[k] === signedIn ? c : { ...c, [k]: signedIn }));
   }, []);
 
   const closeMenu = useCallback(() => setMenu(null), []);

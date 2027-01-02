@@ -117,6 +117,8 @@ export const copyT3SwitchUrl = (id: string) => invoke<void>("copy_t3_switch_url"
 /** Closes the T3 switch guide. done: finished or turned off, so it does not show again for the sandbox. */
 export const closeT3Switch = (id: string, done: boolean) => invoke<void>("close_t3_switch", { id, done });
 export const openUrl = (url: string) => invoke<void>("open_url", { url });
+/** Brings T3 Code to the front: a T3 the user runs themselves is in its list already. */
+export const openT3Code = () => openUrl("t3code://");
 /** Reads the update manifest now. Never downloads. The result shows in state.update. */
 export const checkForUpdates = () => invoke<void>("check_for_updates");
 /** Downloads, installs and restarts the app. A failure shows in state.update. */

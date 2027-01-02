@@ -16,8 +16,10 @@ export const recall = (id: string, thing: Thing) => read(key(id, thing));
 /** Keeps what a check of `thing` found; null: it is not there. */
 export const remember = (id: string, thing: Thing, found: string | null) => write(key(id, thing), found);
 
-/** `state` with the user's own T3 as last found, on each sandbox not looked at in this run. */
-export function withOwnT3(state: AppState): AppState {
+/** Keeps what `state` says of GitHub and the user's own T3, and fills in that T3 as last found on
+ * each sandbox not looked at in this run. */
+export function withRemembered(state: AppState): AppState {
+  for (const g of state.github) remember(g.sandboxId, "github", g.status === "signedIn" ? (g.login ?? "") : null);
   const sandboxes = state.sandboxes.map((s) => {
     if (s.ownT3 === null) return { ...s, ownT3: recall(s.id, "t3") !== null };
     remember(s.id, "t3", s.ownT3 ? "" : null);

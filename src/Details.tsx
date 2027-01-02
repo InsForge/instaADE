@@ -6,6 +6,7 @@ import {
   copyT3PairingLink,
   leaveQueue,
   openSsh,
+  openT3Code,
   pairAgain,
   pause,
   reinstallT3,
@@ -60,7 +61,7 @@ export function formatMinutes(m: number): string {
 
 /** Keep the existing ability to add an installed ADE without switching modes first. */
 function ConnectAdes({ state, s, onConnect }: { state: AppState; s: SandboxView; onConnect: (id: string, ade: AdeId) => void }) {
-  const more = state.ades.filter((a) => a.version !== null && !hasAde(s, a.id) && canHave(s, a.id));
+  const more = state.ades.filter((a) => a.version !== null && !hasAde(s, a.id) && !(a.id === "t3" && s.ownT3) && canHave(s, a.id));
   if (!more.length) return null;
   return (
     <div className="chips" aria-label="Connect another ADE">
@@ -88,7 +89,8 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
     // One check per open or sign-in. It runs a command on the sandbox, so it never polls.
     agentStatus(id, agent).then(
       (v) => onStatus(id, agent, v),
-      () => onStatus(id, agent, false),
+      // A check that fails says nothing new.
+      () => onStatus(id, agent, recall(id, agent) !== null),
     );
   useEffect(() => {
     if (running) void check();
@@ -352,7 +354,15 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                       <span className="small muted">{OWN_T3}</span>
                     </div>
                   </div>
-                  <span className="small muted">{onThisComputer(state, "t3") ? "Open it in T3 Code" : notHere("t3")}</span>
+                  <div className="connected-ade-state">
+                    {onThisComputer(state, "t3") ? (
+                      <button className="btn primary sm" title="Open T3 Code" aria-label="Open T3 Code" onClick={() => run(openT3Code)}>
+                        Open
+                      </button>
+                    ) : (
+                      <span className="small muted">{notHere("t3")}</span>
+                    )}
+                  </div>
                 </div>
               )}
               {s.ades.length ? s.ades.map((id) => {

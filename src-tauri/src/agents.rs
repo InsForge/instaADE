@@ -298,11 +298,10 @@ async fn exec_within(client: &Client, id: &str, cmd: String, secs: u32) -> Resul
     Ok(client.exec(id, &req).await?)
 }
 
-/// True when the agent's own status command exits 0. Runs one exec; do not call on a timer.
-pub async fn signed_in(client: &Client, id: &str, agent: Agent, os: Os) -> bool {
-    exec(client, id, agent.status_on(os))
-        .await
-        .is_ok_and(|r| r.exit_code == 0)
+/// True when the agent's own status command exits 0. An error when it did not run. One exec; do not call on a timer.
+pub async fn signed_in(client: &Client, id: &str, agent: Agent, os: Os) -> Result<bool> {
+    let r = exec(client, id, agent.status_on(os)).await?;
+    Ok(r.exit_code == 0)
 }
 
 /// Marks Claude Code's first-run setup as done for the sandbox's user, so the first `claude`
@@ -2812,7 +2811,7 @@ fs.openSync = (file, flags, ...rest) => {{
             .mount(&server)
             .await;
         let c = client(&server);
-        assert!(!signed_in(&c, "m1", Agent::Claude, Os::Linux).await);
-        assert!(signed_in(&c, "m1", Agent::Claude, Os::Linux).await);
+        assert!(!signed_in(&c, "m1", Agent::Claude, Os::Linux).await.unwrap());
+        assert!(signed_in(&c, "m1", Agent::Claude, Os::Linux).await.unwrap());
     }
 }
